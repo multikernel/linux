@@ -1140,6 +1140,21 @@ int __init mk_instance_restore_from_manifest(void);
  */
 
 /*
+ * A doorbell is a set of pending bits in shared memory plus the bare
+ * multikernel IPI. Every registered scan runs from the IPI handler, in
+ * hardirq context, whenever the doorbell CPU is rung.
+ */
+struct mk_doorbell {
+	struct list_head list;
+	void (*scan)(struct mk_doorbell *db);
+};
+
+void mk_doorbell_register(struct mk_doorbell *db);
+void mk_doorbell_unregister(struct mk_doorbell *db);
+void mk_doorbell_ring(mk_phys_cpu_t cpu);
+void mk_doorbell_scan_all(void);
+
+/*
  * A pending word of the virtio device table. The table is little endian,
  * and so is every kernel that shares one, MULTIKERNEL depends on it:
  * a 64-bit word of the table is a bitmap as it stands.
