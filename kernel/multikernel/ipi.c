@@ -398,6 +398,8 @@ static void multikernel_interrupt_handler(void)
 	struct mk_instance *child, *host;
 	unsigned long flags;
 
+	mk_doorbell_scan_all();
+
 	if (!mk_self)
 		return;
 
