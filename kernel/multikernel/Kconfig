@@ -18,6 +18,7 @@ config MULTIKERNEL_FW_PARK
 config MULTIKERNEL
 	bool "Multikernel support"
 	depends on ARCH_SUPPORTS_MULTIKERNEL
+	depends on !CPU_BIG_ENDIAN
 	depends on HOTPLUG_CPU
 	depends on KEXEC_FILE
 	depends on MEMORY_HOTPLUG
