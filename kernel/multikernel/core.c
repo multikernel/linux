@@ -1773,6 +1773,7 @@ static void mk_instance_settle_halted(struct mk_instance *instance)
 {
 	pr_info("Instance %d (%s) halted, CPUs parking in pool\n",
 		instance->id, instance->name);
+	mk_virtio_host_stop_all(instance);
 	mk_instance_fence_devices(instance);
 	mk_instance_set_state(instance, MK_STATE_LOADED);
 	mk_instance_notify_stopped(instance);

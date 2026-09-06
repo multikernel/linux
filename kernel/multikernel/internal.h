@@ -259,3 +259,8 @@ static inline void mk_iommu_unmap(struct pci_dev *pdev, phys_addr_t start,
 #endif
 
 #endif /* _KERNEL_MULTIKERNEL_INTERNAL_H */
+
+/* Host-side virtio device model (virtio_host.c) */
+int mk_virtio_host_create(struct mk_instance *instance);
+void mk_virtio_host_destroy(struct mk_instance *instance);
+void mk_virtio_host_stop_all(struct mk_instance *instance);
