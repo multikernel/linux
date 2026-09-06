@@ -514,6 +514,7 @@ int mk_manifest_finalize(struct kimage *image)
 	}
 
 	ctx.instance = instance;
+	mk_virtio_table_reset(instance);
 	fdt = phys_to_virt(instance->manifest_phys);
 	ret = mk_dt_emit_boot_tree(instance, fdt, MK_MANIFEST_SIZE, mk_manifest_chosen,
 				   &ctx);

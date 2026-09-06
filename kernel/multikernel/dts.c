@@ -1307,10 +1307,13 @@ static int mk_dt_emit_tree(struct mk_instance *instance, void *fdt,
 	if (!ret && pool)
 		ret = mk_dt_emit_cpu_kinds(fdt);
 	if (!ret) {
-		if (instance == mk_self && mk_manifest_phys())
+		if (instance == mk_self && mk_manifest_phys()) {
 			ret = mk_dt_emit_own_devices(fdt);
-		else
+		} else {
 			ret = mk_dt_emit_host_bridges(instance, fdt);
+			if (!ret)
+				ret = mk_virtio_emit_nodes(instance, fdt);
+		}
 	}
 	if (!ret && chosen) {
 		ret = fdt_begin_node(fdt, "chosen");
