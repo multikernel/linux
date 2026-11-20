@@ -1189,6 +1189,7 @@ struct mk_virtio_backend {
 	int (*bind)(struct mk_virtio_hdev *hdev);
 	void (*unbind)(struct mk_virtio_hdev *hdev);
 	int (*start)(struct mk_virtio_hdev *hdev);
+	void (*stop_prepare)(struct mk_virtio_hdev *hdev);
 	void (*stop)(struct mk_virtio_hdev *hdev);
 	void (*kick)(struct mk_virtio_hdev *hdev, unsigned int queue);
 	struct list_head list;
@@ -1198,6 +1199,7 @@ struct mk_virtio_hdev {
 	struct mk_instance *instance;
 	struct mk_virtio_entry *entry;
 	unsigned int index;
+	char name[MK_VIRTIO_DEV_NAME_LEN];
 	const struct mk_virtio_backend *backend;
 	void *priv;
 	bool started;
@@ -1206,6 +1208,10 @@ struct mk_virtio_hdev {
 int mk_virtio_register_backend(struct mk_virtio_backend *backend);
 void mk_virtio_unregister_backend(struct mk_virtio_backend *backend);
 void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue);
+void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev);
+int mk_virtio_claim(struct mk_instance *instance, const char *name,
+		    const struct mk_virtio_backend *backend, void *priv);
+void mk_virtio_unclaim(const struct mk_virtio_backend *backend, void *priv);
 
 void *mk_instance_ctrl_alloc(struct mk_instance *instance, size_t size,
 			     size_t align);
