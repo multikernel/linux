@@ -64,6 +64,7 @@ enum {
 	MK_VIRTIO_USER_EVENT_STOP,
 	MK_VIRTIO_USER_EVENT_MEMORY_ADDED,
 	MK_VIRTIO_USER_EVENT_MEMORY_REMOVING,
+	MK_VIRTIO_USER_EVENT_CONFIG,	/* the driver wrote config space */
 };
 
 /* One per read() */
@@ -83,5 +84,8 @@ struct mk_virtio_user_event {
 #define MK_VIRTIO_USER_CALL		_IOW('M', 0x46, __u32)
 #define MK_VIRTIO_USER_ACK_STOP		_IO('M', 0x47)
 #define MK_VIRTIO_USER_ACK_MEMORY	_IO('M', 0x48)
+#define MK_VIRTIO_USER_GET_CONFIG	_IOR('M', 0x49, struct mk_virtio_user_device)
+/* Writes the device's answer into config space and lets the driver read it */
+#define MK_VIRTIO_USER_ACK_CONFIG	_IOW('M', 0x4a, struct mk_virtio_user_device)
 
 #endif
