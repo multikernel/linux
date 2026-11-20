@@ -180,6 +180,7 @@ Code  Seq#    Include File                                             Comments
       and    drivers/mtd/mtdchar.c
 'M'   01-03  drivers/scsi/megaraid/megaraid_sas.h
 'M'   00-0F  drivers/video/fsl-diu-fb.h                                conflict!
+'M'   40-4F  uapi/linux/multikernel_virtio_user.h
 'N'   00-1F  drivers/usb/scanner.h
 'N'   40-7F  drivers/block/nvme.c
 'N'   80-8F  uapi/linux/ntsync.h                                       NT synchronization primitives

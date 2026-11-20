@@ -11,6 +11,7 @@ ifdef CONFIG_PCI
 obj-$(CONFIG_OF) += pcifront.o
 endif
 obj-$(CONFIG_MULTIKERNEL_IOMMU) += iommu.o
+obj-$(CONFIG_MULTIKERNEL_VIRTIO_USER) += virtio_user.o
 
 # DMA-BUF heap for multikernel memory allocation
 obj-$(CONFIG_DMABUF_HEAPS) += dma_heap.o
