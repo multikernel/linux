@@ -44,9 +44,11 @@ struct mk_vu_file {
 	bool closing;
 	bool stop_pending;
 	bool mem_pending;
+	bool cfg_pending;
 	unsigned long stop_deadline;
 	struct completion stop_ack;
 	struct completion mem_ack;
+	struct completion cfg_ack;
 	struct eventfd_ctx __rcu *kick[MK_VIRTIO_MAX_QUEUES];
 	unsigned int num_regions;
 	struct mk_virtio_user_region regions[MK_VIRTIO_USER_MAX_REGIONS];
@@ -232,6 +234,35 @@ static void mk_vu_kick(struct mk_virtio_hdev *hdev, unsigned int queue)
 		eventfd_signal(ctx);
 }
 
+/*
+ * The driver waits for its config write to be acked and then reads what
+ * the device made of it, so the process gets to answer first.
+ */
+static void mk_vu_config_written(struct mk_virtio_hdev *hdev)
+{
+	struct mk_vu_file *f = hdev->priv;
+	bool acked;
+
+	scoped_guard(mutex, &f->lock) {
+		if (f->dead || f->closing)
+			return;
+		reinit_completion(&f->cfg_ack);
+		f->cfg_pending = true;
+		mk_vu_queue_event(f, MK_VIRTIO_USER_EVENT_CONFIG, 0, 0);
+	}
+	acked = mk_vu_wait_ack(&f->cfg_ack, jiffies + MK_VIRTIO_USER_ACK_TIMEOUT);
+	scoped_guard(mutex, &f->lock) {
+		f->cfg_pending = false;
+		if (acked)
+			return;
+		pr_warn("mk-virtio: instance %d device %s: no config ack, cutting the process off\n",
+			hdev->instance->id, hdev->name);
+		f->dead = true;
+		wake_up_interruptible(&f->wait);
+	}
+	unmap_mapping_range(f->inode->i_mapping, 0, 0, 1);
+}
+
 static const struct mk_virtio_backend mk_vu_backend = {
 	.name = "user",
 	.bind = mk_vu_bind,
@@ -240,6 +271,7 @@ static const struct mk_virtio_backend mk_vu_backend = {
 	.stop_prepare = mk_vu_stop_prepare,
 	.stop = mk_vu_stop,
 	.kick = mk_vu_kick,
+	.config_written = mk_vu_config_written,
 };
 
 /**
@@ -330,6 +362,7 @@ static int mk_vu_open(struct inode *inode, struct file *file)
 	mutex_init(&f->lock);
 	init_completion(&f->stop_ack);
 	init_completion(&f->mem_ack);
+	init_completion(&f->cfg_ack);
 	INIT_LIST_HEAD(&f->events);
 	INIT_LIST_HEAD(&f->list);
 	init_waitqueue_head(&f->wait);
@@ -470,6 +503,45 @@ static long mk_vu_set_device(struct mk_vu_file *f, void __user *argp, bool confi
 	return 0;
 }
 
+static long mk_vu_get_config(struct mk_vu_file *f, void __user *argp)
+{
+	struct mk_virtio_user_device *dev __free(kfree) = kzalloc_obj(*dev, GFP_KERNEL);
+
+	if (!dev)
+		return -ENOMEM;
+	scoped_guard(mutex, &f->lock) {
+		struct mk_virtio_hdev *hdev = mk_vu_hdev(f);
+
+		if (!hdev)
+			return -ENODEV;
+		dev->features = READ_ONCE(hdev->entry->device_features);
+		dev->config_len = MK_VIRTIO_CONFIG_SIZE;
+		memcpy(dev->config, hdev->entry->config, MK_VIRTIO_CONFIG_SIZE);
+	}
+	return copy_to_user(argp, dev, sizeof(*dev)) ? -EFAULT : 0;
+}
+
+static long mk_vu_ack_config(struct mk_vu_file *f, void __user *argp)
+{
+	struct mk_virtio_user_device *dev __free(kfree) = memdup_user(argp, sizeof(*dev));
+	struct mk_virtio_hdev *hdev;
+
+	if (IS_ERR(dev))
+		return PTR_ERR(no_free_ptr(dev));
+	if (dev->reserved || dev->config_len > MK_VIRTIO_CONFIG_SIZE)
+		return -EINVAL;
+
+	guard(mutex)(&f->lock);
+	hdev = mk_vu_hdev(f);
+	if (!hdev)
+		return -ENODEV;
+	if (!f->cfg_pending)
+		return -EINVAL;
+	memcpy(hdev->entry->config, dev->config, dev->config_len);
+	complete(&f->cfg_ack);
+	return 0;
+}
+
 static long mk_vu_set_kick(struct mk_vu_file *f, void __user *argp)
 {
 	struct mk_virtio_user_kick kick;
@@ -584,6 +656,10 @@ static long mk_vu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return mk_vu_ack(f, &f->stop_pending, &f->stop_ack);
 	case MK_VIRTIO_USER_ACK_MEMORY:
 		return mk_vu_ack(f, &f->mem_pending, &f->mem_ack);
+	case MK_VIRTIO_USER_GET_CONFIG:
+		return mk_vu_get_config(f, argp);
+	case MK_VIRTIO_USER_ACK_CONFIG:
+		return mk_vu_ack_config(f, argp);
 	}
 	return -ENOTTY;
 }
