@@ -54,7 +54,8 @@ struct mk_virtio_entry {
 	__u64 kick_pending;	/* bit q: driver kicked queue q */
 	__u64 call_pending;	/* bit q: backend signalled queue q; bit 63: config */
 	__u32 ctrl_pending;	/* driver rang the doorbell for a req_seq change */
-	__u32 reserved1[15];
+	__u32 config_written;	/* driver wrote config and bumped req_seq; backend clears */
+	__u32 reserved1[14];
 	/* A driver finds the rest through the table header */
 	__u8  config[MK_VIRTIO_CONFIG_SIZE];
 	struct mk_virtio_queue queues[MK_VIRTIO_MAX_QUEUES];

@@ -1176,8 +1176,9 @@ void mk_virtio_devices_free(struct mk_instance *instance);
  * for every instance entry that names it. bind runs when the entry
  * exists, start when the driver reached DRIVER_OK with its queues
  * enabled, stop on reset, exec, or teardown, kick from hardirq for a
- * queue the driver rang. The device model writes @features into the
- * entry before bind; bind fills the config space.
+ * queue the driver rang, config_written after the driver changed config
+ * space and before it reads it again. The device model writes @features
+ * into the entry before bind; bind fills the config space.
  */
 struct mk_virtio_hdev;
 struct mk_virtio_host;
@@ -1192,6 +1193,7 @@ struct mk_virtio_backend {
 	void (*stop_prepare)(struct mk_virtio_hdev *hdev);
 	void (*stop)(struct mk_virtio_hdev *hdev);
 	void (*kick)(struct mk_virtio_hdev *hdev, unsigned int queue);
+	void (*config_written)(struct mk_virtio_hdev *hdev);
 	struct list_head list;
 };
 

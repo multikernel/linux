@@ -89,6 +89,10 @@ static void mk_virtio_hdev_ctrl(struct mk_virtio_hdev *hdev)
 	smp_rmb();
 	status = READ_ONCE(e->status);
 
+	if (xchg(&e->config_written, 0) && hdev->backend &&
+	    hdev->backend->config_written)
+		hdev->backend->config_written(hdev);
+
 	if (!status) {
 		mk_virtio_hdev_stop_prepare(hdev);
 		mk_virtio_hdev_stop(hdev);
