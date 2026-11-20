@@ -96,6 +96,7 @@ void mk_virtio_table_reset(struct mk_instance *instance)
 		e->kick_pending = 0;
 		e->call_pending = 0;
 		e->ctrl_pending = 0;
+		e->config_written = 0;
 		for (q = 0; q < MK_VIRTIO_MAX_QUEUES; q++) {
 			e->queues[q].desc = 0;
 			e->queues[q].avail = 0;

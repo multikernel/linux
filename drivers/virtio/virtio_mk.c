@@ -52,8 +52,8 @@ static struct mk_virtio_queue *mk_virtio_queue(struct mk_virtio *mk,
 }
 
 /*
- * Process context only: status writes and reset come from probe and
- * remove. A backend that never answers leaves status at zero, which is
+ * Process context only: status writes, config writes and reset come
+ * from probe and remove. A backend that never answers leaves status at zero, which is
  * how the virtio core learns the device is not there.
  */
 static void mk_virtio_sync(struct mk_virtio *mk)
@@ -111,6 +111,9 @@ static void mk_virtio_set(struct virtio_device *vdev, unsigned int offset,
 	if (offset + len > mk->config_size)
 		return;
 	memcpy(mk->config + offset, buf, len);
+	/* Some devices answer a config write in config space, so wait for them */
+	WRITE_ONCE(mk->entry->config_written, 1);
+	mk_virtio_sync(mk);
 }
 
 static u32 mk_virtio_generation(struct virtio_device *vdev)
