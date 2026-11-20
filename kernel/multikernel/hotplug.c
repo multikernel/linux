@@ -1634,6 +1634,8 @@ int mk_send_mem_add(int instance_id, u64 start_pfn, u64 nr_pages,
 		mk_msg_pending_wait(pending, 0);
 		goto remove;
 	}
+	mk_virtio_user_memory_added(target_instance, PFN_PHYS(start_pfn),
+				    PFN_PHYS(nr_pages));
 
 	ret = mk_send_message(instance_id, MK_MSG_RESOURCE, MK_RES_MEM_ADD,
 			      &payload, sizeof(payload));
@@ -1649,6 +1651,8 @@ int mk_send_mem_add(int instance_id, u64 start_pfn, u64 nr_pages,
 unmap:
 	mk_instance_unmap_devices(target_instance, PFN_PHYS(start_pfn),
 				  PFN_PHYS(nr_pages));
+	mk_virtio_user_memory_removing(target_instance, PFN_PHYS(start_pfn),
+				       PFN_PHYS(nr_pages));
 remove:
 	mk_instance_remove_memory_region(target_instance, PFN_PHYS(start_pfn),
 					 PFN_PHYS(nr_pages));
@@ -1727,6 +1731,8 @@ int mk_send_mem_remove(int instance_id, u64 start_pfn, u64 nr_pages)
 
 	mk_instance_unmap_devices(target_instance, PFN_PHYS(start_pfn),
 				  PFN_PHYS(nr_pages));
+	mk_virtio_user_memory_removing(target_instance, PFN_PHYS(start_pfn),
+				       PFN_PHYS(nr_pages));
 	mk_instance_finish_memory_removal(target_instance, PFN_PHYS(start_pfn),
 					  PFN_PHYS(nr_pages));
 	goto out;
