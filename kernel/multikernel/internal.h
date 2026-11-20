@@ -264,3 +264,16 @@ static inline void mk_iommu_unmap(struct pci_dev *pdev, phys_addr_t start,
 int mk_virtio_host_create(struct mk_instance *instance);
 void mk_virtio_host_destroy(struct mk_instance *instance);
 void mk_virtio_host_stop_all(struct mk_instance *instance);
+
+/* Virtio devices served by a process (virtio_user.c) */
+#ifdef CONFIG_MULTIKERNEL_VIRTIO_USER
+void mk_virtio_user_memory_added(struct mk_instance *instance,
+				 phys_addr_t start, size_t size);
+void mk_virtio_user_memory_removing(struct mk_instance *instance,
+				    phys_addr_t start, size_t size);
+#else
+static inline void mk_virtio_user_memory_added(struct mk_instance *instance,
+					       phys_addr_t start, size_t size) { }
+static inline void mk_virtio_user_memory_removing(struct mk_instance *instance,
+						  phys_addr_t start, size_t size) { }
+#endif

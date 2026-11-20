@@ -44,6 +44,19 @@ config MULTIKERNEL
 	  If unsure, say N.
 
 
+config MULTIKERNEL_VIRTIO_USER
+	bool "Serve virtio devices of an instance from user space"
+	depends on MULTIKERNEL
+	select EVENTFD
+	help
+	  Adds /dev/mk-virtio, through which a process serves a virtio
+	  device of a multikernel instance: it maps the instance's memory,
+	  receives the driver's kicks on eventfds and signals the driver
+	  back. For devices whose backend cannot live in the kernel, such
+	  as a GPU rendered by a user space library.
+
+	  If unsure, say N.
+
 # Confine the DMA of an instance's PCI devices to its memory.
 config MULTIKERNEL_IOMMU
 	def_bool MULTIKERNEL && IOMMU_API && PCI
