@@ -315,6 +315,20 @@ static int vgdev_output_init(struct virtio_gpu_device *vgdev, int index)
 	return 0;
 }
 
+/*
+ * The host resource of a dumb buffer that is not a blob was created as
+ * XRGB8888, and the device scans it out as that.
+ */
+static bool virtio_gpu_fb_format_fits(const struct virtio_gpu_object *bo,
+				      u32 format)
+{
+	if (!bo->dumb || bo->guest_blob)
+		return true;
+
+	return format == DRM_FORMAT_HOST_XRGB8888 ||
+	       format == DRM_FORMAT_HOST_ARGB8888;
+}
+
 static struct drm_framebuffer *
 virtio_gpu_user_framebuffer_create(struct drm_device *dev,
 				   struct drm_file *file_priv,
@@ -325,14 +339,20 @@ virtio_gpu_user_framebuffer_create(struct drm_device *dev,
 	struct virtio_gpu_framebuffer *virtio_gpu_fb;
 	int ret;
 
-	if (mode_cmd->pixel_format != DRM_FORMAT_HOST_XRGB8888 &&
-	    mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888)
+	if (!drm_any_plane_has_format(dev, mode_cmd->pixel_format,
+				      mode_cmd->modifier[0]))
 		return ERR_PTR(-ENOENT);
 
 	/* lookup object associated with res handle */
 	obj = drm_gem_object_lookup(file_priv, mode_cmd->handles[0]);
 	if (!obj)
 		return ERR_PTR(-EINVAL);
+
+	if (!virtio_gpu_fb_format_fits(gem_to_virtio_gpu_obj(obj),
+				       mode_cmd->pixel_format)) {
+		drm_gem_object_put(obj);
+		return ERR_PTR(-EINVAL);
+	}
 
 	virtio_gpu_fb = kzalloc_obj(*virtio_gpu_fb);
 	if (virtio_gpu_fb == NULL) {
