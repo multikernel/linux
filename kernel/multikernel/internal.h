@@ -158,6 +158,10 @@ void mk_instance_forbid_cpu_msi(struct mk_instance *instance, mk_phys_cpu_t cpu)
 /* pciback.c: config space of a leased function, served to its instance */
 int mk_pciback_lend(struct mk_instance *instance, struct pci_dev *pdev);
 #else
+static inline bool mk_lease_held(struct pci_dev *pdev)
+{
+	return false;
+}
 static inline bool mk_lease_driven(struct pci_dev *pdev)
 {
 	return false;
