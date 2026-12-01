@@ -153,8 +153,7 @@ int mk_lease_bind(struct pci_dev *pdev)
 	if (pdev->dev.driver)
 		return -EBUSY;
 
-	ret = driver_set_override(&pdev->dev, &pdev->driver_override,
-				  MK_LEASE_DRIVER, strlen(MK_LEASE_DRIVER));
+	ret = device_set_driver_override(&pdev->dev, MK_LEASE_DRIVER);
 	if (ret)
 		return ret;
 
