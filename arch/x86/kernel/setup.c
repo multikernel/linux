@@ -15,6 +15,7 @@
 #include <linux/initrd.h>
 #include <linux/iscsi_ibft.h>
 #include <linux/memblock.h>
+#include <linux/multikernel.h>
 #include <linux/panic_notifier.h>
 #include <linux/pci.h>
 #include <linux/root_dev.h>
@@ -46,6 +47,7 @@
 #include <asm/mce.h>
 #include <asm/memtype.h>
 #include <asm/mtrr.h>
+#include <asm/multikernel.h>
 #include <asm/realmode.h>
 #include <asm/olpc_ofw.h>
 #include <asm/pci-direct.h>
@@ -380,6 +382,33 @@ int __init ima_get_kexec_buffer(void **addr, size_t *size)
 }
 #endif
 
+static void __init add_multikernel(u64 phys_addr, u32 data_len)
+{
+	struct mk_setup_data *mk;
+	u64 addr = phys_addr + sizeof(struct setup_data);
+	u64 size = data_len - sizeof(struct setup_data);
+
+	if (!IS_ENABLED(CONFIG_MULTIKERNEL)) {
+		pr_warn("Passed multikernel manifest, but CONFIG_MULTIKERNEL not set. Ignoring.\n");
+		return;
+	}
+
+	mk = early_memremap(addr, size);
+	if (!mk) {
+		pr_warn("setup: failed to memremap multikernel data (0x%llx, 0x%llx)\n",
+			addr, size);
+		return;
+	}
+
+	mk_manifest_populate(mk->fdt_addr, mk->fdt_size);
+	mk_dmar_init();
+	mk_amd_vi_init();
+	/* The manifest is the device tree a spawn boots from */
+	set_dtb(mk->fdt_addr);
+
+	early_memunmap(mk, size);
+}
+
 static void __init parse_setup_data(void)
 {
 	struct setup_data *data;
@@ -407,6 +436,9 @@ static void __init parse_setup_data(void)
 			break;
 		case SETUP_IMA:
 			add_early_ima_buffer(pa_data);
+			break;
+		case SETUP_MULTIKERNEL:
+			add_multikernel(pa_data, data_len);
 			break;
 		case SETUP_RNG_SEED:
 			data = early_memremap(pa_data, data_len);

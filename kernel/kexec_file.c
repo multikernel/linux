@@ -250,8 +250,14 @@ kimage_file_prepare_segments(struct kimage *image, int kernel_fd, int initrd_fd,
 				  image->cmdline_buf_len - 1);
 	}
 
-	/* IMA needs to pass the measurement list to the next kernel. */
-	ima_add_kexec_buffer(image);
+	/*
+	 * IMA needs to pass the measurement list to the next kernel.
+	 *
+	 * A spawn kernel is not a successor of this one: it does not inherit
+	 * the host's TPM state and never consumes the list.
+	 */
+	if (image->type != KEXEC_TYPE_MULTIKERNEL)
+		ima_add_kexec_buffer(image);
 
 	/* Call image load handler */
 	ldata = kexec_image_load_default(image);
@@ -291,6 +297,12 @@ kimage_file_alloc_init(struct kimage **rimage, int kernel_fd,
 		image->type = KEXEC_TYPE_CRASH;
 	}
 
+	if (flags & KEXEC_FILE_MULTIKERNEL) {
+		ret = kimage_init_multikernel(image, flags);
+		if (ret)
+			goto out_free_image;
+	}
+
 	ret = kimage_file_prepare_segments(image, kernel_fd, initrd_fd,
 					   cmdline_ptr, cmdline_len, flags);
 	if (ret)
@@ -323,6 +335,8 @@ out_free_control_pages:
 out_free_post_load_bufs:
 	kimage_file_post_load_cleanup(image);
 out_free_image:
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
+		kimage_free_multikernel(image);
 	kfree(image);
 	return ret;
 }
@@ -336,18 +350,38 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 	struct kimage **dest_image, *image;
 	int ret = 0, i;
 
+	/* Opening an instance loads nothing, so load restrictions do not apply */
+	if ((flags & KEXEC_FILE_MULTIKERNEL) && (flags & KEXEC_FILE_MK_OPEN)) {
+		if (!capable(CAP_SYS_BOOT))
+			return -EPERM;
+		if (flags & ~(KEXEC_FILE_MULTIKERNEL | KEXEC_FILE_MK_OPEN |
+			      KEXEC_FILE_MK_ID_MASK))
+			return -EINVAL;
+		return kimage_open_multikernel(flags);
+	}
+
 	/* We only trust the superuser with rebooting the system. */
 	if (!kexec_load_permitted(image_type))
 		return -EPERM;
 
 	/* Make sure we have a legal set of flags */
-	if (flags != (flags & KEXEC_FILE_FLAGS))
+	if (flags != (flags & KEXEC_FILE_FLAGS) || (flags & KEXEC_FILE_MK_OPEN))
+		return -EINVAL;
+
+	/* A multikernel image is never a crash kernel */
+	if ((flags & KEXEC_FILE_MULTIKERNEL) && (flags & KEXEC_FILE_ON_CRASH))
 		return -EINVAL;
 
 	image = NULL;
 
 	if (!kexec_trylock())
 		return -EBUSY;
+
+	if ((flags & KEXEC_FILE_MULTIKERNEL) && (flags & KEXEC_FILE_UNLOAD)) {
+		/* Freed below, like any image that is unloaded */
+		ret = kimage_unload_multikernel(flags, &image);
+		goto out;
+	}
 
 	if (image_type == KEXEC_TYPE_CRASH) {
 		dest_image = &kexec_crash_image;
@@ -411,6 +445,15 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 
 	kexec_dprintk("kexec_file_load: type:%u, start:0x%lx head:0x%lx flags:0x%lx\n",
 		      image->type, image->start, image->head, flags);
+
+	if (image->type == KEXEC_TYPE_MULTIKERNEL) {
+		/* It belongs to its instance and replaces no other image */
+		ret = kimage_publish_multikernel(image);
+		if (ret >= 0)
+			image = NULL;
+		goto out;
+	}
+
 	/*
 	 * Free up any temporary buffers allocated which are not needed
 	 * after image has been loaded
@@ -607,6 +650,21 @@ static int kexec_walk_resources(struct kexec_buf *kbuf,
 }
 
 /**
+ * kexec_drop_segments - drop the segments added after the first @nr
+ * @image: image whose segments to drop
+ * @nr: number of segments to keep
+ *
+ * For an arch that unwinds a placement to retry it elsewhere. A multikernel
+ * segment's destination was taken from the instance pool and goes back to it.
+ */
+void kexec_drop_segments(struct kimage *image, unsigned long nr)
+{
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
+		kimage_free_mk_segments(image, nr);
+	image->nr_segments = nr;
+}
+
+/**
  * kexec_locate_mem_hole - find free memory for the purgatory or the next kernel
  * @kbuf:	Parameters for the memory search.
  *
@@ -621,6 +679,9 @@ int kexec_locate_mem_hole(struct kexec_buf *kbuf)
 	/* Arch knows where to place */
 	if (kbuf->mem != KEXEC_BUF_MEM_UNKNOWN)
 		return 0;
+
+	if (kbuf->image->type == KEXEC_TYPE_MULTIKERNEL)
+		return kexec_alloc_multikernel(kbuf);
 
 	if (!IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK))
 		ret = kexec_walk_resources(kbuf, locate_mem_hole_callback);
@@ -696,6 +757,9 @@ static int kexec_calculate_store_digests(struct kimage *image)
 	struct purgatory_info *pi = &image->purgatory_info;
 
 	if (!IS_ENABLED(CONFIG_ARCH_SUPPORTS_KEXEC_PURGATORY))
+		return 0;
+
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
 		return 0;
 
 	zero_buf = __va(page_to_pfn(ZERO_PAGE(0)) << PAGE_SHIFT);

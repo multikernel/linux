@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Multikernel configuration
+#
+
+config ARCH_SUPPORTS_MULTIKERNEL
+	bool
+
+# The arch parks pool CPUs in a host-owned area inside pool memory
+config ARCH_HAS_MK_HOST_PARK
+	bool
+
+# The arch's firmware holds parked CPUs (PSCI, SBI HSM) and its kernels
+# boot from a device tree
+config MULTIKERNEL_FW_PARK
+	bool
+
+config MULTIKERNEL
+	bool "Multikernel support"
+	depends on ARCH_SUPPORTS_MULTIKERNEL
+	depends on HOTPLUG_CPU
+	depends on KEXEC_FILE
+	depends on MEMORY_HOTPLUG
+	depends on MEMORY_HOTREMOVE
+	depends on CONTIG_ALLOC
+	depends on OF_EARLY_FLATTREE
+	select LIBFDT
+	select OF_DYNAMIC
+	select SECURITY
+	help
+	  Enable multikernel support, which allows running multiple kernel
+	  instances simultaneously with resource isolation and inter-kernel
+	  communication capabilities.
+
+	  This feature provides:
+	  - Sysfs interface for multikernel instance management
+	  - Device tree based resource specification
+	  - Memory pool management for kernel instances
+	  - Integration with kexec for kernel loading
+	  - A manifest handed to each spawn kernel on multikernel's own
+	    boot channel, describing its resources and message rings
+
+	  If unsure, say N.
+
+
+# Confine the DMA of an instance's PCI devices to its memory.
+config MULTIKERNEL_IOMMU
+	def_bool MULTIKERNEL && IOMMU_API && PCI

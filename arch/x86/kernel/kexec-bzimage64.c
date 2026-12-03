@@ -18,6 +18,7 @@
 #include <linux/mm.h>
 #include <linux/efi.h>
 #include <linux/random.h>
+#include <linux/multikernel.h>
 
 #include <asm/bootparam.h>
 #include <asm/setup.h>
@@ -52,7 +53,7 @@ struct bzimage64_data {
 	void *bootparams_buf;
 };
 
-static int setup_initrd(struct boot_params *params,
+int setup_initrd(struct boot_params *params,
 		unsigned long initrd_load_addr, unsigned long initrd_len)
 {
 	params->hdr.ramdisk_image = initrd_load_addr & 0xffffffffUL;
@@ -64,7 +65,7 @@ static int setup_initrd(struct boot_params *params,
 	return 0;
 }
 
-static int setup_cmdline(struct kimage *image, struct boot_params *params,
+int setup_cmdline(struct kimage *image, struct boot_params *params,
 			 unsigned long bootparams_load_addr,
 			 unsigned long cmdline_offset, char *cmdline,
 			 unsigned long cmdline_len)
@@ -83,6 +84,8 @@ static int setup_cmdline(struct kimage *image, struct boot_params *params,
 	cmdline_ptr[cmdline_len - 1] = '\0';
 
 	kexec_dprintk("Final command line is: %s\n", cmdline_ptr);
+	pr_info("setup_cmdline: cmdline=%s len=%lu offset=%lu\n",
+		cmdline_ptr, cmdline_len, cmdline_offset);
 	cmdline_ptr_phys = bootparams_load_addr + cmdline_offset;
 	cmdline_low_32 = cmdline_ptr_phys & 0xffffffffUL;
 	cmdline_ext_32 = cmdline_ptr_phys >> 32;
@@ -90,6 +93,9 @@ static int setup_cmdline(struct kimage *image, struct boot_params *params,
 	params->hdr.cmd_line_ptr = cmdline_low_32;
 	if (cmdline_ext_32)
 		params->ext_cmd_line_ptr = cmdline_ext_32;
+
+	pr_info("setup_cmdline: cmd_line_ptr=0x%x ext=0x%x (phys=0x%lx)\n",
+		params->hdr.cmd_line_ptr, params->ext_cmd_line_ptr, cmdline_ptr_phys);
 
 	return 0;
 }
@@ -233,7 +239,28 @@ setup_ima_state(const struct kimage *image, struct boot_params *params,
 #endif /* CONFIG_IMA_KEXEC */
 }
 
-static int
+static void setup_multikernel(const struct kimage *image,
+			      struct boot_params *params,
+			      unsigned long params_load_addr,
+			      unsigned int setup_data_offset)
+{
+	struct setup_data *sd = (void *)params + setup_data_offset;
+	struct mk_setup_data *mk = (void *)sd + sizeof(*sd);
+
+	if (image->type != KEXEC_TYPE_MULTIKERNEL)
+		return;
+
+	sd->type = SETUP_MULTIKERNEL;
+	sd->len = sizeof(struct mk_setup_data);
+
+	mk->fdt_addr = image->mk_instance->manifest_phys;
+	mk->fdt_size = MK_MANIFEST_SIZE;
+
+	sd->next = params->hdr.setup_data;
+	params->hdr.setup_data = params_load_addr + setup_data_offset;
+}
+
+int
 setup_boot_parameters(struct kimage *image, struct boot_params *params,
 		      unsigned long params_load_addr,
 		      unsigned int efi_map_offset, unsigned int efi_map_sz,
@@ -246,15 +273,29 @@ setup_boot_parameters(struct kimage *image, struct boot_params *params,
 	/* Get subarch from existing bootparams */
 	params->hdr.hardware_subarch = boot_params.hdr.hardware_subarch;
 
-	/* Copying screen_info will do? */
-	memcpy(&params->screen_info, &screen_info, sizeof(struct screen_info));
+	/*
+	 * For multikernel spawns, clear screen_info to prevent VGA/framebuffer
+	 * console from trying to access memory that isn't mapped. The spawn
+	 * kernel doesn't have low 1MB and shouldn't use VGA console.
+	 */
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
+		memset(&params->screen_info, 0, sizeof(params->screen_info));
+	else
+		memcpy(&params->screen_info, &screen_info,
+		       sizeof(struct screen_info));
 
 	/* Fill in memsize later */
 	params->screen_info.ext_mem_k = 0;
 	params->alt_mem_k = 0;
 
-	/* Always fill in RSDP: it is either 0 or a valid value */
-	params->acpi_rsdp_addr = boot_params.acpi_rsdp_addr;
+	/*
+	 * A spawn kernel runs without ACPI: the host's tables describe the
+	 * whole machine, not the instance.
+	 */
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
+		params->acpi_rsdp_addr = 0;
+	else
+		params->acpi_rsdp_addr = boot_params.acpi_rsdp_addr;
 
 	/* Default APM info */
 	memset(&params->apm_bios_info, 0, sizeof(params->apm_bios_info));
@@ -267,8 +308,15 @@ setup_boot_parameters(struct kimage *image, struct boot_params *params,
 		ret = crash_setup_memmap_entries(image, params);
 		if (ret)
 			return ret;
-	} else
+	} else if (image->type == KEXEC_TYPE_MULTIKERNEL) {
+		/*
+		 * Don't setup e820 here for multikernel - each loader
+		 * (vmlinux, bzImage) has its own setup_e820_entries_multikernel()
+		 * that handles this appropriately after setup_boot_parameters().
+		 */
+	} else {
 		setup_e820_entries(params);
+	}
 
 	nr_e820_entries = params->e820_entries;
 
@@ -295,11 +343,21 @@ setup_boot_parameters(struct kimage *image, struct boot_params *params,
 	}
 
 #ifdef CONFIG_EFI
-	/* Setup EFI state */
-	setup_efi_state(params, params_load_addr, efi_map_offset, efi_map_sz,
-			setup_data_offset);
-	setup_data_offset += sizeof(struct setup_data) +
-			sizeof(struct efi_setup_data);
+	/*
+	 * A spawn kernel gets no EFI state. It runs alongside the kernel that
+	 * owns the firmware, so entering virtual mode on the same runtime
+	 * services and enumerating variables concurrently would corrupt state
+	 * the host is using. It also has no business reserving the host's EFI
+	 * memory regions: its memory map is the instance partition.
+	 */
+	if (image->type != KEXEC_TYPE_MULTIKERNEL) {
+		setup_efi_state(params, params_load_addr, efi_map_offset,
+				efi_map_sz, setup_data_offset);
+		setup_data_offset += sizeof(struct setup_data) +
+				sizeof(struct efi_setup_data);
+	} else {
+		memset(&params->efi_info, 0, sizeof(params->efi_info));
+	}
 #endif
 
 	if (IS_ENABLED(CONFIG_IMA_KEXEC)) {
@@ -308,6 +366,14 @@ setup_boot_parameters(struct kimage *image, struct boot_params *params,
 				setup_data_offset);
 		setup_data_offset += sizeof(struct setup_data) +
 				     sizeof(struct ima_setup_data);
+	}
+
+	if (IS_ENABLED(CONFIG_MULTIKERNEL)) {
+		/* Point the spawn kernel at its manifest */
+		setup_multikernel(image, params, params_load_addr,
+				  setup_data_offset);
+		setup_data_offset += sizeof(struct setup_data) +
+				     sizeof(struct mk_setup_data);
 	}
 
 	/* Setup RNG seed */
@@ -464,6 +530,9 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 	efi_map_sz = efi_get_runtime_map_size();
 	params_cmdline_sz = sizeof(struct boot_params) + cmdline_len +
 				MAX_ELFCOREHDR_STR_LEN;
+	/* A start may bring a command line of its own, of any legal size */
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
+		params_cmdline_sz += COMMAND_LINE_SIZE;
 	params_cmdline_sz = ALIGN(params_cmdline_sz, 16);
 	kbuf.bufsz = params_cmdline_sz + ALIGN(efi_map_sz, 16) +
 				sizeof(struct setup_data) +
@@ -474,6 +543,10 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 	if (IS_ENABLED(CONFIG_IMA_KEXEC))
 		kbuf.bufsz += sizeof(struct setup_data) +
 			      sizeof(struct ima_setup_data);
+
+	if (IS_ENABLED(CONFIG_MULTIKERNEL))
+		kbuf.bufsz += sizeof(struct setup_data) +
+			      sizeof(struct mk_setup_data);
 
 	params = kzalloc(kbuf.bufsz, GFP_KERNEL);
 	if (!params)
@@ -565,6 +638,16 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 				    efi_setup_data_offset);
 	if (ret)
 		goto out_free_params;
+
+	/* For multikernel, setup custom e820 map */
+#ifdef CONFIG_MULTIKERNEL
+	if (image->type == KEXEC_TYPE_MULTIKERNEL) {
+		image->arch.mk_boot_params = bootparam_load_addr;
+		ret = mk_e820_fill(image->mk_instance, params);
+		if (ret)
+			goto out_free_params;
+	}
+#endif
 
 	/* Allocate loader specific data */
 	ldata = kzalloc(sizeof(struct bzimage64_data), GFP_KERNEL);

@@ -35,6 +35,8 @@ void amd_iommu_disable(void);
 int amd_iommu_reenable(int mode);
 int amd_iommu_enable_faulting(void);
 extern int amd_iommu_guest_ir;
+extern int amd_iommu_xt_mode;
+extern const struct amd_iommu_foreign_ops *amd_iommu_foreign;
 extern enum io_pgtable_fmt amd_iommu_pgtable;
 extern int amd_iommu_gpt_level;
 
@@ -163,6 +165,8 @@ static inline void amd_iommu_apply_ivrs_quirks(void) { }
 void amd_iommu_domain_set_pgtable(struct protection_domain *domain,
 				  u64 *root, int mode);
 struct dev_table_entry *get_dev_table(struct amd_iommu *iommu);
+phys_addr_t amd_iommu_loaded_dev_table(struct amd_iommu *iommu, size_t *size);
+void amd_iommu_fill_dev_table(struct amd_iommu *iommu);
 
 extern bool amd_iommu_snp_en;
 #endif

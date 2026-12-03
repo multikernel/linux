@@ -174,6 +174,15 @@ static int modify_irte(struct irq_2_iommu *irq_iommu,
 	index = irq_iommu->irte_index + irq_iommu->sub_handle;
 	irte = &iommu->ir_table->base[index];
 
+	/* The owner's table first, so an entry it refuses leaves both alike */
+	if (dmar_unit_foreign(iommu)) {
+		rc = dmar_foreign->irte_write(iommu->reg_phys, index, 0,
+					      irte_modified->low,
+					      irte_modified->high);
+		if (rc)
+			goto unlock;
+	}
+
 	if ((irte->pst == 1) || (irte_modified->pst == 1)) {
 		/*
 		 * We use cmpxchg16 to atomically update the 128-bit IRTE,
@@ -189,10 +198,12 @@ static int modify_irte(struct irq_2_iommu *irq_iommu,
 	}
 	__iommu_flush_cache(iommu, irte, sizeof(*irte));
 
-	rc = qi_flush_iec(iommu, index, 0);
+	if (!dmar_unit_foreign(iommu))
+		rc = qi_flush_iec(iommu, index, 0);
 
 	/* Update iommu mode according to the IRTE mode */
 	irq_iommu->mode = irte->pst ? IRQ_POSTING : IRQ_REMAPPING;
+unlock:
 	raw_spin_unlock_irqrestore(&irq_2_ir_lock, flags);
 
 	return rc;
@@ -249,6 +260,9 @@ static int clear_entries(struct irq_2_iommu *irq_iommu)
 	bitmap_release_region(iommu->ir_table->bitmap, index,
 			      irq_iommu->irte_mask);
 
+	if (dmar_unit_foreign(iommu))
+		return dmar_foreign->irte_write(iommu->reg_phys, index,
+						irq_iommu->irte_mask, 0, 0);
 	return qi_flush_iec(iommu, index, irq_iommu->irte_mask);
 }
 
@@ -577,6 +591,17 @@ static int intel_setup_irq_remapping(struct intel_iommu *iommu)
 	ir_table->bitmap = bitmap;
 	iommu->ir_table = ir_table;
 
+	if (dmar_unit_foreign(iommu)) {
+		if (dmar_foreign->irte_block(iommu->reg_phys, &ir_table->foreign_first,
+					     &ir_table->foreign_count)) {
+			pr_info("%s: no remapping entries lent\n", iommu->name);
+			goto out_free_ir_domain;
+		}
+		bitmap_fill(bitmap, INTR_REMAP_TABLE_ENTRIES);
+		bitmap_clear(bitmap, ir_table->foreign_first, ir_table->foreign_count);
+		return 0;
+	}
+
 	/*
 	 * If the queued invalidation is already initialized,
 	 * shouldn't disable it.
@@ -710,6 +735,51 @@ static void __init intel_cleanup_irq_remapping(void)
 		pr_warn("Failed to enable irq remapping. You are vulnerable to irq-injection attacks.\n");
 }
 
+/*
+ * The owner writes this kernel's entries into its live table until the unit
+ * is claimed. Both tables hold the same entries, so the modes must match.
+ */
+static int __init intel_prepare_irq_remapping_foreign(void)
+{
+	struct dmar_drhd_unit *drhd;
+	struct intel_iommu *iommu;
+	int eim = -1;
+
+	/* IOAPICs, and the scopes naming them, stay with the owner */
+	if (nr_ioapics) {
+		pr_info("Not remapping interrupts beside foreign IOAPICs\n");
+		return -ENODEV;
+	}
+
+	for_each_iommu(iommu, drhd) {
+		int mode;
+
+		if (!ecap_ir_support(iommu->ecap) ||
+		    !(readl(iommu->reg + DMAR_GSTS_REG) & DMA_GSTS_IRES)) {
+			pr_info("%s: owner does not remap interrupts\n",
+				iommu->name);
+			return -ENODEV;
+		}
+		mode = !!(dmar_readq(iommu->reg + DMAR_IRTA_REG) &
+			  IR_X2APIC_MODE(1));
+		if (eim >= 0 && mode != eim)
+			return -ENODEV;
+		eim = mode;
+	}
+	if (eim < 0)
+		return -ENODEV;
+	eim_mode = eim;
+
+	for_each_iommu(iommu, drhd) {
+		if (intel_setup_irq_remapping(iommu)) {
+			for_each_iommu(iommu, drhd)
+				intel_teardown_irq_remapping(iommu);
+			return -ENODEV;
+		}
+	}
+	return 0;
+}
+
 static int __init intel_prepare_irq_remapping(void)
 {
 	struct dmar_drhd_unit *drhd;
@@ -728,6 +798,9 @@ static int __init intel_prepare_irq_remapping(void)
 
 	if (dmar_table_init() < 0)
 		return -ENODEV;
+
+	if (dmar_foreign)
+		return intel_prepare_irq_remapping_foreign();
 
 	if (intel_cap_audit(CAP_AUDIT_STATIC_IRQR, NULL))
 		return -ENODEV;
@@ -820,7 +893,7 @@ static int __init intel_enable_irq_remapping(void)
 	 * Setup Interrupt-remapping for all the DRHD's now.
 	 */
 	for_each_iommu(iommu, drhd) {
-		if (!ir_pre_enabled(iommu))
+		if (!ir_pre_enabled(iommu) && !dmar_unit_foreign(iommu))
 			iommu_enable_irq_remapping(iommu);
 		setup = true;
 	}
@@ -830,7 +903,9 @@ static int __init intel_enable_irq_remapping(void)
 
 	irq_remapping_enabled = 1;
 
-	set_irq_posting_cap();
+	/* The owner cannot write posted entries naming this kernel's memory */
+	if (!dmar_foreign)
+		set_irq_posting_cap();
 
 	pr_info("Enabled IRQ remapping in %s mode\n", eim_mode ? "x2apic" : "xapic");
 
@@ -1032,7 +1107,7 @@ static void disable_irq_remapping(void)
 	 * Disable Interrupt-remapping for all the DRHD's now.
 	 */
 	for_each_iommu(iommu, drhd) {
-		if (!ecap_ir_support(iommu->ecap))
+		if (!ecap_ir_support(iommu->ecap) || dmar_unit_foreign(iommu))
 			continue;
 
 		iommu_disable_irq_remapping(iommu);
@@ -1059,7 +1134,7 @@ static int reenable_irq_remapping(int eim)
 	 * Setup Interrupt-remapping for all the DRHD's now.
 	 */
 	for_each_iommu(iommu, drhd) {
-		if (!ecap_ir_support(iommu->ecap))
+		if (!ecap_ir_support(iommu->ecap) || dmar_unit_foreign(iommu))
 			continue;
 
 		/* Set up interrupt remapping for iommu.*/
@@ -1116,6 +1191,291 @@ static void prepare_irte(struct irte *irte, int vector, unsigned int dest)
 	irte->vector = vector;
 	irte->dest_id = IRTE_DEST(dest);
 	irte->redir_hint = 1;
+}
+
+/*
+ * This kernel's table already holds its own entries; the owner's quiesced
+ * devices get new ones as their drivers rebind.
+ */
+void intel_irq_remap_claim(struct intel_iommu *iommu)
+{
+	struct ir_table *table = iommu->ir_table;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&irq_2_ir_lock, flags);
+	if (table) {
+		u32 end = table->foreign_first + table->foreign_count;
+
+		iommu_set_irq_remapping(iommu, eim_mode);
+		bitmap_clear(table->bitmap, 0, table->foreign_first);
+		bitmap_clear(table->bitmap, end, INTR_REMAP_TABLE_ENTRIES - end);
+	}
+	raw_spin_unlock_irqrestore(&irq_2_ir_lock, flags);
+}
+
+static struct intel_iommu *remapping_unit(u64 base)
+{
+	struct dmar_drhd_unit *drhd;
+
+	guard(rcu)();
+	drhd = dmar_find_drhd_by_base(base);
+	if (!drhd || !drhd->iommu->ir_table || dmar_unit_foreign(drhd->iommu))
+		return NULL;
+	return drhd->iommu;
+}
+
+/**
+ * intel_irq_remap_units - Register bases of the units this kernel remaps through
+ * @bases: filled with up to @max bases
+ * @max: room in @bases
+ *
+ * Return: the number of units, which may exceed @max.
+ */
+int intel_irq_remap_units(u64 *bases, int max)
+{
+	struct dmar_drhd_unit *drhd;
+	struct intel_iommu *iommu;
+	int n = 0;
+
+	if (!irq_remapping_enabled)
+		return 0;
+	guard(rcu)();
+	for_each_iommu(iommu, drhd) {
+		if (!iommu->ir_table || dmar_unit_foreign(iommu))
+			continue;
+		if (n < max)
+			bases[n] = drhd->reg_base_addr;
+		n++;
+	}
+	return n;
+}
+
+static void clear_block(struct intel_iommu *iommu, u32 first, unsigned int order)
+{
+	memset(iommu->ir_table->base + first, 0, sizeof(struct irte) << order);
+	__iommu_flush_cache(iommu, iommu->ir_table->base + first,
+			    sizeof(struct irte) << order);
+	qi_global_iec(iommu);
+}
+
+/**
+ * intel_irq_remap_reserve - Set entries aside for another kernel
+ * @base: register base of a unit this kernel remaps interrupts through
+ * @order: log2 of the number of entries
+ * @first: set to the first entry
+ *
+ * Return: 0, -ENODEV or -ENOSPC.
+ */
+int intel_irq_remap_reserve(u64 base, unsigned int order, u32 *first)
+{
+	struct intel_iommu *iommu;
+	unsigned long flags;
+	int index, ret = 0;
+
+	raw_spin_lock_irqsave(&irq_2_ir_lock, flags);
+	iommu = remapping_unit(base);
+	index = iommu ? bitmap_find_free_region(iommu->ir_table->bitmap,
+					       INTR_REMAP_TABLE_ENTRIES, order) : -ENODEV;
+	if (index < 0) {
+		ret = iommu ? -ENOSPC : -ENODEV;
+	} else {
+		clear_block(iommu, index, order);
+		*first = index;
+	}
+	raw_spin_unlock_irqrestore(&irq_2_ir_lock, flags);
+	return ret;
+}
+
+/**
+ * intel_irq_remap_release - Free a block from intel_irq_remap_reserve()
+ * @base: register base of the unit
+ * @first: the first entry
+ * @order: log2 of the number of entries
+ */
+void intel_irq_remap_release(u64 base, u32 first, unsigned int order)
+{
+	struct intel_iommu *iommu;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&irq_2_ir_lock, flags);
+	iommu = remapping_unit(base);
+	if (iommu) {
+		clear_block(iommu, first, order);
+		bitmap_release_region(iommu->ir_table->bitmap, first, order);
+	}
+	raw_spin_unlock_irqrestore(&irq_2_ir_lock, flags);
+}
+
+/**
+ * intel_irq_remap_msi_dest - Destination of an MSI entry another kernel composed
+ * @low: the entry's low 64 bits
+ * @apicid: set to the destination APIC ID
+ *
+ * Return: 0, or -EINVAL unless the entry is present, remapped rather than
+ * posted, and delivered fixed to one physical destination.
+ */
+int intel_irq_remap_msi_dest(u64 low, u32 *apicid)
+{
+	struct irte irte = { .low = low };
+
+	if (!irte.present || irte.pst || irte.dst_mode ||
+	    irte.dlvry_mode != APIC_DELIVERY_MODE_FIXED || irte.r_res0 ||
+	    irte.r_res1)
+		return -EINVAL;
+	if (!eim_mode && (irte.dest_id & ~IRTE_DEST(0xff)))
+		return -EINVAL;
+	*apicid = eim_mode ? irte.dest_id : irte.dest_id >> 8;
+	return 0;
+}
+
+/**
+ * intel_irq_remap_msi_source - Source verification of a function's MSI entries
+ * @pdev: the function
+ *
+ * Return: the high 64 bits this kernel writes into the MSI entries of @pdev.
+ */
+u64 intel_irq_remap_msi_source(struct pci_dev *pdev)
+{
+	struct irte irte = {};
+
+	set_msi_sid(&irte, pdev);
+	return irte.high;
+}
+
+static bool irte_source_passes(const struct irte *irte, u16 rid)
+{
+	switch (irte->svt) {
+	case SVT_VERIFY_SID_SQ:
+		return irte->sq != SQ_ALL_16 || irte->sid == rid;
+	case SVT_VERIFY_BUS:
+		return PCI_BUS_NUM(rid) >= PCI_BUS_NUM(irte->sid) &&
+		       PCI_BUS_NUM(rid) <= (irte->sid & 0xff);
+	}
+	return true;
+}
+
+/**
+ * intel_irq_remap_msi_source_grouped - Whether a function's source
+ * verification passes its IOMMU group only
+ * @pdev: the function
+ *
+ * Behind a bridge that takes over requester IDs, the entries of @pdev
+ * verify the bridge's alias or its bus, which every function behind the
+ * bridge passes. Those share the IOMMU group of @pdev. Functions whose
+ * aliases only share a bus may not.
+ *
+ * Return: false if a function of another group passes for @pdev.
+ */
+bool intel_irq_remap_msi_source_grouped(struct pci_dev *pdev)
+{
+	struct pci_dev *other = NULL;
+	struct irte irte = {};
+
+	set_msi_sid(&irte, pdev);
+	for_each_pci_dev(other) {
+		if (pci_domain_nr(other->bus) == pci_domain_nr(pdev->bus) &&
+		    other->dev.iommu_group != pdev->dev.iommu_group &&
+		    irte_source_passes(&irte, pci_dev_id(other))) {
+			pci_dev_put(other);
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * intel_irq_remap_msi_device - The function an entry's source verification names
+ * @base: register base of the unit
+ * @high: the entry's high 64 bits
+ *
+ * Only an entry that verifies a full requester ID names one function; one
+ * that verifies a bus range, or nothing, names none.
+ *
+ * Return: the function, with a reference, or NULL.
+ */
+struct pci_dev *intel_irq_remap_msi_device(u64 base, u64 high)
+{
+	struct irte irte = { .high = high };
+	struct dmar_drhd_unit *drhd;
+	int segment;
+
+	if (irte.svt != SVT_VERIFY_SID_SQ || irte.sq != SQ_ALL_16)
+		return NULL;
+	scoped_guard(rcu) {
+		drhd = dmar_find_drhd_by_base(base);
+		if (!drhd)
+			return NULL;
+		segment = drhd->segment;
+	}
+	return pci_get_domain_bus_and_slot(segment, PCI_BUS_NUM(irte.sid),
+					   irte.sid & 0xff);
+}
+
+/**
+ * intel_irq_remap_clear_source - Clear the entries of a block that name a function
+ * @base: register base of the unit
+ * @first: the block's first entry
+ * @count: entries in the block
+ * @high: the function's high 64 bits, from intel_irq_remap_msi_source()
+ */
+void intel_irq_remap_clear_source(u64 base, u32 first, u32 count, u64 high)
+{
+	struct intel_iommu *iommu;
+	struct irte *entry;
+	unsigned long flags;
+	u32 i;
+
+	raw_spin_lock_irqsave(&irq_2_ir_lock, flags);
+	iommu = remapping_unit(base);
+	for (i = 0; iommu && i < count && first + i < INTR_REMAP_TABLE_ENTRIES; i++) {
+		entry = iommu->ir_table->base + first + i;
+		if (!entry->present || entry->high != high)
+			continue;
+		WRITE_ONCE(entry->low, 0);
+		WRITE_ONCE(entry->high, 0);
+		__iommu_flush_cache(iommu, entry, sizeof(*entry));
+		qi_flush_iec(iommu, first + i, 0);
+	}
+	raw_spin_unlock_irqrestore(&irq_2_ir_lock, flags);
+}
+
+/**
+ * intel_irq_remap_write - Write an entry another kernel composed
+ * @base: register base of the unit
+ * @index: the entry, which the caller has checked against its block
+ * @mask: with a zero entry, clear 1 << @mask entries from @index
+ * @low: the entry's low 64 bits
+ * @high: the entry's high 64 bits
+ *
+ * Return: 0 or a negative errno.
+ */
+int intel_irq_remap_write(u64 base, u32 index, u32 mask, u64 low, u64 high)
+{
+	struct intel_iommu *iommu;
+	struct irte *entry, *end;
+	unsigned long flags;
+	int ret = -ENODEV;
+
+	if (mask && (low || high))
+		return -EINVAL;
+
+	raw_spin_lock_irqsave(&irq_2_ir_lock, flags);
+	iommu = remapping_unit(base);
+	if (iommu && mask > ecap_max_handle_mask(iommu->ecap))
+		ret = -EINVAL;
+	else if (iommu && index + (1U << mask) <= INTR_REMAP_TABLE_ENTRIES) {
+		entry = iommu->ir_table->base + index;
+		end = entry + (1U << mask);
+		for (; entry < end; entry++) {
+			WRITE_ONCE(entry->low, low);
+			WRITE_ONCE(entry->high, high);
+		}
+		__iommu_flush_cache(iommu, iommu->ir_table->base + index,
+				    sizeof(struct irte) << mask);
+		ret = qi_flush_iec(iommu, index, mask);
+	}
+	raw_spin_unlock_irqrestore(&irq_2_ir_lock, flags);
+	return ret;
 }
 
 struct irq_remap_ops intel_irq_remap_ops = {

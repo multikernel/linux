@@ -146,6 +146,8 @@ int create_memory_block_devices(unsigned long start, unsigned long size,
 				struct vmem_altmap *altmap,
 				struct memory_group *group);
 void remove_memory_block_devices(unsigned long start, unsigned long size);
+int create_online_memory_block_device(unsigned long start, int nid,
+				      struct zone *zone);
 extern void memory_dev_init(void);
 extern int memory_notify(unsigned long val, void *v);
 extern struct memory_block *find_memory_block(unsigned long section_nr);

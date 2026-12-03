@@ -2084,8 +2084,17 @@ config ARCH_SUPPORTS_KEXEC_SIG_FORCE
 config ARCH_SUPPORTS_KEXEC_BZIMAGE_VERIFY_SIG
 	def_bool y
 
+config ARCH_SUPPORTS_KEXEC_VMLINUX_VERIFY_SIG
+	def_bool MULTIKERNEL
+
 config ARCH_SUPPORTS_KEXEC_JUMP
 	def_bool y
+
+config ARCH_SUPPORTS_MULTIKERNEL
+	def_bool X86_64
+
+config ARCH_HAS_MK_HOST_PARK
+	def_bool X86_64
 
 config ARCH_SUPPORTS_CRASH_DUMP
 	def_bool X86_64 || (X86_32 && HIGHMEM)
@@ -2828,7 +2837,7 @@ config PCI_DIRECT
 config PCI_MMCONFIG
 	bool "Support mmconfig PCI config space access" if X86_64
 	default y
-	depends on PCI && (ACPI || JAILHOUSE_GUEST)
+	depends on PCI && (ACPI || JAILHOUSE_GUEST || MULTIKERNEL)
 	depends on X86_64 || (PCI_GOANY || PCI_GOMMCONFIG)
 
 config PCI_OLPC

@@ -36,5 +36,4 @@
 #define	LINUX_REBOOT_CMD_KEXEC		0x45584543
 
 
-
 #endif /* _UAPI_LINUX_REBOOT_H */

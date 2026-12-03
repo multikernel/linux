@@ -36,6 +36,12 @@ void __init add_dtb(u64 data)
 	initial_dtb = data + offsetof(struct setup_data, data);
 }
 
+/* A tree that a setup_data entry points at rather than carries */
+void __init set_dtb(u64 phys)
+{
+	initial_dtb = phys;
+}
+
 /*
  * CE4100 ids. Will be moved to machine_device_initcall() once we have it.
  */
@@ -60,15 +66,23 @@ struct device_node *pcibios_get_phb_of_node(struct pci_bus *bus)
 {
 	struct device_node *np;
 
+	/* A host bridge created from its node already knows it */
+	if (bus->bridge->of_node)
+		return of_node_get(bus->bridge->of_node);
+	if (bus->bridge->parent && bus->bridge->parent->of_node)
+		return of_node_get(bus->bridge->parent->of_node);
+
 	for_each_node_by_type(np, "pci") {
 		const void *prop;
 		unsigned int bus_min;
+		u32 domain = 0;
 
 		prop = of_get_property(np, "bus-range", NULL);
 		if (!prop)
 			continue;
 		bus_min = be32_to_cpup(prop);
-		if (bus->number == bus_min)
+		of_property_read_u32(np, "linux,pci-domain", &domain);
+		if (bus->number == bus_min && pci_domain_nr(bus) == domain)
 			return np;
 	}
 	return NULL;
@@ -305,6 +319,10 @@ void __init x86_flattree_get_config(void)
 void __init x86_dtb_init(void)
 {
 	if (!of_have_populated_dt())
+		return;
+
+	/* A platform that already chose its SMP parser keeps it */
+	if (x86_init.mpparse.get_smp_config != default_get_smp_config)
 		return;
 
 	dtb_setup_hpet();

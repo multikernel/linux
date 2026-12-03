@@ -111,6 +111,15 @@ PHDRS {
 	note PT_NOTE FLAGS(0);          /* ___ */
 }
 
+#if defined(CONFIG_X86_64) && defined(CONFIG_MULTIKERNEL)
+#define MULTIKERNEL_RELOCATE_KERNEL				\
+	. = ALIGN(0x100);					\
+	*(.text..multikernel_relocate);				\
+	*(.data..multikernel_relocate);
+#else
+#define MULTIKERNEL_RELOCATE_KERNEL
+#endif
+
 SECTIONS
 {
 #ifdef CONFIG_X86_32
@@ -182,6 +191,7 @@ SECTIONS
 
 		DATA_DATA
 		CONSTRUCTORS
+		MULTIKERNEL_RELOCATE_KERNEL
 
 		/* rarely changed data like cpu maps */
 		READ_MOSTLY_DATA(INTERNODE_CACHE_BYTES)

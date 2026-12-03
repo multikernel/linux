@@ -33,7 +33,32 @@ struct dmar_dev_scope {
 	u8 devfn;
 };
 
+struct pci_dev;
+
+/*
+ * VT-d units another kernel drives, left alone here until intel_iommu_claim().
+ * Set before detect_intel_iommu().
+ */
+struct dmar_unit_desc {
+	u64	base;			/* register base	*/
+	u64	size;			/* size of register set */
+	u16	segment;		/* PCI domain		*/
+	int	node;			/* NUMA node, or NUMA_NO_NODE */
+};
+
+struct dmar_foreign_ops {
+	/* The @i-th unit, or -ENOENT past the last */
+	int (*unit)(int i, struct dmar_unit_desc *desc);
+	int (*device_unit)(struct pci_dev *pdev, u64 *base);
+	int (*irte_block)(u64 base, u32 *first, u32 *count);
+	/* Have the owner write an entry; a zero one with @mask clears 1 << @mask */
+	int (*irte_write)(u64 base, u32 index, u32 mask, u64 low, u64 high);
+};
+
 #ifdef CONFIG_DMAR_TABLE
+void dmar_set_foreign_ops(const struct dmar_foreign_ops *ops);
+int dmar_unit_get(int i, struct dmar_unit_desc *desc);
+int dmar_device_unit(struct pci_dev *pdev, u64 *base);
 extern struct acpi_table_header *dmar_tbl;
 struct dmar_drhd_unit {
 	struct list_head list;		/* list of drhd units	*/
@@ -46,6 +71,7 @@ struct dmar_drhd_unit {
 	u8	ignored:1; 		/* ignore drhd		*/
 	u8	include_all:1;
 	u8	gfx_dedicated:1;	/* graphic dedicated	*/
+	u8	foreign:1;		/* another kernel drives it */
 	struct intel_iommu *iommu;
 };
 
@@ -74,12 +100,12 @@ extern struct list_head dmar_drhd_units;
 #define for_each_active_drhd_unit(drhd)					\
 	list_for_each_entry_rcu(drhd, &dmar_drhd_units, list,		\
 				dmar_rcu_check())			\
-		if (drhd->ignored) {} else
+		if (drhd->ignored || drhd->foreign) {} else
 
 #define for_each_active_iommu(i, drhd)					\
 	list_for_each_entry_rcu(drhd, &dmar_drhd_units, list,		\
 				dmar_rcu_check())			\
-		if (i=drhd->iommu, drhd->ignored) {} else
+		if (i = drhd->iommu, drhd->ignored || drhd->foreign) {} else
 
 #define for_each_iommu(i, drhd)						\
 	list_for_each_entry_rcu(drhd, &dmar_drhd_units, list,		\
@@ -134,6 +160,54 @@ static inline void dmar_fault_dump_ptes(struct intel_iommu *iommu, u16 source_id
 					unsigned long long addr, u32 pasid) {}
 #endif
 
+#if defined(CONFIG_INTEL_IOMMU) && defined(CONFIG_IRQ_REMAP)
+/* Remapping entries another kernel composes and this one writes */
+int intel_irq_remap_units(u64 *bases, int max);
+int intel_irq_remap_reserve(u64 base, unsigned int order, u32 *first);
+void intel_irq_remap_release(u64 base, u32 first, unsigned int order);
+int intel_irq_remap_write(u64 base, u32 index, u32 mask, u64 low, u64 high);
+int intel_irq_remap_msi_dest(u64 low, u32 *apicid);
+u64 intel_irq_remap_msi_source(struct pci_dev *pdev);
+bool intel_irq_remap_msi_source_grouped(struct pci_dev *pdev);
+struct pci_dev *intel_irq_remap_msi_device(u64 base, u64 high);
+void intel_irq_remap_clear_source(u64 base, u32 first, u32 count, u64 high);
+#else
+static inline int intel_irq_remap_units(u64 *bases, int max)
+{
+	return 0;
+}
+static inline int intel_irq_remap_reserve(u64 base, unsigned int order, u32 *first)
+{
+	return -ENODEV;
+}
+static inline void intel_irq_remap_release(u64 base, u32 first, unsigned int order)
+{
+}
+static inline int intel_irq_remap_write(u64 base, u32 index, u32 mask, u64 low, u64 high)
+{
+	return -ENODEV;
+}
+static inline int intel_irq_remap_msi_dest(u64 low, u32 *apicid)
+{
+	return -ENODEV;
+}
+static inline u64 intel_irq_remap_msi_source(struct pci_dev *pdev)
+{
+	return 0;
+}
+static inline bool intel_irq_remap_msi_source_grouped(struct pci_dev *pdev)
+{
+	return false;
+}
+static inline struct pci_dev *intel_irq_remap_msi_device(u64 base, u64 high)
+{
+	return NULL;
+}
+static inline void intel_irq_remap_clear_source(u64 base, u32 first, u32 count, u64 high)
+{
+}
+#endif
+
 #ifdef CONFIG_INTEL_IOMMU
 extern int iommu_detected, no_iommu;
 extern int intel_iommu_init(void);
@@ -145,9 +219,11 @@ extern int dmar_parse_one_satc(struct acpi_dmar_header *hdr, void *arg);
 extern int dmar_release_one_atsr(struct acpi_dmar_header *hdr, void *arg);
 extern int dmar_iommu_hotplug(struct dmar_drhd_unit *dmaru, bool insert);
 extern int dmar_iommu_notify_scope_dev(struct dmar_pci_notify_info *info);
+int intel_iommu_claim(u64 base);
 #else /* !CONFIG_INTEL_IOMMU: */
 static inline int intel_iommu_init(void) { return -ENODEV; }
 static inline void intel_iommu_shutdown(void) { }
+static inline int intel_iommu_claim(u64 base) { return -ENODEV; }
 
 #define	dmar_parse_one_rmrr		dmar_res_noop
 #define	dmar_parse_one_atsr		dmar_res_noop
@@ -176,6 +252,20 @@ static inline int dmar_ir_hotplug(struct dmar_drhd_unit *dmaru, bool insert)
 extern bool dmar_platform_optin(void);
 
 #else /* CONFIG_DMAR_TABLE */
+
+static inline void dmar_set_foreign_ops(const struct dmar_foreign_ops *ops)
+{
+}
+
+static inline int dmar_unit_get(int i, struct dmar_unit_desc *desc)
+{
+	return -ENOENT;
+}
+
+static inline int dmar_device_unit(struct pci_dev *pdev, u64 *base)
+{
+	return -ENODEV;
+}
 
 static inline int dmar_device_add(void *handle)
 {

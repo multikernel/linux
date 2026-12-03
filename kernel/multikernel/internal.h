@@ -1,0 +1,261 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _KERNEL_MULTIKERNEL_INTERNAL_H
+#define _KERNEL_MULTIKERNEL_INTERNAL_H
+
+#include <linux/multikernel.h>
+
+struct mk_dt_config;
+struct mk_cpu_resource_payload;
+
+extern struct mutex mk_instance_mutex;
+extern struct idr mk_instance_idr;
+extern struct list_head mk_instance_list;
+
+/* core.c */
+struct mk_instance *mk_instance_alloc(int id, const char *name);
+int mk_instance_publish(struct mk_instance *instance);
+void mk_instance_free(struct mk_instance *instance);
+
+/* kernfs.c */
+extern struct kernfs_node *mk_root_kn;
+extern struct kernfs_node *mk_instances_kn;
+int mk_create_instance_from_dtb(const char *name, int id, const void *fdt,
+				int chosen_node, int resources_node);
+struct mk_instance *mk_instance_find_by_name(const char *name);
+int mk_instance_destroy(struct mk_instance *instance);
+void mk_instance_remove_dir(struct mk_instance *instance, struct kernfs_node *kn);
+
+/* dts.c */
+int mk_dt_parse_chosen(const void *fdt, int chosen_node,
+		       struct mk_instance *instance);
+int mk_dt_emit_host_tree(void *fdt, const struct mk_instance *instance);
+int mk_dt_emit_framebuffer(void *fdt, const struct mk_instance *instance);
+int mk_dt_parse_resources(const void *fdt, int resources_node,
+			  const char *instance_name, struct mk_dt_config *config);
+int mk_dt_emit_boot_tree(struct mk_instance *instance, void *fdt, size_t size,
+			 int (*chosen)(void *fdt, void *data), void *data);
+int mk_dt_generate_instance_dtb(struct mk_instance *instance,
+				 void **out_dtb, size_t *out_size);
+
+/* overlay.c */
+extern struct kernfs_node *mk_overlay_root_kn;
+extern struct mutex mk_overlay_mutex;
+int mk_overlay_init(void);
+int mk_overlay_rmdir(struct kernfs_node *kn);
+
+/* ipi.c */
+void mk_arm_force_halt(struct mk_instance *instance);
+int mk_instance_alloc_ring(struct mk_instance *instance);
+void mk_instance_free_ring(struct mk_instance *instance);
+
+/* park.c */
+int mk_instance_start_boot_cpu(struct mk_instance *instance,
+			       struct kimage *image);
+int mk_instance_release_spawn_state(struct mk_instance *instance);
+int mk_repark_cpu_to_instance(struct mk_instance *instance, mk_phys_cpu_t phys_cpu);
+int mk_repark_cpu_to_host(struct mk_instance *instance, mk_phys_cpu_t phys_cpu);
+
+/* fault.c */
+#ifdef CONFIG_OF
+void mk_fault_publish(void);
+#else
+static inline void mk_fault_publish(void) { }
+#endif
+
+/* hotplug.c */
+int mk_hotplug_init(void);
+void mk_hotplug_cleanup(void);
+int mk_handle_cpu_remove(struct mk_instance *from, struct mk_cpu_resource_payload *payload,
+			 u32 payload_len);
+
+/*
+ * Move primitives between this kernel and the pool it manages. Valid
+ * only while mk_pool is non-NULL.
+ */
+int mk_pool_cpu_add(mk_phys_cpu_t cpu_id);
+int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags);
+int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label);
+int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
+			  const char *driver_override, u32 flags);
+
+/* Root pool bookkeeping for PCI devices, see core.c */
+bool mk_root_has_pci_device(u16 domain, u8 bus, u8 devfn);
+void mk_root_pci_label(u16 domain, u8 bus, u8 devfn, char *label, size_t size);
+int mk_root_add_pci_device(u16 domain, u8 bus, u8 devfn, const char *label);
+int mk_root_del_pci_device(u16 domain, u8 bus, u8 devfn);
+
+/* baseline.c */
+int mk_baseline_validate_and_initialize(const void *fdt, size_t fdt_size);
+
+/* of_devices.c: a spawn's devices are the nodes of its tree */
+#ifdef CONFIG_OF
+struct device_node *mk_of_pci_node(u16 domain, u8 bus, u8 devfn);
+bool mk_of_pci_node_free(struct device_node *np);
+bool mk_of_pci_free(u16 domain, u8 bus, u8 devfn);
+int mk_of_pci_lend(struct mk_instance *instance, u16 domain, u8 bus, u8 devfn);
+void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn);
+void mk_of_pci_label(u16 domain, u8 bus, u8 devfn, char *label, size_t size);
+#else
+static inline bool mk_of_pci_node_free(struct device_node *np)
+{
+	return false;
+}
+static inline bool mk_of_pci_free(u16 domain, u8 bus, u8 devfn)
+{
+	return false;
+}
+static inline int mk_of_pci_lend(struct mk_instance *instance, u16 domain,
+				 u8 bus, u8 devfn)
+{
+	return -ENOENT;
+}
+static inline void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn)
+{
+}
+static inline void mk_of_pci_label(u16 domain, u8 bus, u8 devfn, char *label,
+				   size_t size)
+{
+}
+#endif
+
+/* manifest.c */
+phys_addr_t mk_manifest_phys(void);
+
+/* pci.c, dts.c */
+struct pci_bus;
+#ifdef CONFIG_PCI
+void mk_pci_bus_describe(struct pci_bus *bus, struct mk_pci_bus_desc *desc);
+int mk_dt_emit_pci_buses(void *fdt);
+#else
+static inline void mk_pci_bus_describe(struct pci_bus *bus,
+				       struct mk_pci_bus_desc *desc)
+{
+}
+static inline int mk_dt_emit_pci_buses(void *fdt)
+{
+	return 0;
+}
+#endif
+
+/* lease.c */
+struct pci_dev;
+#ifdef CONFIG_PCI
+bool mk_lease_held(struct pci_dev *pdev);
+bool mk_lease_driven(struct pci_dev *pdev);
+int mk_lease_bind(struct pci_dev *pdev);
+int mk_lease_unbind(struct pci_dev *pdev);
+int mk_lease_grant(struct mk_instance *instance, struct pci_dev *pdev);
+void mk_lease_fence(struct mk_instance *instance, struct pci_dev *pdev);
+int mk_instance_grant_devices(struct mk_instance *instance);
+void mk_instance_fence_devices(struct mk_instance *instance);
+int mk_instance_map_devices(struct mk_instance *instance, phys_addr_t start,
+			    size_t size);
+void mk_instance_unmap_devices(struct mk_instance *instance,
+			       phys_addr_t start, size_t size);
+int mk_instance_allow_cpu_msi(struct mk_instance *instance, mk_phys_cpu_t cpu);
+void mk_instance_forbid_cpu_msi(struct mk_instance *instance, mk_phys_cpu_t cpu);
+
+/* pciback.c: config space of a leased function, served to its instance */
+int mk_pciback_lend(struct mk_instance *instance, struct pci_dev *pdev);
+#else
+static inline bool mk_lease_held(struct pci_dev *pdev)
+{
+	return false;
+}
+static inline bool mk_lease_driven(struct pci_dev *pdev)
+{
+	return false;
+}
+static inline int mk_lease_bind(struct pci_dev *pdev)
+{
+	return 0;
+}
+static inline int mk_lease_unbind(struct pci_dev *pdev)
+{
+	return 0;
+}
+static inline int mk_lease_grant(struct mk_instance *instance,
+				 struct pci_dev *pdev)
+{
+	return -ENODEV;
+}
+static inline void mk_lease_fence(struct mk_instance *instance,
+				  struct pci_dev *pdev)
+{
+}
+static inline int mk_instance_grant_devices(struct mk_instance *instance)
+{
+	return 0;
+}
+static inline void mk_instance_fence_devices(struct mk_instance *instance)
+{
+}
+static inline int mk_instance_map_devices(struct mk_instance *instance,
+					  phys_addr_t start, size_t size)
+{
+	return 0;
+}
+static inline void mk_instance_unmap_devices(struct mk_instance *instance,
+					     phys_addr_t start, size_t size)
+{
+}
+static inline int mk_instance_allow_cpu_msi(struct mk_instance *instance,
+					    mk_phys_cpu_t cpu)
+{
+	return 0;
+}
+static inline void mk_instance_forbid_cpu_msi(struct mk_instance *instance,
+					      mk_phys_cpu_t cpu)
+{
+}
+#endif
+
+/*
+ * iommu.c: keep the DMA of a leased PCI function inside its instance's
+ * memory, where it sits behind an IOMMU. Called with the lease held.
+ */
+#ifdef CONFIG_MULTIKERNEL_IOMMU
+int mk_iommu_claim(struct pci_dev *pdev, void *owner);
+void mk_iommu_unclaim(struct pci_dev *pdev);
+bool mk_iommu_group_shared(struct pci_dev *pdev);
+void mk_iommu_reprobe_group(struct pci_dev *pdev);
+int mk_iommu_confine(struct mk_instance *instance, struct pci_dev *pdev);
+int mk_iommu_allow_msi(struct pci_dev *pdev, phys_addr_t doorbell);
+int mk_iommu_map(struct pci_dev *pdev, phys_addr_t start, size_t size);
+void mk_iommu_unmap(struct pci_dev *pdev, phys_addr_t start, size_t size);
+#else
+static inline int mk_iommu_claim(struct pci_dev *pdev, void *owner)
+{
+	return 0;
+}
+static inline void mk_iommu_unclaim(struct pci_dev *pdev)
+{
+}
+static inline bool mk_iommu_group_shared(struct pci_dev *pdev)
+{
+	return false;
+}
+static inline void mk_iommu_reprobe_group(struct pci_dev *pdev)
+{
+}
+static inline int mk_iommu_confine(struct mk_instance *instance,
+				   struct pci_dev *pdev)
+{
+	return 0;
+}
+static inline int mk_iommu_allow_msi(struct pci_dev *pdev, phys_addr_t doorbell)
+{
+	return 0;
+}
+static inline int mk_iommu_map(struct pci_dev *pdev, phys_addr_t start,
+			       size_t size)
+{
+	return 0;
+}
+static inline void mk_iommu_unmap(struct pci_dev *pdev, phys_addr_t start,
+				  size_t size)
+{
+}
+#endif
+
+#endif /* _KERNEL_MULTIKERNEL_INTERNAL_H */

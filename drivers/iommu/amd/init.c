@@ -155,7 +155,7 @@ enum io_pgtable_fmt amd_iommu_pgtable = AMD_IOMMU_V1;
 int amd_iommu_gpt_level = PAGE_MODE_4_LEVEL;
 
 int amd_iommu_guest_ir = AMD_IOMMU_GUEST_IR_VAPIC;
-static int amd_iommu_xt_mode = IRQ_REMAP_XAPIC_MODE;
+int amd_iommu_xt_mode = IRQ_REMAP_XAPIC_MODE;
 
 static bool amd_iommu_detected;
 static bool amd_iommu_disabled __initdata;
@@ -726,6 +726,21 @@ static void __init free_alias_table(struct amd_iommu_pci_seg *pci_seg)
 	free_pages((unsigned long)pci_seg->alias_table,
 		   get_order(pci_seg->alias_table_size));
 	pci_seg->alias_table = NULL;
+}
+
+static inline void *iommu_memremap(unsigned long paddr, size_t size)
+{
+	phys_addr_t phys;
+
+	if (!paddr)
+		return NULL;
+
+	phys = __sme_clr(paddr);
+
+	if (cc_platform_has(CC_ATTR_HOST_MEM_ENCRYPT))
+		return (__force void *)ioremap_encrypted(phys, size);
+	else
+		return memremap(phys, size, MEMREMAP_WB);
 }
 
 /*
@@ -3318,9 +3333,335 @@ static int __init iommu_go_to_state(enum iommu_init_state state)
 }
 
 #ifdef CONFIG_IRQ_REMAP
+/*
+ * IOMMUs that another kernel drives, which this kernel knows of from that
+ * kernel rather than from an IVRS. Its functions are attached and their
+ * interrupts remapped as usual, in remapping tables of this kernel's own
+ * that no IOMMU loads. Meanwhile the owner writes the same remapping
+ * entries into the table that is loaded, and here nothing writes a
+ * register or the device table, which is the owner's, and commands are
+ * dropped. Once the owner is gone, amd_iommu_claim() writes the device
+ * table from what this kernel attached.
+ */
+const struct amd_iommu_foreign_ops *amd_iommu_foreign __ro_after_init;
+
+void __init amd_iommu_set_foreign_ops(const struct amd_iommu_foreign_ops *ops)
+{
+	amd_iommu_foreign = ops;
+}
+
+static struct amd_iommu_pci_seg *__init foreign_pci_segment(u16 id, u16 last_bdf)
+{
+	struct amd_iommu_pci_seg *pci_seg;
+
+	for_each_pci_segment(pci_seg)
+		if (pci_seg->id == id)
+			return pci_seg;
+
+	pci_seg = kzalloc(sizeof(*pci_seg), GFP_KERNEL);
+	if (!pci_seg)
+		return NULL;
+	pci_seg->id = id;
+	pci_seg->last_bdf = last_bdf;
+	pci_seg->dev_table_size     = tbl_size(DEV_TABLE_ENTRY_SIZE, last_bdf);
+	pci_seg->alias_table_size   = tbl_size(ALIAS_TABLE_ENTRY_SIZE, last_bdf);
+	pci_seg->rlookup_table_size = tbl_size(RLOOKUP_TABLE_ENTRY_SIZE, last_bdf);
+	init_llist_head(&pci_seg->dev_data_list);
+	INIT_LIST_HEAD(&pci_seg->unity_map);
+
+	if (alloc_alias_table(pci_seg) || alloc_rlookup_table(pci_seg) ||
+	    alloc_irq_lookup_table(pci_seg)) {
+		free_irq_lookup_table(pci_seg);
+		free_rlookup_table(pci_seg);
+		free_alias_table(pci_seg);
+		kfree(pci_seg);
+		return NULL;
+	}
+	list_add_tail(&pci_seg->list, &amd_iommu_pci_seg_list);
+	return pci_seg;
+}
+
+/*
+ * The device table of a foreign segment is the one its owner loaded. An
+ * IOMMU takes a write to its device table register as two halves, so a
+ * running one cannot be moved to a table of this kernel's when it is
+ * claimed. The owner's is read here and written from the claim on.
+ */
+static int __init foreign_map_dev_table(struct amd_iommu *iommu)
+{
+	struct amd_iommu_pci_seg *pci_seg = iommu->pci_seg;
+	phys_addr_t phys;
+	size_t size;
+
+	if (pci_seg->dev_table)
+		return 0;
+	phys = amd_iommu_loaded_dev_table(iommu, &size);
+	if (size < pci_seg->dev_table_size)
+		return -EOPNOTSUPP;
+	pci_seg->dev_table = iommu_memremap(phys, pci_seg->dev_table_size);
+	return pci_seg->dev_table ? 0 : -ENOMEM;
+}
+
+/*
+ * What the IVHD says at boot, from the IOMMU itself. The format of the
+ * remapping entries is the one the owner runs, as both tables hold the
+ * same destinations. No guest page tables and no page requests: both need
+ * the IOMMU's own PCI function, which this kernel does not have.
+ */
+static int __init foreign_features(struct amd_iommu *iommu)
+{
+	u64 ctrl = readq(iommu->mmio_base + MMIO_CONTROL_OFFSET);
+	bool ga = ctrl & BIT_ULL(CONTROL_GA_EN);
+
+	iommu->features = readq(iommu->mmio_base + MMIO_EXT_FEATURES);
+	iommu->features2 = readq(iommu->mmio_base + MMIO_EXT_FEATURES2);
+
+	if (!list_empty(&amd_iommu_list)) {
+		if (AMD_IOMMU_GUEST_IR_GA(amd_iommu_guest_ir) != ga)
+			return -EOPNOTSUPP;
+		if ((iommu->features & ~(FEATURE_GT | FEATURE_PPR)) != amd_iommu_efr ||
+		    iommu->features2 != amd_iommu_efr2)
+			pr_warn("iommu at %llx: features differ from the first, which are used\n",
+				iommu->mmio_phys);
+		return 0;
+	}
+	amd_iommu_efr = iommu->features & ~(FEATURE_GT | FEATURE_PPR);
+	amd_iommu_efr2 = iommu->features2;
+	amd_iommu_guest_ir = ga ? AMD_IOMMU_GUEST_IR_LEGACY_GA :
+				  AMD_IOMMU_GUEST_IR_LEGACY;
+	if (ga && (ctrl & BIT_ULL(CONTROL_XT_EN)))
+		amd_iommu_xt_mode = IRQ_REMAP_X2APIC_MODE;
+	return 0;
+}
+
+static int __init foreign_add(const struct amd_iommu_unit_desc *desc, u16 last_bdf)
+{
+	struct amd_iommu_pci_seg *pci_seg;
+	struct amd_iommu_unit_map range;
+	struct amd_iommu *iommu;
+	int i, j, ret;
+
+	if (amd_iommus_present >= MAX_IOMMUS)
+		return -ENOSPC;
+	pci_seg = foreign_pci_segment(desc->segment, last_bdf);
+	if (!pci_seg)
+		return -ENOMEM;
+	iommu = kzalloc(sizeof(*iommu), GFP_KERNEL);
+	if (!iommu)
+		return -ENOMEM;
+	raw_spin_lock_init(&iommu->lock);
+	iommu->foreign = true;
+	iommu->pci_seg = pci_seg;
+	iommu->cap = desc->cap;
+	iommu->mmio_phys = desc->base;
+	iommu->mmio_phys_end = desc->size;
+	iommu->mmio_base = iommu_map_mmio_space(desc->base, desc->size);
+	if (!iommu->mmio_base) {
+		kfree(iommu);
+		return -ENOMEM;
+	}
+	ret = foreign_map_dev_table(iommu);
+	if (!ret)
+		ret = foreign_features(iommu);
+	if (!ret && (alloc_cwwb_sem(iommu) || alloc_command_buffer(iommu) ||
+		     alloc_event_buffer(iommu)))
+		ret = -ENOMEM;
+	if (ret) {
+		free_cwwb_sem(iommu);
+		free_command_buffer(iommu);
+		free_event_buffer(iommu);
+		iommu_unmap_mmio_space(iommu);
+		kfree(iommu);
+		return ret;
+	}
+	if (iommu->cap & BIT(IOMMU_CAP_NPCACHE)) {
+		iommu_set_dma_strict();
+		amd_iommu_np_cache = true;
+	}
+#ifdef CONFIG_IRQ_REMAP
+	iommu->irte_ops = AMD_IOMMU_GUEST_IR_GA(amd_iommu_guest_ir) ?
+			  &irte_128_ops : &irte_32_ops;
+#endif
+
+	for (i = 0; !amd_iommu_foreign->map(desc->base, i, &range); i++) {
+		if (range.rid + range.count - 1 > pci_seg->last_bdf ||
+		    range.devid + range.count - 1 > pci_seg->last_bdf)
+			continue;
+		for (j = 0; j < range.count; j++) {
+			pci_seg->alias_table[range.rid + j] = range.devid + j;
+			pci_seg->rlookup_table[range.rid + j] = iommu;
+			pci_seg->rlookup_table[range.devid + j] = iommu;
+		}
+	}
+	iommu->index = amd_iommus_present++;
+	amd_iommus[iommu->index] = iommu;
+	list_add_tail(&iommu->list, &amd_iommu_list);
+	pr_info("iommu%d at %llx: driven by another kernel\n", iommu->index,
+		desc->base);
+	return 0;
+}
+
+/* The highest device ID behind any IOMMU of a segment, rounded to its bus */
+static u16 __init foreign_last_bdf(u16 segment)
+{
+	struct amd_iommu_unit_desc desc;
+	struct amd_iommu_unit_map range;
+	u32 last = 0;
+	int i, j;
+
+	for (i = 0; !amd_iommu_foreign->unit(i, &desc); i++) {
+		if (desc.segment != segment)
+			continue;
+		for (j = 0; !amd_iommu_foreign->map(desc.base, j, &range); j++)
+			last = max3(last, (u32)range.rid + range.count - 1,
+				    (u32)range.devid + range.count - 1);
+	}
+	return min(last | 0xff, 0xffff);
+}
+
+static int __init foreign_alloc_irq_cache(void)
+{
+	int entry_size = AMD_IOMMU_GUEST_IR_GA(amd_iommu_guest_ir) ?
+			 sizeof(u64) * 2 : sizeof(u32);
+
+	amd_iommu_irq_cache = kmem_cache_create("irq_remap_cache",
+						MAX_IRQS_PER_TABLE * entry_size,
+						DTE_INTTAB_ALIGNMENT, 0, NULL);
+	return amd_iommu_irq_cache ? 0 : -ENOMEM;
+}
+
+/* Interrupts are remapped here only if every IOMMU remaps them */
+static int __init amd_iommu_foreign_setup(void)
+{
+	static int done __initdata = 1;
+	struct amd_iommu_unit_desc desc;
+	bool irq_remap = true;
+	int i, ret;
+
+	if (done <= 0)
+		return done;
+	amd_iommu_pd_alloc_bitmap = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO,
+							     get_order(MAX_DOMAIN_ID / 8));
+	if (!amd_iommu_pd_alloc_bitmap) {
+		done = -ENOMEM;
+		return done;
+	}
+	__set_bit(0, amd_iommu_pd_alloc_bitmap);
+
+	for (i = 0; !amd_iommu_foreign->unit(i, &desc); i++) {
+		ret = foreign_add(&desc, foreign_last_bdf(desc.segment));
+		if (ret) {
+			pr_err("iommu at %llx: cannot be taken over: %d\n",
+			       desc.base, ret);
+			irq_remap = false;
+		}
+		irq_remap &= desc.irq_remap;
+	}
+	amd_iommu_irq_remap = irq_remap && !list_empty(&amd_iommu_list);
+	if (amd_iommu_irq_remap && foreign_alloc_irq_cache())
+		amd_iommu_irq_remap = false;
+	done = list_empty(&amd_iommu_list) ? -ENODEV : 0;
+	return done;
+}
+
+/* IOAPICs, and the device IDs they interrupt under, stay with the owner */
+static int __init amd_iommu_prepare_foreign(void)
+{
+	int ret = amd_iommu_foreign_setup();
+
+	if (ret)
+		return ret;
+	if (amd_iommu_irq_remap && nr_ioapics) {
+		pr_info("Not remapping interrupts beside foreign IOAPICs\n");
+		amd_iommu_irq_remap = false;
+	}
+	return amd_iommu_irq_remap ? 0 : -ENODEV;
+}
+
+/*
+ * Once the PCI buses are there and before a driver binds, as
+ * pci_iommu_init() does for the IOMMUs of this kernel's own.
+ */
+static int __init amd_iommu_foreign_init(void)
+{
+	struct amd_iommu *iommu;
+
+	if (!amd_iommu_foreign || amd_iommu_foreign_setup())
+		return 0;
+
+	for_each_iommu(iommu) {
+		if (irq_remapping_enabled && amd_iommu_create_irq_domain(iommu))
+			pr_err("iommu%d: no interrupt remapping domain\n",
+			       iommu->index);
+		iommu_device_sysfs_add(&iommu->iommu, NULL, amd_iommu_groups,
+				       "ivhd%d", iommu->index);
+		iommu_device_register(&iommu->iommu, &amd_iommu_ops, NULL);
+	}
+	return 0;
+}
+rootfs_initcall(amd_iommu_foreign_init);
+
+/**
+ * amd_iommu_claim - Take over an IOMMU whose owner is gone
+ * @base: register base of the IOMMU
+ *
+ * Gives the IOMMU a command buffer and an event log of this kernel's and
+ * writes its part of the device table. The IOMMU is never turned off on
+ * the way: a function attached here is translated and remapped by the
+ * owner's tables until its entry is written and by this kernel's after,
+ * which hold the same for it. Any other function loses its DMA and its
+ * interrupts.
+ *
+ * Nothing takes the IOMMU's own interrupt, so the event log is not read.
+ *
+ * Return: 0, also for an IOMMU this kernel drives already, or -ENODEV.
+ */
+int amd_iommu_claim(u64 base)
+{
+	static DEFINE_MUTEX(claim_lock);
+	struct amd_iommu *iommu;
+
+	guard(mutex)(&claim_lock);
+
+	for_each_iommu(iommu)
+		if (iommu->mmio_phys == base)
+			break;
+	if (list_entry_is_head(iommu, &amd_iommu_list, list))
+		return -ENODEV;
+	if (!iommu->foreign)
+		return 0;
+
+	iommu_feature_disable(iommu, CONTROL_CMDBUF_EN);
+	iommu_feature_disable(iommu, CONTROL_EVT_INT_EN);
+	iommu_feature_disable(iommu, CONTROL_EVT_LOG_EN);
+	iommu_feature_disable(iommu, CONTROL_GALOG_EN);
+	iommu_feature_disable(iommu, CONTROL_GAINT_EN);
+	iommu_feature_disable(iommu, CONTROL_PPRLOG_EN);
+	iommu_feature_disable(iommu, CONTROL_PPRINT_EN);
+	iommu_disable_irtcachedis(iommu);
+
+	iommu_enable_command_buffer(iommu);
+	iommu_enable_event_buffer(iommu);
+	iommu_enable_irtcachedis(iommu);
+	iommu_enable(iommu);
+
+	/* A command dropped until here is covered by the flush that follows */
+	scoped_guard(raw_spinlock_irqsave, &iommu->lock)
+		iommu->foreign = false;
+	amd_iommu_fill_dev_table(iommu);
+	amd_iommu_flush_all_caches(iommu);
+
+	pr_info("iommu%d at %llx: taken over, DMA translated%s\n", iommu->index,
+		base, amd_iommu_irq_remap ? " and interrupts remapped" : "");
+	return 0;
+}
+
 int __init amd_iommu_prepare(void)
 {
 	int ret;
+
+	if (amd_iommu_foreign)
+		return amd_iommu_prepare_foreign();
 
 	amd_iommu_irq_remap = true;
 
@@ -3337,6 +3678,12 @@ int __init amd_iommu_enable(void)
 {
 	int ret;
 
+	/* The owner has them enabled, in the mode amd_iommu_prepare() read */
+	if (amd_iommu_foreign) {
+		irq_remapping_enabled = 1;
+		return amd_iommu_xt_mode;
+	}
+
 	ret = iommu_go_to_state(IOMMU_ENABLED);
 	if (ret)
 		return ret;
@@ -3347,11 +3694,18 @@ int __init amd_iommu_enable(void)
 
 void amd_iommu_disable(void)
 {
+	/* Others may still interrupt through an IOMMU this kernel shares */
+	if (amd_iommu_foreign)
+		return;
+
 	amd_iommu_suspend();
 }
 
 int amd_iommu_reenable(int mode)
 {
+	if (amd_iommu_foreign)
+		return 0;
+
 	amd_iommu_resume();
 
 	return 0;

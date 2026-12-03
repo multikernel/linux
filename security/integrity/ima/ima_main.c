@@ -1042,17 +1042,31 @@ void ima_kexec_cmdline(int kernel_fd, const void *buf, int size)
 {
 	struct fd f;
 
-	if (!buf || !size)
-		return;
-
 	f = fdget(kernel_fd);
 	if (!f.file)
 		return;
 
-	process_buffer_measurement(file_mnt_idmap(f.file), file_inode(f.file),
+	ima_kexec_cmdline_file(f.file, buf, size);
+	fdput(f);
+}
+
+/**
+ * ima_kexec_cmdline_file - measure kexec cmdline boot args
+ * @file: the file the command line is given for
+ * @buf: pointer to buffer
+ * @size: size of buffer
+ *
+ * For a command line that comes with no kernel to load: a multikernel
+ * instance is started with one through the instance's file.
+ */
+void ima_kexec_cmdline_file(struct file *file, const void *buf, int size)
+{
+	if (!buf || !size)
+		return;
+
+	process_buffer_measurement(file_mnt_idmap(file), file_inode(file),
 				   buf, size, "kexec-cmdline", KEXEC_CMDLINE, 0,
 				   NULL, false, NULL, 0);
-	fdput(f);
 }
 
 /**

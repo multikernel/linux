@@ -1809,6 +1809,13 @@ int __init acpi_mps_check(void)
 {
 #if defined(CONFIG_X86_LOCAL_APIC) && !defined(CONFIG_X86_MPPARSE)
 /* mptable code is not built-in*/
+	/*
+	 * If SMP config was found via alternative means (multikernel, etc.),
+	 * APIC is already set up - no need for MPS tables.
+	 */
+	if (smp_found_config)
+		return 0;
+
 	if (acpi_disabled || acpi_noirq) {
 		pr_warn("MPS support code is not built-in, using acpi=off or acpi=noirq or pci=noacpi may have problem\n");
 		return 1;

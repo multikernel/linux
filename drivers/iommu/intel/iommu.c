@@ -658,6 +658,13 @@ static struct intel_iommu *device_lookup_iommu(struct device *dev, u8 *bus, u8 *
 		dev = &ACPI_COMPANION(dev)->dev;
 
 	rcu_read_lock();
+	if (dmar_foreign) {
+		drhd = pdev ? dmar_foreign_drhd_unit(pdev) : NULL;
+		iommu = drhd ? drhd->iommu : NULL;
+		if (!iommu)
+			goto out;
+		goto got_pdev;
+	}
 	for_each_iommu(iommu, drhd) {
 		if (pdev && segment != drhd->segment)
 			continue;
@@ -1171,7 +1178,8 @@ void iommu_flush_write_buffer(struct intel_iommu *iommu)
 	u32 val;
 	unsigned long flag;
 
-	if (!rwbf_quirk && !cap_rwbf(iommu->cap))
+	/* A foreign unit's registers are its owner's until it is claimed */
+	if (dmar_unit_foreign(iommu) || (!rwbf_quirk && !cap_rwbf(iommu->cap)))
 		return;
 
 	raw_spin_lock_irqsave(&iommu->register_lock, flag);
@@ -2479,6 +2487,12 @@ static bool device_rmrr_is_relaxable(struct device *dev)
  */
 static int device_def_domain_type(struct device *dev)
 {
+	struct device_domain_info *info = dev_iommu_priv_get(dev);
+
+	/* The owner maps a lent device's grant 1:1, so it must DMA to physical addresses */
+	if (dmar_unit_foreign(info->iommu))
+		return IOMMU_DOMAIN_IDENTITY;
+
 	if (dev_is_pci(dev)) {
 		struct pci_dev *pdev = to_pci_dev(dev);
 
@@ -2905,6 +2919,8 @@ static int init_iommu_hw(void)
 	}
 
 	for_each_iommu(iommu, drhd) {
+		if (drhd->foreign)
+			continue;
 		if (drhd->ignored) {
 			/*
 			 * we always have to disable PMRs or DMA may fail on
@@ -3544,12 +3560,16 @@ void intel_iommu_shutdown(void)
 
 	down_write(&dmar_global_lock);
 
-	/* Disable PMRs explicitly here. */
-	for_each_iommu(iommu, drhd)
+	for_each_iommu(iommu, drhd) {
+		if (drhd->foreign)
+			continue;
+
+		/* Disable PMRs explicitly here. */
 		iommu_disable_protect_mem_regions(iommu);
 
-	/* Make sure the IOMMUs are switched off */
-	intel_disable_iommus();
+		/* Make sure the IOMMUs are switched off */
+		iommu_disable_translation(iommu);
+	}
 
 	up_write(&dmar_global_lock);
 }
@@ -3716,6 +3736,57 @@ static __init int tboot_force_iommu(void)
 	return 1;
 }
 
+/*
+ * Devices behind a foreign unit are probed now, in device order as the
+ * IOMMU core expects, so their drivers bind with identity domains. Their
+ * entries go into this kernel's own root table, which the unit loads only
+ * once intel_iommu_claim() takes it over. Until then nothing here touches
+ * the unit's registers, and with no invalidation queue of this kernel's,
+ * qi_submit_sync() flushes nothing.
+ */
+static int __init intel_iommu_init_foreign(void)
+{
+	struct dmar_drhd_unit *drhd;
+	struct intel_iommu *iommu;
+	int ret;
+
+	intel_iommu_debugfs_init();
+
+	down_read(&dmar_global_lock);
+	for_each_iommu(iommu, drhd)
+		if (!ecap_pass_through(iommu->ecap))
+			hw_pass_through = 0;
+
+	ret = si_domain_init(hw_pass_through);
+	if (ret) {
+		if (si_domain) {
+			domain_exit(si_domain);
+			si_domain = NULL;
+		}
+		up_read(&dmar_global_lock);
+		return ret;
+	}
+
+	for_each_iommu(iommu, drhd) {
+		if (iommu_init_domains(iommu) || iommu_alloc_root_entry(iommu)) {
+			pr_err("%s: no root table; cannot be claimed\n", iommu->name);
+			continue;
+		}
+		iommu->flush.flush_context = qi_flush_context;
+		iommu->flush.flush_iotlb = qi_flush_iotlb;
+		pr_info("%s at %llx: driven by another kernel\n",
+			iommu->name, drhd->reg_base_addr);
+
+		iommu_device_sysfs_add(&iommu->iommu, NULL, intel_iommu_groups,
+				       "%s", iommu->name);
+		up_read(&dmar_global_lock);
+		iommu_device_register(&iommu->iommu, &intel_iommu_ops, NULL);
+		down_read(&dmar_global_lock);
+	}
+	up_read(&dmar_global_lock);
+	return 0;
+}
+
 int __init intel_iommu_init(void)
 {
 	int ret = -ENODEV;
@@ -3751,6 +3822,11 @@ int __init intel_iommu_init(void)
 	dmar_register_bus_notifier();
 
 	down_write(&dmar_global_lock);
+
+	if (dmar_foreign) {
+		up_write(&dmar_global_lock);
+		return intel_iommu_init_foreign();
+	}
 
 	if (!no_iommu)
 		intel_iommu_debugfs_init();
@@ -3847,6 +3923,78 @@ int __init intel_iommu_init(void)
 
 out_free_dmar:
 	intel_iommu_free_dmars();
+	up_write(&dmar_global_lock);
+	return ret;
+}
+
+/**
+ * intel_iommu_claim - Take over a foreign unit whose owner is gone
+ * @base: register base of the unit
+ *
+ * The unit's devices were attached at boot to this kernel's root table;
+ * this loads that table and the interrupt table into the unit. Translation
+ * stays on across the switch, so devices bound here keep their DMA. The
+ * caller must have stopped all DMA the owner set up.
+ *
+ * Return: 0 or a negative errno.
+ */
+int intel_iommu_claim(u64 base)
+{
+	struct dmar_drhd_unit *drhd;
+	struct intel_iommu *iommu;
+	int ret;
+
+	down_write(&dmar_global_lock);
+	drhd = dmar_find_drhd_by_base(base);
+	if (!drhd || !drhd->foreign || drhd->ignored || !drhd->iommu->root_entry) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	iommu = drhd->iommu;
+
+	/* The root table type cannot change while translation is on */
+	if ((readl(iommu->reg + DMAR_GSTS_REG) & DMA_GSTS_TES) &&
+	    !!(dmar_readq(iommu->reg + DMAR_RTADDR_REG) & DMA_RTADDR_SMT) !=
+	    !!sm_supported(iommu)) {
+		pr_err("%s: owner runs it in %s mode, this kernel does not\n",
+		       iommu->name, sm_supported(iommu) ? "legacy" : "scalable");
+		ret = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+
+	intel_svm_check(iommu);
+	intel_iommu_init_qi(iommu);
+#ifdef CONFIG_INTEL_IOMMU_SVM
+	if (pasid_supported(iommu) && ecap_prs(iommu->ecap)) {
+		ret = intel_svm_enable_prq(iommu);
+		if (ret)
+			goto out_unlock;
+	}
+#endif
+	ret = dmar_set_interrupt(iommu);
+	if (ret) {
+#ifdef CONFIG_INTEL_IOMMU_SVM
+		if (pasid_supported(iommu) && ecap_prs(iommu->ecap))
+			intel_svm_finish_prq(iommu);
+#endif
+		goto out_unlock;
+	}
+	drhd->foreign = 0;
+	iommu_flush_write_buffer(iommu);
+	intel_irq_remap_claim(iommu);
+	iommu_set_root_entry(iommu);
+	if (!(iommu->gcmd & DMA_GCMD_TE))
+		iommu_enable_translation(iommu);
+	iommu_disable_protect_mem_regions(iommu);
+	intel_iommu_enabled = 1;
+	up_write(&dmar_global_lock);
+
+	iommu_pmu_register(iommu);
+	pr_info("%s: claimed; DMA translated%s by this kernel\n",
+		iommu->name, iommu->ir_table ? " and interrupts remapped" : "");
+	return 0;
+
+out_unlock:
 	up_write(&dmar_global_lock);
 	return ret;
 }
@@ -4349,7 +4497,9 @@ static struct iommu_device *intel_iommu_probe_device(struct device *dev)
 	info->dev = dev;
 	info->iommu = iommu;
 	if (dev_is_pci(dev)) {
-		if (ecap_dev_iotlb_support(iommu->ecap) &&
+		/* The owner's context entry decides whether a device may use ATS */
+		if (!dmar_unit_foreign(iommu) &&
+		    ecap_dev_iotlb_support(iommu->ecap) &&
 		    pci_ats_supported(pdev) &&
 		    dmar_ats_supported(pdev, iommu)) {
 			info->ats_supported = 1;

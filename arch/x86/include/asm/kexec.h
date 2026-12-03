@@ -150,6 +150,10 @@ struct kimage_arch {
 	pud_t *pud;
 	pmd_t *pmd;
 	pte_t *pte;
+
+	/* Multikernel spawn parameters, set by the loader */
+	unsigned long mk_kernel_entry;	/* Physical entry point */
+	unsigned long mk_boot_params;	/* Physical boot_params address */
 };
 #endif /* CONFIG_X86_32 */
 

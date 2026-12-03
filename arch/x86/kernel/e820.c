@@ -1237,6 +1237,9 @@ void __init e820__reserve_resources_late(void)
 	 * Try to bump up RAM regions to reasonable boundaries, to
 	 * avoid stolen RAM:
 	 */
+	if (!x86_platform.legacy.reserve_ram_buffers)
+		return;
+
 	for (i = 0; i < e820_table->nr_entries; i++) {
 		struct e820_entry *entry = &e820_table->entries[i];
 		u64 start, end;
@@ -1290,6 +1293,26 @@ char *__init e820__memory_setup_default(void)
 	e820__update_table(e820_table);
 
 	return who;
+}
+
+/*
+ * Multikernel spawn memory setup - accepts any number of e820 entries
+ * without fallback to legacy BIOS memory probing.
+ */
+char *__init e820__memory_setup_multikernel(void)
+{
+	struct boot_e820_entry *entry = boot_params.e820_table;
+	u32 nr_entries = boot_params.e820_entries;
+
+	while (nr_entries) {
+		e820__range_add(entry->addr, entry->size, entry->type);
+		entry++;
+		nr_entries--;
+	}
+
+	e820__update_table(e820_table);
+
+	return "MULTIKERNEL";
 }
 
 /*
