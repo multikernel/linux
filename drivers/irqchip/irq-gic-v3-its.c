@@ -3790,6 +3790,9 @@ static DEFINE_RAW_SPINLOCK(its_foreign_lock);
 
 static struct its_node *its_foreign_its(struct irq_domain *domain)
 {
+	/* A device's PCI/MSI domain sits on top of the domain of its ITS */
+	if (domain && domain->ops != &its_domain_ops)
+		domain = domain->parent;
 	if (!domain || domain->ops != &its_domain_ops)
 		return NULL;
 	return msi_get_domain_info(domain)->data;
