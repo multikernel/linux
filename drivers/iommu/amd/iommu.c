@@ -150,6 +150,10 @@ static void update_dte256(struct amd_iommu *iommu, struct iommu_dev_data *dev_da
 	struct dev_table_entry *dev_table = get_dev_table(iommu);
 	struct dev_table_entry *ptr = &dev_table[dev_data->devid];
 
+	/* The table is its owner's; amd_iommu_claim() writes this entry */
+	if (iommu->foreign)
+		return;
+
 	spin_lock_irqsave(&dev_data->dte_lock, flags);
 
 	if (!(ptr->data[0] & DTE_FLAG_V)) {
@@ -367,6 +371,15 @@ static struct amd_iommu *rlookup_amd_iommu(struct device *dev)
 	return __rlookup_amd_iommu(seg, PCI_SBDF_TO_DEVID(devid));
 }
 
+/* The device table @iommu has loaded, as its register tells */
+phys_addr_t amd_iommu_loaded_dev_table(struct amd_iommu *iommu, size_t *size)
+{
+	u64 entry = readq(iommu->mmio_base + MMIO_DEV_TABLE_OFFSET);
+
+	*size = ((entry & ~PAGE_MASK) + 1) << 12;
+	return __sme_clr(entry) & PAGE_MASK;
+}
+
 /**
  * amd_iommu_unit_get - Describe the @i-th IOMMU this kernel drives
  * @i: index of the IOMMU
@@ -377,6 +390,7 @@ static struct amd_iommu *rlookup_amd_iommu(struct device *dev)
 int amd_iommu_unit_get(int i, struct amd_iommu_unit_desc *desc)
 {
 	struct amd_iommu *iommu = get_amd_iommu(i);
+	size_t size;
 
 	if (!iommu)
 		return -ENOENT;
@@ -385,6 +399,8 @@ int amd_iommu_unit_get(int i, struct amd_iommu_unit_desc *desc)
 	desc->segment = iommu->pci_seg->id;
 	desc->irq_remap = amd_iommu_irq_remap;
 	desc->cap = iommu->cap;
+	desc->dev_table = amd_iommu_loaded_dev_table(iommu, &size);
+	desc->dev_table_size = size;
 	return 0;
 }
 
@@ -786,7 +802,8 @@ static void iommu_ignore_device(struct amd_iommu *iommu, struct device *dev)
 
 	devid = PCI_SBDF_TO_DEVID(sbdf);
 	pci_seg->rlookup_table[devid] = NULL;
-	memset(&dev_table[devid], 0, sizeof(struct dev_table_entry));
+	if (!iommu->foreign)
+		memset(&dev_table[devid], 0, sizeof(struct dev_table_entry));
 
 	setup_aliases(iommu, dev);
 }
@@ -3073,7 +3090,8 @@ static int amd_iommu_set_dirty_tracking(struct iommu_domain *domain,
 		dte = &get_dev_table(iommu)[dev_data->devid];
 		new = dte->data[0];
 		new = (enable ? new | DTE_FLAG_HAD : new & ~DTE_FLAG_HAD);
-		dte->data[0] = new;
+		if (!iommu->foreign)
+			dte->data[0] = new;
 		spin_unlock(&dev_data->dte_lock);
 
 		/* Flush device DTE */
@@ -3273,6 +3291,9 @@ static void set_dte_irq_entry(struct amd_iommu *iommu, u16 devid,
 	struct dev_table_entry *dte = &get_dev_table(iommu)[devid];
 	struct iommu_dev_data *dev_data = search_dev_data(iommu, devid);
 
+	if (iommu->foreign)
+		return;
+
 	if (dev_data)
 		spin_lock(&dev_data->dte_lock);
 
@@ -3286,6 +3307,69 @@ static void set_dte_irq_entry(struct amd_iommu *iommu, u16 devid,
 
 	if (dev_data)
 		spin_unlock(&dev_data->dte_lock);
+}
+
+static void fill_dte_irq(struct amd_iommu_pci_seg *pci_seg, u16 devid,
+			 struct iommu_dev_data *dev_data)
+{
+	struct dev_table_entry *dte = &pci_seg->dev_table[devid];
+	struct irq_remap_table *table;
+	u64 new = DTE_IRQ_REMAP_ENABLE;
+
+	guard(spinlock_irqsave)(&iommu_table_lock);
+	table = pci_seg->irq_lookup_table[devid];
+	if (table)
+		new |= iommu_virt_to_phys(table->table) | DTE_IRQ_REMAP_INTCTL |
+		       iommu_get_int_tablen(dev_data);
+	if (!amd_iommu_irq_remap)
+		new = 0;
+	if (dev_data)
+		spin_lock(&dev_data->dte_lock);
+	WRITE_ONCE(dte->data[2], new);
+	WRITE_ONCE(dte->data[3], 0);
+	if (dev_data)
+		spin_unlock(&dev_data->dte_lock);
+}
+
+/*
+ * Write the entries of the functions behind @iommu, and of those behind no
+ * IOMMU, into a device table that held another kernel's until now. An
+ * entry is written from the state it is derived from and under the locks
+ * that state changes under, as that state may have changed while writes
+ * were left out. The entry of an attached function changes in place, each
+ * half at once, as its DMA and its interrupts go on. Any other function
+ * gets neither.
+ */
+void amd_iommu_fill_dev_table(struct amd_iommu *iommu)
+{
+	struct amd_iommu_pci_seg *pci_seg = iommu->pci_seg;
+	struct dev_table_entry *dte = pci_seg->dev_table;
+	struct iommu_dev_data *dev_data;
+	struct amd_iommu *behind;
+	u32 devid;
+
+	for (devid = 0; devid <= pci_seg->last_bdf; devid++) {
+		behind = pci_seg->rlookup_table[devid];
+		if (behind && behind != iommu)
+			continue;
+		dev_data = behind ? search_dev_data(iommu, devid) : NULL;
+		if (!dev_data) {
+			fill_dte_irq(pci_seg, devid, NULL);
+			WRITE_ONCE(dte[devid].data[0], DTE_FLAG_V | DTE_FLAG_TV);
+			WRITE_ONCE(dte[devid].data[1], 0);
+			continue;
+		}
+		guard(mutex)(&dev_data->mutex);
+		fill_dte_irq(pci_seg, devid, dev_data);
+		if (dev_data->domain) {
+			dev_update_dte(dev_data, true);
+			continue;
+		}
+		scoped_guard(spinlock_irqsave, &dev_data->dte_lock) {
+			WRITE_ONCE(dte[devid].data[0], DTE_FLAG_V | DTE_FLAG_TV);
+			WRITE_ONCE(dte[devid].data[1], 0);
+		}
+	}
 }
 
 static struct irq_remap_table *get_irq_table(struct amd_iommu *iommu, u16 devid)

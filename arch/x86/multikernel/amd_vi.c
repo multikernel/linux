@@ -207,6 +207,29 @@ static int mk_amd_vi_segment(u64 base)
 	return -ENODEV;
 }
 
+/*
+ * A kernel that takes these IOMMUs over cannot move them to a device table
+ * of its own, so the ones they have loaded outlive this kernel.
+ */
+static int __init mk_amd_vi_preserve(void)
+{
+	struct device_node *told __free(device_node) = mk_amd_vi_next_told(NULL);
+	struct amd_iommu_unit_desc unit;
+	int i, ret;
+
+	if (told)
+		return 0;
+	for (i = 0; !amd_iommu_unit_get(i, &unit); i++) {
+		if (mk_range_preserved(unit.dev_table, unit.dev_table_size))
+			continue;
+		ret = mk_preserve_range(unit.dev_table, unit.dev_table_size);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+late_initcall(mk_amd_vi_preserve);
+
 /* Whether the table of @devid at @unit is that of the IOMMU group of @pdev alone */
 static bool mk_amd_vi_table_grouped(struct pci_dev *pdev, u64 unit, u16 devid)
 {

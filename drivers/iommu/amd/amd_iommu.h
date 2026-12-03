@@ -189,6 +189,8 @@ struct dev_table_entry *amd_iommu_get_ivhd_dte_flags(u16 segid, u16 devid);
 void amd_iommu_domain_set_pgtable(struct protection_domain *domain,
 				  u64 *root, int mode);
 struct dev_table_entry *get_dev_table(struct amd_iommu *iommu);
+phys_addr_t amd_iommu_loaded_dev_table(struct amd_iommu *iommu, size_t *size);
+void amd_iommu_fill_dev_table(struct amd_iommu *iommu);
 struct iommu_dev_data *search_dev_data(struct amd_iommu *iommu, u16 devid);
 
 void amd_iommu_set_dte_v1(struct iommu_dev_data *dev_data,

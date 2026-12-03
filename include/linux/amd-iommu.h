@@ -21,6 +21,8 @@ struct amd_iommu_unit_desc {
 	u16	segment;	/* PCI segment		*/
 	bool	irq_remap;	/* remaps the interrupts of the devices behind it */
 	u32	cap;		/* capability header of its PCI function */
+	u64	dev_table;	/* the device table it has loaded */
+	u64	dev_table_size;
 };
 
 /* @count functions from @rid on, whose interrupts are remapped as @devid on */

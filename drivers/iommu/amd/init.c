@@ -3506,12 +3506,13 @@ static int __init iommu_go_to_state(enum iommu_init_state state)
 #ifdef CONFIG_IRQ_REMAP
 /*
  * IOMMUs that another kernel drives, which this kernel knows of from that
- * kernel rather than from an IVRS. They are registered with tables of this
- * kernel's own that no IOMMU loads, and its functions are attached and
- * their interrupts remapped there as usual. Meanwhile the owner writes the
- * same remapping entries into the table that is loaded, nothing here
- * writes a register, and commands are dropped. amd_iommu_claim() makes
- * this kernel's tables the loaded ones once the owner is gone.
+ * kernel rather than from an IVRS. Its functions are attached and their
+ * interrupts remapped as usual, in remapping tables of this kernel's own
+ * that no IOMMU loads. Meanwhile the owner writes the same remapping
+ * entries into the table that is loaded, and here nothing writes a
+ * register or the device table, which is the owner's, and commands are
+ * dropped. Once the owner is gone, amd_iommu_claim() writes the device
+ * table from what this kernel attached.
  */
 const struct amd_iommu_foreign_ops *amd_iommu_foreign __ro_after_init;
 
@@ -3520,17 +3521,9 @@ void __init amd_iommu_set_foreign_ops(const struct amd_iommu_foreign_ops *ops)
 	amd_iommu_foreign = ops;
 }
 
-/*
- * The device table of a foreign segment. Until a function is attached to a
- * domain here it does no DMA, and where interrupts are remapped none gets
- * through until the function has a remapping table: the data of an MSI the
- * owner composed is an index, which must not reach an APIC as a vector.
- */
-static struct amd_iommu_pci_seg *__init foreign_pci_segment(u16 id, u16 last_bdf,
-							    bool irq_remap)
+static struct amd_iommu_pci_seg *__init foreign_pci_segment(u16 id, u16 last_bdf)
 {
 	struct amd_iommu_pci_seg *pci_seg;
-	u32 devid;
 
 	for_each_pci_segment(pci_seg)
 		if (pci_seg->id == id)
@@ -3547,23 +3540,37 @@ static struct amd_iommu_pci_seg *__init foreign_pci_segment(u16 id, u16 last_bdf
 	init_llist_head(&pci_seg->dev_data_list);
 	INIT_LIST_HEAD(&pci_seg->unity_map);
 
-	if (alloc_dev_table(pci_seg) || alloc_alias_table(pci_seg) ||
-	    alloc_rlookup_table(pci_seg) || alloc_irq_lookup_table(pci_seg)) {
+	if (alloc_alias_table(pci_seg) || alloc_rlookup_table(pci_seg) ||
+	    alloc_irq_lookup_table(pci_seg)) {
 		free_irq_lookup_table(pci_seg);
 		free_rlookup_table(pci_seg);
 		free_alias_table(pci_seg);
-		free_dev_table(pci_seg);
 		kfree(pci_seg);
 		return NULL;
 	}
-	for (devid = 0; devid <= last_bdf; devid++) {
-		set_dte_bit(&pci_seg->dev_table[devid], DEV_ENTRY_VALID);
-		set_dte_bit(&pci_seg->dev_table[devid], DEV_ENTRY_TRANSLATION);
-		if (irq_remap)
-			set_dte_bit(&pci_seg->dev_table[devid], DEV_ENTRY_IRQ_TBL_EN);
-	}
 	list_add_tail(&pci_seg->list, &amd_iommu_pci_seg_list);
 	return pci_seg;
+}
+
+/*
+ * The device table of a foreign segment is the one its owner loaded. An
+ * IOMMU takes a write to its device table register as two halves, so a
+ * running one cannot be moved to a table of this kernel's when it is
+ * claimed. The owner's is read here and written from the claim on.
+ */
+static int __init foreign_map_dev_table(struct amd_iommu *iommu)
+{
+	struct amd_iommu_pci_seg *pci_seg = iommu->pci_seg;
+	phys_addr_t phys;
+	size_t size;
+
+	if (pci_seg->dev_table)
+		return 0;
+	phys = amd_iommu_loaded_dev_table(iommu, &size);
+	if (size < pci_seg->dev_table_size)
+		return -EOPNOTSUPP;
+	pci_seg->dev_table = iommu_memremap(phys, pci_seg->dev_table_size);
+	return pci_seg->dev_table ? 0 : -ENOMEM;
 }
 
 /*
@@ -3614,7 +3621,7 @@ static int __init foreign_add(const struct amd_iommu_unit_desc *desc, u16 last_b
 
 	if (amd_iommus_present >= MAX_IOMMUS)
 		return -ENOSPC;
-	pci_seg = foreign_pci_segment(desc->segment, last_bdf, desc->irq_remap);
+	pci_seg = foreign_pci_segment(desc->segment, last_bdf);
 	if (!pci_seg)
 		return -ENOMEM;
 	iommu = kzalloc_obj(*iommu);
@@ -3631,7 +3638,9 @@ static int __init foreign_add(const struct amd_iommu_unit_desc *desc, u16 last_b
 		kfree(iommu);
 		return -ENOMEM;
 	}
-	ret = foreign_features(iommu);
+	ret = foreign_map_dev_table(iommu);
+	if (!ret)
+		ret = foreign_features(iommu);
 	if (!ret)
 		ret = alloc_iommu_buffers(iommu);
 	if (ret) {
@@ -3750,11 +3759,12 @@ rootfs_initcall(amd_iommu_foreign_init);
  * amd_iommu_claim - Take over an IOMMU whose owner is gone
  * @base: register base of the IOMMU
  *
- * Loads this kernel's device table into the IOMMU, with a command buffer
- * and an event log of its own. The IOMMU is never turned off on the way:
- * a function attached here is translated and remapped by the owner's
- * tables up to the switch and by this kernel's after, which hold the same
- * for it. Any other function loses its DMA and its interrupts.
+ * Gives the IOMMU a command buffer and an event log of this kernel's and
+ * writes its part of the device table. The IOMMU is never turned off on
+ * the way: a function attached here is translated and remapped by the
+ * owner's tables until its entry is written and by this kernel's after,
+ * which hold the same for it. Any other function loses its DMA and its
+ * interrupts.
  *
  * Nothing takes the IOMMU's own interrupt, so the event log is not read.
  *
@@ -3788,12 +3798,12 @@ int amd_iommu_claim(u64 base)
 	iommu_enable_event_buffer(iommu);
 	iommu_enable_irtcachedis(iommu);
 	iommu_enable_2k_int(iommu);
-	iommu_set_device_table(iommu);
 	iommu_enable(iommu);
 
 	/* A command dropped until here is covered by the flush that follows */
 	scoped_guard(raw_spinlock_irqsave, &iommu->lock)
 		iommu->foreign = false;
+	amd_iommu_fill_dev_table(iommu);
 	amd_iommu_flush_all_caches(iommu);
 
 	pr_info("iommu%d at %llx: taken over, DMA translated%s\n", iommu->index,
