@@ -73,6 +73,7 @@ struct cpuhp_cpu_state {
 	bool			rollback;
 	bool			single;
 	bool			bringup;
+	bool			departing;
 	struct hlist_node	*node;
 	struct hlist_node	*last;
 	enum cpuhp_state	cb_state;
@@ -1427,6 +1428,8 @@ static int __ref _cpu_down(unsigned int cpu, int tasks_frozen,
 	cpuhp_tasks_frozen = tasks_frozen;
 
 	prev_state = cpuhp_set_state(cpu, st, target);
+	/* The target cannot tell: the AP thread is given CPUHP_TEARDOWN_CPU */
+	st->departing = target == CPUHP_DEPARTED;
 	/*
 	 * If the current CPU state is in the range of the AP hotplug thread,
 	 * then we need to kick the thread.
@@ -1465,6 +1468,7 @@ static int __ref _cpu_down(unsigned int cpu, int tasks_frozen,
 	}
 
 out:
+	st->departing = false;
 	cpus_write_unlock();
 	arch_smt_update();
 	return ret;
@@ -1569,7 +1573,7 @@ bool cpu_departing(unsigned int cpu)
 {
 	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 
-	return st->target == CPUHP_DEPARTED || st->state == CPUHP_DEPARTED;
+	return st->departing || st->state == CPUHP_DEPARTED;
 }
 EXPORT_SYMBOL_GPL(cpu_departing);
 
