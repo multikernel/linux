@@ -334,7 +334,7 @@ void __init mk_arch_register_cpu(u64 phys_id)
  * Initialize boot context tracking in spawn kernel.
  * Called early during spawn kernel boot.
  */
-void mk_init_boot_context(phys_addr_t ctx_phys)
+void __init mk_init_boot_context(phys_addr_t ctx_phys)
 {
 	struct mk_spawn_context *ctx;
 
@@ -859,7 +859,7 @@ int mk_arch_pool_map(phys_addr_t start, size_t size)
 	return 0;
 }
 
-void mk_arch_pool_unmap(phys_addr_t start, size_t size)
+void __ref mk_arch_pool_unmap(phys_addr_t start, size_t size)
 {
 	kernel_physical_mapping_remove(start, start + size);
 }
