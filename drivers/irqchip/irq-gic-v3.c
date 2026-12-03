@@ -46,6 +46,7 @@
 struct redist_region {
 	void __iomem		*redist_base;
 	phys_addr_t		phys_base;
+	resource_size_t		size;
 	bool			single_redist;
 };
 
@@ -63,6 +64,7 @@ struct gic_chip_data {
 	unsigned int		ppi_nr;
 	struct partition_desc	**ppi_descs;
 };
+	bool			tenant;
 
 #define T241_CHIPS_MAX		4
 static void __iomem *t241_dist_base_alias[T241_CHIPS_MAX] __read_mostly;
@@ -915,6 +917,56 @@ static bool gic_has_group0(void)
 	return val != 0;
 }
 
+/*
+ * Tenant mode, for a kernel that shares the GIC with the kernel that
+ * spawned it ("multikernel,tenant" in the GIC node).
+ *
+ * Redistributors and CPU interfaces are per CPU, and a tenant drives
+ * those of its own CPUs like any other kernel. The distributor exists
+ * once: initialising it would disable, regroup and reroute every SPI
+ * of the machine, the host's included. A tenant leaves it as the host
+ * set it up and maps no SPIs; its devices interrupt with MSIs.
+ */
+static int __init gic_tenant_check_dist(void)
+{
+	u32 need = GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1A;
+	u32 val = readl_relaxed(gic_data.dist_base + GICD_CTLR);
+
+	if ((val & need) != need) {
+		pr_err("Tenant of a distributor its owner left unusable (GICD_CTLR %#x)\n",
+		       val);
+		return -ENXIO;
+	}
+
+	pr_info("Tenant mode: the distributor is another kernel's\n");
+	return 0;
+}
+
+/**
+ * gic_v3_disable_spis - Disable every SPI once a tenant's host is gone
+ *
+ * Called as a tenant takes over from the host it fenced. The SPIs the host
+ * enabled for its devices stay enabled, and nobody drives those devices any
+ * more: a level-triggered one would be taken again as soon as it is
+ * deactivated, for ever, by whichever CPU it is routed to. A tenant maps no
+ * SPIs, so it disables them all, the extended range included. Outside
+ * tenant mode this does nothing.
+ */
+void gic_v3_disable_spis(void)
+{
+	void __iomem *base = gic_data.dist_base;
+	unsigned int i;
+
+	if (!gic_data.tenant)
+		return;
+
+	for (i = 32; i < GIC_LINE_NR; i += 32)
+		writel_relaxed(~0U, base + GICD_ICENABLER + i / 8);
+	for (i = 0; i < GIC_ESPI_NR; i += 32)
+		writel_relaxed(~0U, base + GICD_ICENABLERnE + i / 8);
+	gic_dist_wait_for_rwp();
+}
+
 static void __init gic_dist_init(void)
 {
 	unsigned int i;
@@ -1008,6 +1060,10 @@ static int gic_iterate_rdists(int (*fn)(struct redist_region *, void __iomem *))
 				if (typer & GICR_TYPER_VLPIS)
 					ptr += SZ_64K * 2; /* Skip VLPI_base + reserved page */
 			}
+			/* A DT region may describe one frame without its Last bit set. */
+			if (ptr - gic_data.redist_regions[i].redist_base >=
+			    gic_data.redist_regions[i].size)
+				break;
 		} while (!(typer & GICR_TYPER_LAST));
 	}
 
@@ -1136,6 +1192,25 @@ static inline bool gic_dist_security_disabled(void)
 	return readl_relaxed(gic_data.dist_base + GICD_CTLR) & GICD_CTLR_DS;
 }
 
+static void gic_clear_ap1r(u32 pribits)
+{
+	switch (pribits) {
+	case 8:
+	case 7:
+		write_gicreg(0, ICC_AP1R3_EL1);
+		write_gicreg(0, ICC_AP1R2_EL1);
+		fallthrough;
+	case 6:
+		write_gicreg(0, ICC_AP1R1_EL1);
+		fallthrough;
+	case 5:
+	case 4:
+		write_gicreg(0, ICC_AP1R0_EL1);
+	}
+
+	isb();
+}
+
 static void gic_cpu_sys_reg_init(void)
 {
 	int i, cpu = smp_processor_id();
@@ -1212,21 +1287,7 @@ static void gic_cpu_sys_reg_init(void)
 		isb();
 	}
 
-	switch(pribits) {
-	case 8:
-	case 7:
-		write_gicreg(0, ICC_AP1R3_EL1);
-		write_gicreg(0, ICC_AP1R2_EL1);
-		fallthrough;
-	case 6:
-		write_gicreg(0, ICC_AP1R1_EL1);
-		fallthrough;
-	case 5:
-	case 4:
-		write_gicreg(0, ICC_AP1R0_EL1);
-	}
-
-	isb();
+	gic_clear_ap1r(pribits);
 
 	/* ... and let's hit the road... */
 	gic_write_grpen1(1);
@@ -1387,6 +1448,64 @@ static void gic_ipi_send_mask(struct irq_data *d, const struct cpumask *mask)
 	isb();
 }
 
+/**
+ * gic_v3_send_sgi_to_mpidr - Send an SGI to a CPU named by its affinity
+ * @mpidr: MPIDR affinity of the target
+ * @sgi: SGI number
+ *
+ * gic_ipi_send_mask() reaches the CPUs of this kernel, by logical number.
+ * SGIs are delivered to a redistributor by affinity, though, so they
+ * cross to a CPU that another kernel image runs on just as well.
+ *
+ * Returns 0, or a negative error code if the SGI cannot be sent.
+ */
+int gic_v3_send_sgi_to_mpidr(u64 mpidr, unsigned int sgi)
+{
+	if (!gic_data.domain)
+		return -ENODEV;
+	if (sgi >= SGI_NR)
+		return -EINVAL;
+	if (MPIDR_AFFINITY_LEVEL(mpidr, 0) >= 16 && !gic_data.has_rss)
+		return -ERANGE;
+
+	dsb(ishst);
+	gic_send_sgi(MPIDR_TO_SGI_CLUSTER_ID(mpidr), BIT(mpidr & 0xf), sgi);
+	isb();
+	return 0;
+}
+
+/**
+ * gic_v3_cpu_leave - Hand the calling CPU's interrupts back as hotplug does
+ *
+ * A CPU that another kernel stops goes off from whatever it was doing,
+ * often an interrupt handler interrupted by the stop itself, with
+ * interrupts active, pending and aimed at it. Hotplug never powers a CPU
+ * down like that, and firmware waits on the redistributor to quiesce
+ * before it does. Only this CPU's own interface and redistributor are
+ * touched; the next CPU_ON sets both up again.
+ */
+void gic_v3_cpu_leave(void)
+{
+	void __iomem *rbase;
+	unsigned int i;
+
+	if (!gic_data.domain)
+		return;
+
+	gic_write_grpen1(0);
+	isb();
+
+	rbase = gic_data_rdist_sgi_base();
+	for (i = 0; i < gic_data.ppi_nr + SGI_NR; i += 32) {
+		writel_relaxed(~0U, rbase + GICR_ICENABLER0 + i / 8);
+		writel_relaxed(~0U, rbase + GICR_ICPENDR0 + i / 8);
+		writel_relaxed(~0U, rbase + GICR_ICACTIVER0 + i / 8);
+	}
+	gic_redist_wait_for_rwp();
+
+	gic_clear_ap1r(gic_get_pribits());
+}
+
 static void __init gic_smp_init(void)
 {
 	struct irq_fwspec sgi_fwspec = {
@@ -1545,6 +1664,8 @@ static int gic_irq_domain_map(struct irq_domain *d, unsigned int irq,
 
 	case SPI_RANGE:
 	case ESPI_RANGE:
+		if (gic_data.tenant)
+			return -EPERM;
 		irq_domain_set_info(d, irq, hw, chip, d->host_data,
 				    handle_fasteoi_irq, NULL, NULL);
 		irq_set_probe(irq);
@@ -2055,7 +2176,8 @@ static int __init gic_init_bases(phys_addr_t dist_phys_base,
 
 	gic_data.has_rss = !!(typer & GICD_TYPER_RSS);
 
-	if (typer & GICD_TYPER_MBIS) {
+	/* MBIs are SPIs used as MSIs, and a tenant maps no SPIs */
+	if ((typer & GICD_TYPER_MBIS) && !gic_data.tenant) {
 		err = mbi_init(handle, gic_data.domain);
 		if (err)
 			pr_err("Failed to initialize MBIs\n");
@@ -2065,11 +2187,28 @@ static int __init gic_init_bases(phys_addr_t dist_phys_base,
 
 	gic_update_rdist_properties();
 
-	gic_dist_init();
+	if (gic_data.tenant) {
+		err = gic_tenant_check_dist();
+		if (err)
+			goto out_free;
+	} else {
+		gic_dist_init();
+	}
 	gic_cpu_init();
 	gic_enable_nmi_support();
 	gic_smp_init();
 	gic_cpu_pm_init();
+
+	/*
+	 * A tenant's redistributors keep the LPI tables the host enabled
+	 * them with, and the host programs the ITSs for it, unless the
+	 * tenant takes them over.
+	 */
+	if (gic_data.tenant) {
+		if (gic_dist_supports_lpis())
+			its_init_tenant(&gic_data.rdists, gic_data.domain);
+		return 0;
+	}
 
 	if (gic_dist_supports_lpis()) {
 		its_init(handle, &gic_data.rdists, gic_data.domain);
@@ -2289,12 +2428,14 @@ static int __init gic_of_init(struct device_node *node, struct device_node *pare
 			goto out_unmap_rdist;
 		}
 		rdist_regs[i].phys_base = res.start;
+		rdist_regs[i].size = resource_size(&res);
 	}
 
 	if (of_property_read_u64(node, "redistributor-stride", &redist_stride))
 		redist_stride = 0;
 
 	gic_enable_of_quirks(node, gic_quirks, &gic_data);
+	gic_data.tenant = of_property_read_bool(node, "multikernel,tenant");
 
 	err = gic_init_bases(dist_phys_base, dist_base, rdist_regs,
 			     nr_redist_regions, redist_stride, &node->fwnode);
@@ -2333,12 +2474,14 @@ static struct
 } acpi_data __initdata;
 
 static void __init
-gic_acpi_register_redist(phys_addr_t phys_base, void __iomem *redist_base)
+gic_acpi_register_redist(phys_addr_t phys_base, void __iomem *redist_base,
+			 resource_size_t size)
 {
 	static int count = 0;
 
 	acpi_data.redist_regs[count].phys_base = phys_base;
 	acpi_data.redist_regs[count].redist_base = redist_base;
+	acpi_data.redist_regs[count].size = size;
 	acpi_data.redist_regs[count].single_redist = acpi_data.single_redist;
 	count++;
 }
@@ -2358,7 +2501,7 @@ gic_acpi_parse_madt_redist(union acpi_subtable_headers *header,
 	}
 	gic_request_region(redist->base_address, redist->length, "GICR");
 
-	gic_acpi_register_redist(redist->base_address, redist_base);
+	gic_acpi_register_redist(redist->base_address, redist_base, redist->length);
 	return 0;
 }
 
@@ -2380,7 +2523,7 @@ gic_acpi_parse_madt_gicc(union acpi_subtable_headers *header,
 		return -ENOMEM;
 	gic_request_region(gicc->gicr_base_address, size, "GICR");
 
-	gic_acpi_register_redist(gicc->gicr_base_address, redist_base);
+	gic_acpi_register_redist(gicc->gicr_base_address, redist_base, size);
 	return 0;
 }
 

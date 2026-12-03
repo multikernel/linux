@@ -635,8 +635,40 @@ struct rdists {
 
 struct irq_domain;
 struct fwnode_handle;
-int __init its_lpi_memreserve_init(void);
+int its_lpi_memreserve_init(void);
 int its_cpu_init(void);
+int gic_v3_send_sgi_to_mpidr(u64 mpidr, unsigned int sgi);
+void gic_v3_cpu_leave(void);
+void gic_v3_disable_spis(void);
+
+int its_foreign_map(void *owner, struct irq_domain *domain, u32 dev_id,
+		    u32 event, u32 nvecs, unsigned int cpu,
+		    phys_addr_t *doorbell);
+int its_foreign_move(void *owner, struct irq_domain *domain, u32 dev_id,
+		     u32 event, unsigned int cpu);
+int its_foreign_keep(void *owner, struct irq_domain *domain, u32 dev_id,
+		     u32 event, u32 nvecs, unsigned int cpu, u32 lpi);
+void its_foreign_unmap(void *owner, struct irq_domain *domain, u32 dev_id);
+phys_addr_t its_foreign_doorbell(struct irq_domain *domain);
+
+struct its_unit_desc {
+	u64	base;			/* ITS_base frame */
+	u64	size;			/* ITS_base and translation frames */
+	int	node;			/* NUMA node, or NUMA_NO_NODE */
+};
+
+int its_unit_get(int i, struct its_unit_desc *desc);
+#ifdef CONFIG_MULTIKERNEL_ITS_PROXY
+int its_init_tenant(struct rdists *rdists, struct irq_domain *parent_domain);
+int its_claim(struct fwnode_handle *handle, phys_addr_t base, u64 size,
+	      int numa_node);
+#else
+static inline int its_init_tenant(struct rdists *rdists,
+				  struct irq_domain *parent_domain)
+{
+	return 0;
+}
+#endif
 int its_init(struct fwnode_handle *handle, struct rdists *rdists,
 	     struct irq_domain *domain);
 int mbi_init(struct fwnode_handle *fwnode, struct irq_domain *parent);

@@ -47,17 +47,19 @@ SYM_CODE_START_NOALIGN(multikernel_startup_64)
 	leaq	multikernel_startup_64(%rip), %rbp
 	subq	.Lmultikernel_startup_64_virt(%rip), %rbp
 
-	leaq	__top_init_kernel_stack(%rip), %rsp
+	leaq	(__end_init_task - PTREGS_SIZE)(%rip), %rsp
 
-	xorl	%eax, %eax
-	xorl	%edx, %edx
+	/* The stack canary of C code is read through GSBASE */
 	movl	$MSR_GS_BASE, %ecx
+	leaq	INIT_PER_CPU_VAR(fixed_percpu_data)(%rip), %rdx
+	movl	%edx, %eax
+	shrq	$32, %rdx
 	wrmsr
 
 	/* __startup_64 sets phys_base and builds early_top_pgt mappings */
-	movq	%rbp, %rdi
+	leaq	_text(%rip), %rdi
 	movq	%r15, %rsi
-	call	__pi___startup_64
+	call	__startup_64
 	movq	%rax, %rbx
 
 	/*
@@ -80,7 +82,7 @@ SYM_CODE_START_NOALIGN(multikernel_startup_64)
 	UNWIND_HINT_END_OF_STACK
 
 	/* Now running at kernel virtual addresses */
-	leaq	__top_init_kernel_stack(%rip), %rsp
+	leaq	(__end_init_task - PTREGS_SIZE)(%rip), %rsp
 
 	movl	$(X86_CR4_PAE | X86_CR4_LA57), %edx
 #ifdef CONFIG_X86_MCE
@@ -93,8 +95,8 @@ SYM_CODE_START_NOALIGN(multikernel_startup_64)
 	btsl	$X86_CR4_PGE_BIT, %ecx
 	movq	%rcx, %cr4
 
-	xorl	%edx, %edx
-	movq	current_task(%rdx), %rax
+	movq	__per_cpu_offset(%rip), %rdx
+	movq	pcpu_hot + X86_current_task(%rdx), %rax
 	movq	TASK_threadsp(%rax), %rsp
 
 	subq	$16, %rsp

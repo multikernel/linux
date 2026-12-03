@@ -51,7 +51,7 @@
 #include <linux/objtool.h>
 
 #include "internal.h"
-#include <linux/annotate.h>
+#include <linux/objtool.h>
 
 /*
  * Spawn context - combines boot_params with spawn-specific fields.

@@ -80,13 +80,13 @@ static int mk_mce_panic(struct notifier_block *nb, unsigned long action, void *d
 	u64 mcg, cap, status;
 	unsigned int bank;
 
-	if (rdmsrq_safe(MSR_IA32_MCG_STATUS, &mcg) || !(mcg & MCG_STATUS_MCIP) ||
-	    rdmsrq_safe(MSR_IA32_MCG_CAP, &cap))
+	if (rdmsrl_safe(MSR_IA32_MCG_STATUS, &mcg) || !(mcg & MCG_STATUS_MCIP) ||
+	    rdmsrl_safe(MSR_IA32_MCG_CAP, &cap))
 		return NOTIFY_DONE;
 
 	/* The legacy MSRs reach the core's banks with or without SMCA */
 	for (bank = 0; bank < min(cap & MCG_BANKCNT_MASK, 32); bank++) {
-		if (rdmsrq_safe(MSR_IA32_MCx_STATUS(bank), &status))
+		if (rdmsrl_safe(MSR_IA32_MCx_STATUS(bank), &status))
 			continue;
 		if (mk_mce_condemns_core(cpu, bank, status))
 			break;

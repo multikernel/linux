@@ -25,7 +25,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/sort.h>
-#include <linux/unaligned.h>
+#include <asm/unaligned.h>
 #include <linux/multikernel.h>
 #include <linux/multikernel_fw_park.h>
 

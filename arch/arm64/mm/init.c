@@ -39,6 +39,7 @@
 #include <asm/kernel-pgtable.h>
 #include <asm/kvm_host.h>
 #include <asm/memory.h>
+#include <linux/multikernel_fw_park.h>
 #include <asm/numa.h>
 #include <asm/sections.h>
 #include <asm/setup.h>
@@ -210,7 +211,7 @@ void __init arm64_memblock_init(void)
 	/*
 	 * Select a suitable value for the base of physical memory.
 	 */
-	memstart_addr = round_down(memblock_start_of_DRAM(),
+	memstart_addr = round_down(mk_linear_map_start(memblock_start_of_DRAM()),
 				   ARM64_MEMSTART_ALIGN);
 
 	if ((memblock_end_of_DRAM() - memstart_addr) > linear_region_size)

@@ -61,6 +61,31 @@ struct seq_file;
  */
 extern void smp_init_cpus(void);
 
+enum ipi_msg_type {
+	IPI_RESCHEDULE,
+	IPI_CALL_FUNC,
+	IPI_CPU_STOP,
+	IPI_CPU_STOP_NMI,
+	IPI_TIMER,
+	IPI_IRQ_WORK,
+	NR_IPI,
+	/*
+	 * Any enum >= NR_IPI and < MAX_IPI is special and not tracable
+	 * with trace_ipi_*
+	 */
+	IPI_CPU_BACKTRACE = NR_IPI,
+	IPI_KGDB_ROUNDUP,
+	/*
+	 * The multikernel doorbell goes to CPUs of other kernels, which
+	 * makes its SGI number ABI between them. All eight non-secure SGIs
+	 * are taken, so with CONFIG_MULTIKERNEL it has the one of the KGDB
+	 * roundup, which can do without: the generic roundup needs no IPI
+	 * of its own.
+	 */
+	IPI_MULTIKERNEL = IPI_KGDB_ROUNDUP,
+	MAX_IPI
+};
+
 /*
  * Register IPI interrupts with the arch SMP code
  */

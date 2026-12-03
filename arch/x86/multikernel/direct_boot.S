@@ -11,7 +11,7 @@
  */
 
 #include <linux/linkage.h>
-#include <linux/annotate.h>
+#include <linux/objtool.h>
 #include <asm/asm-offsets.h>
 #include <asm/multikernel.h>
 #include <asm/page_types.h>
