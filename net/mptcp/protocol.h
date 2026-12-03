@@ -265,6 +265,8 @@ struct mptcp_data_frag {
 	u16 offset;
 	u16 overhead;
 	u16 already_sent;
+	u32 user_timeout_stamp;
+	bool user_timeout_sent;
 	struct page *page;
 };
 
@@ -297,6 +299,7 @@ struct mptcp_sock {
 	u32		last_data_sent;
 	u32		last_data_recv;
 	u32		last_ack_recv;
+	u32		user_timeout_fin_stamp;
 	unsigned long	timer_ival;
 	u32		token;
 	unsigned long	flags;
@@ -924,6 +927,7 @@ static inline u64 mptcp_stamp(void)
 void mptcp_data_ready(struct sock *sk, struct sock *ssk);
 bool mptcp_finish_join(struct sock *sk);
 bool mptcp_schedule_work(struct sock *sk);
+void mptcp_user_timeout_rearm(struct sock *sk);
 int mptcp_setsockopt(struct sock *sk, int level, int optname,
 		     sockptr_t optval, unsigned int optlen);
 int mptcp_getsockopt(struct sock *sk, int level, int optname,
