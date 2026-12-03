@@ -323,7 +323,8 @@ out:
 static int
 kimage_file_alloc_init(struct kimage **rimage, int kernel_fd,
 		       int initrd_fd, const char __user *cmdline_ptr,
-		       unsigned long cmdline_len, unsigned long flags)
+		       unsigned long cmdline_len, unsigned long flags,
+		       struct mk_instance *mk_instance)
 {
 	int ret;
 	struct kimage *image;
@@ -344,8 +345,8 @@ kimage_file_alloc_init(struct kimage **rimage, int kernel_fd,
 	}
 #endif
 
-	if (flags & KEXEC_FILE_MULTIKERNEL) {
-		ret = kimage_init_multikernel(image, flags);
+	if (mk_instance) {
+		ret = kimage_init_multikernel(image, mk_instance);
 		if (ret)
 			goto out_free_image;
 	}
@@ -394,6 +395,7 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 {
 	int image_type = (flags & KEXEC_FILE_ON_CRASH) ?
 			 KEXEC_TYPE_CRASH : KEXEC_TYPE_DEFAULT;
+	struct mk_instance *mk_instance = NULL;
 	struct kimage **dest_image, *image;
 	int ret = 0, i;
 
@@ -421,12 +423,23 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 
 	image = NULL;
 
-	if (!kexec_trylock())
+	/*
+	 * A multikernel image belongs to its instance and touches neither
+	 * kexec_image nor kexec_crash_image, so the lock of the instance is
+	 * all it takes. The kexec lock would have every load fail that
+	 * meets one of another instance.
+	 */
+	if (flags & KEXEC_FILE_MULTIKERNEL) {
+		mk_instance = kimage_lock_multikernel(flags);
+		if (IS_ERR(mk_instance))
+			return PTR_ERR(mk_instance);
+	} else if (!kexec_trylock()) {
 		return -EBUSY;
+	}
 
-	if ((flags & KEXEC_FILE_MULTIKERNEL) && (flags & KEXEC_FILE_UNLOAD)) {
+	if (mk_instance && (flags & KEXEC_FILE_UNLOAD)) {
 		/* Freed below, like any image that is unloaded */
-		ret = kimage_unload_multikernel(flags, &image);
+		ret = kimage_unload_multikernel(mk_instance, &image);
 		goto out;
 	}
 
@@ -451,7 +464,7 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 		kimage_free(xchg(&kexec_crash_image, NULL));
 
 	ret = kimage_file_alloc_init(&image, kernel_fd, initrd_fd, cmdline_ptr,
-				     cmdline_len, flags);
+				     cmdline_len, flags, mk_instance);
 	if (ret)
 		goto out;
 
@@ -519,6 +532,13 @@ out:
 	if ((flags & KEXEC_FILE_ON_CRASH) && kexec_crash_image)
 		arch_kexec_protect_crashkres();
 #endif
+
+	if (mk_instance) {
+		/* Its segments go back to the instance pool, so under the lock */
+		kimage_free(image);
+		kimage_unlock_multikernel(mk_instance);
+		return ret;
+	}
 
 	kexec_unlock();
 	kimage_free(image);

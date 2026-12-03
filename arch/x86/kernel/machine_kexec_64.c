@@ -370,6 +370,15 @@ int machine_kexec_prepare(struct kimage *image)
 		return -EOPNOTSUPP;
 	}
 
+	/*
+	 * A multikernel image starts through the trampoline of its instance,
+	 * never through the relocation code. Its loads are not serialized by
+	 * the kexec lock, so they must stay away from the template below,
+	 * which a load of the image that replaces this kernel is filling in.
+	 */
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
+		return 0;
+
 	/* Setup the identity mapped 64bit page table */
 	result = init_pgtable(image, __pa(control_page));
 	if (result)
@@ -393,6 +402,10 @@ int machine_kexec_prepare(struct kimage *image)
 void machine_kexec_cleanup(struct kimage *image)
 {
 	void *control_page = page_address(image->control_code_page);
+
+	/* Nothing was prepared for it */
+	if (image->type == KEXEC_TYPE_MULTIKERNEL)
+		return;
 
 	set_memory_nx((unsigned long)control_page, 1);
 	set_memory_rw((unsigned long)control_page, 1);

@@ -150,23 +150,51 @@ static int mk_id_from_flags(unsigned long flags)
 }
 
 /*
- * Tie a new image to the instance named in @flags. The image holds a
- * reference on the instance until kimage_free_multikernel().
+ * Find the instance named in @flags and take its image lock, for a load or
+ * an unload. Waits for a load or a start of the same instance; those of
+ * other instances go on meanwhile.
  */
-int kimage_init_multikernel(struct kimage *image, unsigned long flags)
+struct mk_instance *kimage_lock_multikernel(unsigned long flags)
 {
 	struct mk_instance *instance;
-	int mk_id, ret;
+	int mk_id;
 
 	mk_id = mk_id_from_flags(flags);
 	if (mk_id < 0)
-		return mk_id;
+		return ERR_PTR(mk_id);
 
 	instance = mk_instance_find(mk_id);
 	if (!instance) {
 		pr_err("No multikernel instance found with ID %d\n", mk_id);
-		return -ENOENT;
+		return ERR_PTR(-ENOENT);
 	}
+
+	mutex_lock(&instance->image_lock);
+	/* It may have been deleted while this waited for the lock */
+	if (!mk_instance_alive(instance)) {
+		kimage_unlock_multikernel(instance);
+		return ERR_PTR(-ENOENT);
+	}
+	return instance;
+}
+
+void kimage_unlock_multikernel(struct mk_instance *instance)
+{
+	mutex_unlock(&instance->image_lock);
+	mk_instance_put(instance);
+}
+
+/*
+ * Tie a new image to @instance, whose image lock the caller holds. The
+ * image holds a reference on the instance until kimage_free_multikernel().
+ */
+int kimage_init_multikernel(struct kimage *image, struct mk_instance *instance)
+{
+	int mk_id = instance->id;
+	int ret;
+
+	lockdep_assert_held(&instance->image_lock);
+	mk_instance_get(instance);
 
 	if (instance->kimage) {
 		pr_err("Multikernel instance %d already has an associated kimage\n", mk_id);
@@ -239,35 +267,31 @@ static void kimage_unpublish_multikernel(struct kimage *image)
 	mk_instance_set_state(instance, MK_STATE_READY);
 }
 
-/* Hand the image of a stopped instance to the caller, which frees it */
-int kimage_unload_multikernel(unsigned long flags, struct kimage **rimage)
+/*
+ * Hand the image of a stopped instance to the caller, which holds the image
+ * lock of @instance and frees the image.
+ */
+int kimage_unload_multikernel(struct mk_instance *instance,
+			      struct kimage **rimage)
 {
-	struct mk_instance *instance;
-	struct kimage *image;
-	int mk_id;
+	struct kimage *image = instance->kimage;
+	int mk_id = instance->id;
 
-	mk_id = mk_id_from_flags(flags);
-	if (mk_id < 0)
-		return mk_id;
-
-	instance = mk_instance_find(mk_id);
-	image = instance ? instance->kimage : NULL;
-	/* The image holds a reference of its own */
-	mk_instance_put(instance);
+	lockdep_assert_held(&instance->image_lock);
 	if (!image) {
 		pr_err("No loaded kernel found for multikernel instance %d\n", mk_id);
 		return -ENOENT;
 	}
 
 	/* Its segments hold the kernel that is running there */
-	if (READ_ONCE(image->mk_instance->state) == MK_STATE_ACTIVE) {
+	if (READ_ONCE(instance->state) == MK_STATE_ACTIVE) {
 		pr_err("Multikernel instance %d is running, halt it before unloading\n",
 		       mk_id);
 		return -EBUSY;
 	}
 
 	pr_info("Unloading kernel from multikernel instance %d\n", mk_id);
-	/* Under the kexec lock, so that no start or ioctl finds it once freed */
+	/* Under the image lock, so that no start or ioctl finds it once freed */
 	kimage_unpublish_multikernel(image);
 	*rimage = image;
 	return 0;
@@ -318,8 +342,7 @@ static int multikernel_kexec(struct mk_instance *instance, char *cmdline,
 	int cpu = -1;
 	int i, rc;
 
-	if (!kexec_trylock())
-		return -EBUSY;
+	mutex_lock(&instance->image_lock);
 
 	if (!mk_instance_alive(instance)) {
 		rc = -ENODEV;
@@ -423,7 +446,7 @@ static int multikernel_kexec(struct mk_instance *instance, char *cmdline,
 	}
 
 unlock:
-	kexec_unlock();
+	mutex_unlock(&instance->image_lock);
 	return rc;
 }
 
@@ -528,8 +551,7 @@ static long kexec_mk_ioctl_cmdline(struct mk_instance *instance,
 		return -EINVAL;
 
 	/* An unload frees the image, command line included */
-	if (!kexec_trylock())
-		return -EBUSY;
+	mutex_lock(&instance->image_lock);
 	image = instance->kimage;
 	if (!image) {
 		ret = -ENOEXEC;
@@ -539,7 +561,7 @@ static long kexec_mk_ioctl_cmdline(struct mk_instance *instance,
 		if (!copy)
 			ret = -ENOMEM;
 	}
-	kexec_unlock();
+	mutex_unlock(&instance->image_lock);
 	if (ret)
 		return ret;
 

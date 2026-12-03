@@ -302,6 +302,7 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 	INIT_LIST_HEAD(&instance->ipi_rx_node);
 	INIT_LIST_HEAD(&instance->memory_regions);
 	mutex_init(&instance->pool_lock);
+	mutex_init(&instance->image_lock);
 	INIT_LIST_HEAD(&instance->list);
 	INIT_LIST_HEAD(&instance->pci_devices);
 	INIT_LIST_HEAD(&instance->platform_devices);

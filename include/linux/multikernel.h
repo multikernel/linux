@@ -665,11 +665,18 @@ struct mk_instance {
 	bool silent;
 
 	/* Kexec integration */
+	/*
+	 * Serializes load, unload and start of this instance, and so
+	 * protects @kimage and @cmdline. Not the kexec lock: that one is for
+	 * the image that replaces this kernel, and it fails instead of
+	 * waiting, which would let no two instances be set up at once.
+	 */
+	struct mutex image_lock;
 	struct kimage *kimage;          /* Associated kimage object */
 	/*
 	 * The command line its current or last run was started with, when
 	 * the start brought one to replace the image's. NULL when the run
-	 * booted with the image's own. Changes under the kexec lock.
+	 * booted with the image's own.
 	 */
 	char *cmdline;
 	unsigned long cmdline_len;  /* With the terminating NUL */
