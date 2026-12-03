@@ -1351,16 +1351,19 @@ static void intel_pstate_hwp_offline(struct cpudata *cpu)
 	value &= ~HWP_DESIRED_PERF(~0L);
 	WRITE_ONCE(cpu->hwp_req_cached, value);
 
-	value &= ~GENMASK_ULL(31, 0);
-	min_perf = HWP_LOWEST_PERF(READ_ONCE(cpu->hwp_cap_cached));
+	/* A CPU departing for another kernel goes on running: see the caller */
+	if (!cpu_departing(cpu->cpu)) {
+		value &= ~GENMASK_ULL(31, 0);
+		min_perf = HWP_LOWEST_PERF(READ_ONCE(cpu->hwp_cap_cached));
 
-	/* Set hwp_max = hwp_min */
-	value |= HWP_MAX_PERF(min_perf);
-	value |= HWP_MIN_PERF(min_perf);
+		/* Set hwp_max = hwp_min */
+		value |= HWP_MAX_PERF(min_perf);
+		value |= HWP_MIN_PERF(min_perf);
 
-	/* Set EPP to min */
-	if (boot_cpu_has(X86_FEATURE_HWP_EPP))
-		value |= HWP_ENERGY_PERF_PREFERENCE(HWP_EPP_POWERSAVE);
+		/* Set EPP to min */
+		if (boot_cpu_has(X86_FEATURE_HWP_EPP))
+			value |= HWP_ENERGY_PERF_PREFERENCE(HWP_EPP_POWERSAVE);
+	}
 
 	wrmsrq_on_cpu(cpu->cpu, MSR_HWP_REQUEST, value);
 
@@ -2983,9 +2986,16 @@ static int intel_cpufreq_cpu_offline(struct cpufreq_policy *policy)
 	 * settings different from the minimum, it will prevent its sibling
 	 * from getting to lower performance levels, so force the minimum
 	 * performance on CPU offline to prevent that from happening.
+	 *
+	 * A CPU that departs for another kernel is not going idle. That kernel
+	 * may have no driver for it, so the performance it leaves with is the
+	 * performance it runs at: the most its policy allows, not the minimum.
 	 */
 	if (hwp_active)
 		intel_pstate_hwp_offline(cpu);
+	else if (cpu_departing(policy->cpu))
+		intel_pstate_set_pstate(cpu, intel_pstate_prepare_request(cpu,
+						cpu->pstate.turbo_pstate));
 	else
 		intel_pstate_set_min_pstate(cpu);
 
