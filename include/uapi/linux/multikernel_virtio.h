@@ -25,6 +25,16 @@
 #define MK_VIRTIO_TABLE_SIZE	(4096 + MK_VIRTIO_MAX_DEVICES * MK_VIRTIO_ENTRY_SIZE)
 #define MK_VIRTIO_ENTRY_OFFSET(i)	(4096 + (i) * MK_VIRTIO_ENTRY_SIZE)
 
+/*
+ * A device has a block of 64 doorbell lines of the link between the two
+ * kernels, with the same numbers in both directions. Line q of the block
+ * is queue q: the driver's kick one way, the device's call the other. The
+ * last line is the driver's request to look at status one way and the
+ * device's config change the other.
+ */
+#define MK_VIRTIO_LINES		64
+#define MK_VIRTIO_LINE_CTRL	63
+
 /* call_pending bit meaning "config changed" rather than a queue */
 #define MK_VIRTIO_CALL_CONFIG	63
 
@@ -44,7 +54,7 @@ struct mk_virtio_entry {
 	__u32 device_id;	/* virtio device id, 0 = empty slot */
 	__u32 vendor_id;
 	__u32 num_queues;
-	__u32 reserved0;
+	__u32 db_block;		/* the device's block of doorbell lines */
 	__u64 device_features;	/* backend writes before the driver probes */
 	__u64 driver_features;	/* driver writes at finalize_features */
 	__u32 status;		/* driver writes; backend clears FEATURES_OK to refuse */
