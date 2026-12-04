@@ -459,7 +459,6 @@ void mk_ipi_poll(void)
 void generic_multikernel_interrupt(void)
 {
 	mk_doorbell_handle();
-	mk_doorbell_scan_all();
 	mk_ipi_drain();
 }
 
