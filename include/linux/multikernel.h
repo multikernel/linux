@@ -1171,6 +1171,7 @@ int __init mk_instance_restore_from_manifest(void);
 struct irq_affinity_desc;
 
 void mk_doorbell_ring(struct mk_instance *peer, unsigned int line);
+void mk_doorbell_poll(struct mk_instance *peer, unsigned int line);
 unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 			     const struct irq_affinity_desc *affinity);
 

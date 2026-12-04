@@ -111,6 +111,36 @@ void mk_doorbell_handle(void)
 	}
 }
 
+/**
+ * mk_doorbell_poll() - Take a line without waiting for its interrupt
+ * @peer: The kernel at the other end of the link
+ * @line: A line whose interrupt is requested
+ *
+ * For a caller that waits for the line where its interrupt cannot be
+ * taken: with interrupts off on the CPU it is routed to, or while
+ * stop_machine() holds every CPU. If the line is pending, its handler
+ * runs here as it would in the interrupt, or is left to the CPU that is
+ * running it already. Not for a threaded handler, and not from the
+ * line's own handler.
+ */
+void mk_doorbell_poll(struct mk_instance *peer, unsigned int line)
+{
+	struct mk_doorbell_rx *rx;
+	unsigned int irq;
+
+	if (line >= MK_DOORBELL_LINES)
+		return;
+	guard(rcu)();
+	rx = READ_ONCE(peer->doorbell);
+	if (!rx)
+		return;
+	irq = irq_find_mapping(rx->domain, line);
+	if (irq && test_and_clear_bit(line % MK_DOORBELL_BLOCK,
+				      mk_doorbell_word(rx->dir, line)))
+		generic_handle_irq_safe(irq);
+}
+EXPORT_SYMBOL_GPL(mk_doorbell_poll);
+
 static void mk_doorbell_kick_self(struct mk_doorbell_rx *rx, unsigned int line, int cpu)
 {
 	/* A sender that read the old state set the bit before that */
@@ -286,7 +316,7 @@ static struct mk_doorbell_rx *mk_doorbell_rx_get(struct mk_instance *peer)
 		memset64(link->db_to_child.route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
 		mk_doorbell_publish(rx);
 	}
-	peer->doorbell = rx;
+	WRITE_ONCE(peer->doorbell, rx);
 	list_add_tail_rcu(&rx->list, &mk_doorbell_rx_list);
 	return rx;
 
@@ -388,7 +418,7 @@ void mk_doorbell_destroy(struct mk_instance *peer)
 		rx = peer->doorbell;
 		if (!rx)
 			return;
-		peer->doorbell = NULL;
+		WRITE_ONCE(peer->doorbell, NULL);
 		list_del_rcu(&rx->list);
 	}
 	synchronize_rcu();
