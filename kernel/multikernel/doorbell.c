@@ -281,6 +281,8 @@ static struct mk_doorbell_rx *mk_doorbell_rx_get(struct mk_instance *peer)
 		goto free_fwnode;
 
 	if (!parent) {
+		/* The link's own block */
+		__set_bit(0, rx->blocks);
 		memset64(link->db_to_child.route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
 		mk_doorbell_publish(rx);
 	}

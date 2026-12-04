@@ -117,6 +117,8 @@ struct mk_ipi_ring {
 #define MK_DOORBELL_BLOCK	64
 #define MK_DOORBELL_BLOCKS	32
 #define MK_DOORBELL_LINES	(MK_DOORBELL_BLOCKS * MK_DOORBELL_BLOCK)
+/* Block 0 is the link's own: messages are waiting in the ring */
+#define MK_DOORBELL_LINE_MSG	0
 
 struct mk_doorbell_word {
 	u64 bits;
@@ -210,7 +212,8 @@ struct mk_instance;
 int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
 		unsigned long type);
 
-void mk_ipi_rx_add(struct mk_instance *instance);
+int mk_ipi_rx_add(struct mk_instance *instance);
+int mk_ipi_request_irq(struct mk_instance *peer);
 void mk_ipi_rx_del(struct mk_instance *instance);
 
 /*
@@ -693,6 +696,7 @@ struct mk_instance {
 	phys_addr_t ipi_phys;           /* IPI buffer physical address */
 	u32 ipi_pages;                  /* IPI buffer size in pages */
 	struct list_head ipi_rx_node;   /* On the parent's drain list while running */
+	unsigned int ipi_irq;           /* The message line of the link to it */
 	struct mk_doorbell_rx *doorbell; /* Lines this kernel takes from the instance */
 	/*
 	 * Host side only: the page the instance's boot tree is written to at

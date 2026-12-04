@@ -481,7 +481,9 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 	if (instance->ipi_data) {
 		memset(instance->ipi_data, 0, sizeof(*instance->ipi_data));
 		mk_doorbell_reset(instance);
-		mk_ipi_rx_add(instance);
+		ret = mk_ipi_rx_add(instance);
+		if (ret)
+			return ret;
 	}
 
 	/* A previous run that died without a word left its leases */
