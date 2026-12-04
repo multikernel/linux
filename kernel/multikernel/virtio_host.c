@@ -235,8 +235,13 @@ EXPORT_SYMBOL_GPL(mk_virtio_unregister_backend);
  * @backend: A backend outside the device id registry
  * @priv: What the backend's callbacks find in the device's priv
  *
- * Returns: 0, -ENODEV if the instance has no such device, -EBUSY if a
- * backend already serves it, or the backend's bind error.
+ * The backend registered for the device's id gives way to the claim until
+ * the driver has touched the device: claiming is how a device is chosen
+ * to be served by something else.
+ *
+ * Returns: 0, -ENODEV if the instance has no such device, -EBUSY if
+ * another claim holds it or its driver is already at work, or -EIO if the
+ * backend's bind failed.
  */
 int mk_virtio_claim(struct mk_instance *instance, const char *name,
 		    const struct mk_virtio_backend *backend, void *priv)
@@ -253,9 +258,13 @@ int mk_virtio_claim(struct mk_instance *instance, const char *name,
 
 		if (strcmp(hdev->name, name))
 			continue;
-		if (hdev->backend)
-			return -EBUSY;
 		guard(mutex)(&host->lock);
+		if (hdev->backend) {
+			if (hdev->backend != mk_virtio_find_backend(hdev->entry->device_id) ||
+			    hdev->started || READ_ONCE(hdev->entry->status))
+				return -EBUSY;
+			mk_virtio_hdev_unbind(hdev);
+		}
 		hdev->priv = priv;
 		mk_virtio_hdev_bind(hdev, backend);
 		return hdev->backend ? 0 : -EIO;
