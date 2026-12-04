@@ -1168,19 +1168,9 @@ int __init mk_instance_restore_from_manifest(void);
  */
 
 /*
- * A doorbell is a set of pending bits in shared memory plus the bare
- * multikernel IPI. Every registered scan runs from the IPI handler, in
- * hardirq context, whenever the doorbell CPU is rung.
+ * Doorbell lines of the link to @peer: mk_doorbell_ring() raises one of
+ * its lines, mk_doorbell_irq() gives the interrupt of one it raises here.
  */
-struct mk_doorbell {
-	struct list_head list;
-	void (*scan)(struct mk_doorbell *db);
-};
-
-void mk_doorbell_register(struct mk_doorbell *db);
-void mk_doorbell_unregister(struct mk_doorbell *db);
-void mk_doorbell_scan_all(void);
-
 struct irq_affinity_desc;
 
 void mk_doorbell_ring(struct mk_instance *peer, unsigned int line);

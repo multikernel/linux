@@ -6,9 +6,6 @@
  * pending bit the sender sets and a route the receiver writes, both in
  * the link's shared memory; the multikernel IPI only says "look". On the
  * receiving side every line is an interrupt of the link's irq domain.
- *
- * The scan hooks below are the older interface and go away with their
- * last user.
  */
 #include <linux/interrupt.h>
 #include <linux/irq.h>
@@ -40,36 +37,6 @@ struct mk_doorbell_rx {
 
 static LIST_HEAD(mk_doorbell_rx_list);
 static DEFINE_MUTEX(mk_doorbell_mutex);
-
-static LIST_HEAD(mk_doorbells);
-static DEFINE_SPINLOCK(mk_doorbells_lock);
-
-void mk_doorbell_register(struct mk_doorbell *db)
-{
-	spin_lock(&mk_doorbells_lock);
-	list_add_tail_rcu(&db->list, &mk_doorbells);
-	spin_unlock(&mk_doorbells_lock);
-}
-EXPORT_SYMBOL_GPL(mk_doorbell_register);
-
-void mk_doorbell_unregister(struct mk_doorbell *db)
-{
-	spin_lock(&mk_doorbells_lock);
-	list_del_rcu(&db->list);
-	spin_unlock(&mk_doorbells_lock);
-	synchronize_rcu();
-}
-EXPORT_SYMBOL_GPL(mk_doorbell_unregister);
-
-void mk_doorbell_scan_all(void)
-{
-	struct mk_doorbell *db;
-
-	rcu_read_lock();
-	list_for_each_entry_rcu(db, &mk_doorbells, list)
-		db->scan(db);
-	rcu_read_unlock();
-}
 
 /* The link to the parent is this kernel's own, the one to a child is the child's */
 static struct mk_shared_data *mk_doorbell_link(struct mk_instance *peer)
