@@ -338,9 +338,9 @@ EXPORT_SYMBOL_GPL(mk_request_seq);
  * @answer: Where the answer is copied
  * @answer_len: Size of @answer
  *
- * Callable with interrupts off: the doorbell may never be taken here, so
- * the wait drains the ring itself. Not from a message handler, which
- * already holds the drain.
+ * Callable with interrupts off: the message line's interrupt may never be
+ * taken here, so the wait polls the line. Not from a message handler,
+ * which is that interrupt.
  *
  * Returns 0 once the answer is in @answer, -EHOSTDOWN if @to is silent
  * or the answer did not come in time, which makes @to silent, or another
@@ -367,7 +367,7 @@ int mk_request_sync(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
 	deadline = ktime_add_us(ktime_get(), MK_REQUEST_TIMEOUT_US);
 	/* Pairs with mk_request_answer(): the answer is copied in before done */
 	while (!ret && !smp_load_acquire(&r.done)) {
-		mk_ipi_poll();
+		mk_ipi_poll(to);
 		if (ktime_after(ktime_get(), deadline))
 			ret = -ETIMEDOUT;
 		else

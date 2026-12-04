@@ -21,12 +21,8 @@
 static struct mk_ipi_handler *mk_handlers;
 static raw_spinlock_t mk_handlers_lock = __RAW_SPIN_LOCK_UNLOCKED(mk_handlers_lock);
 
-static DEFINE_RAW_SPINLOCK(mk_drain_lock);
 static DEFINE_PER_CPU(bool, mk_draining);
 static DEFINE_RATELIMIT_STATE(mk_ipi_full_rs, DEFAULT_RATELIMIT_INTERVAL, 1);
-
-/* Children whose to_parent ring this kernel drains, under mk_drain_lock */
-static LIST_HEAD(mk_ipi_rx_list);
 
 /*
  * Ring indices live in memory another kernel instance can write, so every
@@ -47,17 +43,12 @@ static inline unsigned int mk_ring_idx(unsigned int i)
  */
 int mk_ipi_rx_add(struct mk_instance *instance)
 {
-	unsigned long flags;
 	int ret;
 
 	ret = mk_ipi_request_irq(instance);
-	if (ret)
-		return ret;
-	raw_spin_lock_irqsave(&mk_drain_lock, flags);
-	if (list_empty(&instance->ipi_rx_node))
-		list_add_tail(&instance->ipi_rx_node, &mk_ipi_rx_list);
-	raw_spin_unlock_irqrestore(&mk_drain_lock, flags);
-	return 0;
+	if (!ret)
+		WRITE_ONCE(instance->ipi_rx, true);
+	return ret;
 }
 
 /**
@@ -68,11 +59,9 @@ int mk_ipi_rx_add(struct mk_instance *instance)
  */
 void mk_ipi_rx_del(struct mk_instance *instance)
 {
-	unsigned long flags;
-
-	raw_spin_lock_irqsave(&mk_drain_lock, flags);
-	list_del_init(&instance->ipi_rx_node);
-	raw_spin_unlock_irqrestore(&mk_drain_lock, flags);
+	WRITE_ONCE(instance->ipi_rx, false);
+	if (instance->ipi_irq)
+		synchronize_hardirq(instance->ipi_irq);
 }
 
 /**
@@ -180,9 +169,8 @@ void multikernel_unregister_handler(struct mk_ipi_handler *handler)
 	}
 	raw_spin_unlock_irqrestore(&mk_handlers_lock, flags);
 
-	/* A drain calls the handler unlocked but holds mk_drain_lock throughout */
-	raw_spin_lock_irqsave(&mk_drain_lock, flags);
-	raw_spin_unlock_irqrestore(&mk_drain_lock, flags);
+	/* A drain calls the handler unlocked, with interrupts off throughout */
+	synchronize_rcu();
 
 	kfree(p);
 }
@@ -403,42 +391,31 @@ static struct mk_ipi_ring *mk_ipi_rx_ring(struct mk_instance *peer)
 		return ipi_data ? &ipi_data->to_child : NULL;
 	}
 	ipi_data = READ_ONCE(peer->ipi_data);
-	return ipi_data && !list_empty(&peer->ipi_rx_node) ? &ipi_data->to_parent : NULL;
-}
-
-static void mk_ipi_drain(struct mk_instance *peer)
-{
-	struct mk_ipi_ring *ring = mk_ipi_rx_ring(peer);
-
-	lockdep_assert_held(&mk_drain_lock);
-	if (ring)
-		mk_ipi_drain_ring(ring, peer);
+	return ipi_data && READ_ONCE(peer->ipi_rx) ? &ipi_data->to_parent : NULL;
 }
 
 /*
- * The message line of the link to @data. Messages are taken here, in
- * interrupt context, which every handler is fit for.
- *
- * A ring has one consumer at a time, and mk_ipi_poll() is a second way
- * in, so there is a lock. Waiting for it rather than giving up matters:
- * a poller that is just leaving may not look again.
+ * The message line of the link to @data. Messages are taken here, with
+ * interrupts off, which every handler is fit for. A ring has one consumer
+ * at a time because an interrupt has one handler running at a time.
  */
 static irqreturn_t mk_ipi_irq(int irq, void *data)
 {
-	guard(raw_spinlock_irqsave)(&mk_drain_lock);
+	struct mk_ipi_ring *ring = mk_ipi_rx_ring(data);
+
 	this_cpu_write(mk_draining, true);
-	mk_ipi_drain(data);
+	if (ring)
+		mk_ipi_drain_ring(ring, data);
 	this_cpu_write(mk_draining, false);
 	return IRQ_HANDLED;
 }
 
 /**
- * mk_ipi_request_irq - Take the messages of a peer as they come
+ * mk_ipi_request_irq - Take the messages of a peer
  * @peer: The parent, or a child with a ring
  *
  * Messages are announced on line MK_DOORBELL_LINE_MSG of the link. Until
- * this is called they wait in the ring, for mk_ipi_poll() or for the
- * interrupt, which is raised for a line that is found pending.
+ * this is called they wait in the ring with the line pending.
  *
  * Returns 0 or a negative error code.
  */
@@ -452,7 +429,7 @@ int mk_ipi_request_irq(struct mk_instance *peer)
 	irq = mk_doorbell_irq(peer, MK_DOORBELL_LINE_MSG, NULL);
 	if (!irq)
 		return -ENOMEM;
-	/* Handlers and the drain flag are for one CPU with interrupts off */
+	/* mk_ipi_poll() runs the handler from the caller */
 	ret = request_irq(irq, mk_ipi_irq, IRQF_NO_THREAD, "mk-ipi", peer);
 	if (ret) {
 		irq_dispose_mapping(irq);
@@ -465,8 +442,8 @@ int mk_ipi_request_irq(struct mk_instance *peer)
 /**
  * mk_ipi_in_drain - Whether this CPU is running a message handler
  *
- * A handler that polled the ring for an answer would wait for the drain
- * lock it already holds.
+ * A handler cannot poll for an answer: the interrupt it would run is the
+ * one it is in.
  */
 bool mk_ipi_in_drain(void)
 {
@@ -474,26 +451,15 @@ bool mk_ipi_in_drain(void)
 }
 
 /**
- * mk_ipi_poll - Drain the message rings without waiting for the interrupt
+ * mk_ipi_poll - Take the messages of a peer without waiting for the interrupt
+ * @peer: The kernel an answer is expected from
  *
- * For a caller that waits for an answer where the interrupt cannot be
- * taken: with interrupts off on the CPU the message line is routed to, or
- * while stop_machine() holds every CPU. Message handlers run in the
- * caller's context, which they are fit for, as they normally run in the
- * interrupt. The line stays pending, and its interrupt finds what is left.
+ * See mk_doorbell_poll(). A message whose sender has not rung the line
+ * yet is found by the next poll.
  */
-void mk_ipi_poll(void)
+void mk_ipi_poll(struct mk_instance *peer)
 {
-	struct mk_instance *host = READ_ONCE(host_instance);
-	struct mk_instance *child;
-
-	guard(raw_spinlock_irqsave)(&mk_drain_lock);
-	this_cpu_write(mk_draining, true);
-	if (host)
-		mk_ipi_drain(host);
-	list_for_each_entry(child, &mk_ipi_rx_list, ipi_rx_node)
-		mk_ipi_drain(child);
-	this_cpu_write(mk_draining, false);
+	mk_doorbell_poll(peer, MK_DOORBELL_LINE_MSG);
 }
 
 /**
