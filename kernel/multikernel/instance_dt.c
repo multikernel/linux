@@ -495,7 +495,7 @@ int __init mk_instance_restore_from_manifest(void)
 	if (mk_restore_host_instance())
 		pr_warn("Failed to restore host instance (spawn→host communication unavailable)\n");
 	else if (mk_self->ipi_data && mk_ipi_request_irq(host_instance))
-		pr_warn("No interrupt for messages from the host, they wait to be polled\n");
+		pr_err("No interrupt for messages from the host, none will be taken\n");
 
 	pr_info("Successfully restored multikernel self instance %d ('%s') from the boot tree (%d bytes)\n",
 		instance_id, instance_name, dtb_len);

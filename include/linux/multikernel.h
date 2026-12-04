@@ -205,7 +205,7 @@ int mk_ipi_send_by_id(int instance_id, void *data, size_t data_size, unsigned lo
 void generic_multikernel_interrupt(void);
 
 /* Drain the message ring where the doorbell interrupt cannot be taken */
-void mk_ipi_poll(void);
+void mk_ipi_poll(struct mk_instance *peer);
 bool mk_ipi_in_drain(void);
 
 struct mk_instance;
@@ -695,7 +695,7 @@ struct mk_instance {
 	struct mk_shared_data *ipi_data; /* IPI shared memory buffer (virtual address) */
 	phys_addr_t ipi_phys;           /* IPI buffer physical address */
 	u32 ipi_pages;                  /* IPI buffer size in pages */
-	struct list_head ipi_rx_node;   /* On the parent's drain list while running */
+	bool ipi_rx;                    /* Its ring is drained: set while it runs */
 	unsigned int ipi_irq;           /* The message line of the link to it */
 	struct mk_doorbell_rx *doorbell; /* Lines this kernel takes from the instance */
 	/*

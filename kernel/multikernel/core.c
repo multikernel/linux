@@ -299,7 +299,6 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 		goto err_free_name;
 
 	instance->state = MK_STATE_READY;
-	INIT_LIST_HEAD(&instance->ipi_rx_node);
 	INIT_LIST_HEAD(&instance->memory_regions);
 	mutex_init(&instance->pool_lock);
 	mutex_init(&instance->image_lock);

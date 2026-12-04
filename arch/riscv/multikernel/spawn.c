@@ -122,8 +122,8 @@ void mk_arch_send_ipi(mk_phys_cpu_t phys_cpu)
 void mk_handle_doorbell(void)
 {
 	/*
-	 * First, as the drain waits for a lock the hart this force halt is
-	 * meant for may be holding. The marker is in a ring area only a
+	 * First, as a hart that is told to stop has no business in the
+	 * handler of a line. The marker is in a ring area only a
 	 * kernel this one has a link with can write.
 	 */
 	if (mk_force_halt_armed()) {

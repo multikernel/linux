@@ -326,16 +326,17 @@ static bool mk_msi_wait_sleeping(struct mk_msi_request *r)
 }
 
 /*
- * Nobody may be there to take the doorbell: this CPU has interrupts off,
- * and under stop_machine() so has every other. Drain the ring from here.
+ * Nobody may be there to take the message line: this CPU has interrupts
+ * off, and under stop_machine() so has every other. Poll it from here.
  */
 static bool mk_msi_wait_polling(struct mk_msi_request *r)
 {
+	struct mk_instance *host = READ_ONCE(host_instance);
 	unsigned int waited;
 
 	for (waited = 0; waited < MK_MSI_MOVE_TIMEOUT_US;
 	     waited += MK_MSI_MOVE_POLL_US) {
-		mk_ipi_poll();
+		mk_ipi_poll(host);
 		if (try_wait_for_completion(&r->done))
 			return true;
 		udelay(MK_MSI_MOVE_POLL_US);
