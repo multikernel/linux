@@ -179,8 +179,8 @@ config VIRTIO_MULTIKERNEL
 	  Virtio devices served by another kernel on the same machine
 	  through a shared device table, for multikernel spawns. The
 	  device side is a backend in that kernel or a process it lets
-	  serve the device, reached through the multikernel IPI as the
-	  doorbell.
+	  serve the device, reached through the doorbell lines of the
+	  link to that kernel.
 
 config VIRTIO_DMA_SHARED_BUFFER
 	tristate
