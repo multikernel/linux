@@ -105,7 +105,6 @@ void mk_virtio_table_reset(struct mk_instance *instance)
 		e->req_seq = 0;
 		e->ack_seq = 0;
 		e->kick_pending = 0;
-		e->call_pending = 0;
 		e->ctrl_pending = 0;
 		e->config_written = 0;
 		for (q = 0; q < MK_VIRTIO_MAX_QUEUES; q++) {
@@ -114,7 +113,6 @@ void mk_virtio_table_reset(struct mk_instance *instance)
 			e->queues[q].used = 0;
 			e->queues[q].num = 0;
 			e->queues[q].enable = 0;
-			e->queues[q].call_cpu = 0;
 		}
 	}
 }

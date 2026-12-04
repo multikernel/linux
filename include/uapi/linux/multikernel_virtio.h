@@ -35,9 +35,6 @@
 #define MK_VIRTIO_LINES		64
 #define MK_VIRTIO_LINE_CTRL	63
 
-/* call_pending bit meaning "config changed" rather than a queue */
-#define MK_VIRTIO_CALL_CONFIG	63
-
 struct mk_virtio_queue {
 	__u64 desc;		/* physical, driver writes */
 	__u64 avail;
@@ -46,8 +43,7 @@ struct mk_virtio_queue {
 	__u32 num;		/* driver writes */
 	__u32 enable;		/* driver writes 1 when the queue is ready */
 	__u32 reserved;
-	__u64 call_cpu;		/* physical CPU the backend IPIs for this queue */
-	__u64 reserved2[2];
+	__u64 reserved2[3];
 };
 
 struct mk_virtio_entry {
@@ -62,10 +58,9 @@ struct mk_virtio_entry {
 	__u32 req_seq;		/* driver bumps after a status or reset write */
 	__u32 ack_seq;		/* backend copies req_seq after acting */
 	__u64 kick_pending;	/* bit q: driver kicked queue q */
-	__u64 call_pending;	/* bit q: backend signalled queue q; bit 63: config */
 	__u32 ctrl_pending;	/* driver rang the doorbell for a req_seq change */
 	__u32 config_written;	/* driver wrote config and bumped req_seq; backend clears */
-	__u32 reserved1[14];
+	__u32 reserved1[16];
 	/* A driver finds the rest through the table header */
 	__u8  config[MK_VIRTIO_CONFIG_SIZE];
 	struct mk_virtio_queue queues[MK_VIRTIO_MAX_QUEUES];

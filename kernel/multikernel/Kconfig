@@ -25,6 +25,7 @@ config MULTIKERNEL
 	depends on MEMORY_HOTREMOVE
 	depends on CONTIG_ALLOC
 	depends on OF_EARLY_FLATTREE
+	select IRQ_DOMAIN
 	select LIBFDT
 	select OF_DYNAMIC
 	select SECURITY
