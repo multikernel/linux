@@ -108,6 +108,29 @@ struct mk_ipi_ring {
 #define MK_HOST_TREE_MAX SZ_128K
 
 /*
+ * Doorbell lines of a link, one direction. A line is a pending bit its
+ * sender sets and its receiver clears, and the physical CPU the receiver
+ * wants the multikernel IPI on for it. Lines are handed out by the parent
+ * in blocks of one pending word, which is on a cache line of its own as
+ * blocks belong to different devices.
+ */
+#define MK_DOORBELL_BLOCK	64
+#define MK_DOORBELL_BLOCKS	32
+#define MK_DOORBELL_LINES	(MK_DOORBELL_BLOCKS * MK_DOORBELL_BLOCK)
+
+struct mk_doorbell_word {
+	u64 bits;
+	u64 reserved[7];
+};
+
+struct mk_doorbell_dir {
+	u32 nblocks;		/* parent writes: blocks a receiver has to look at */
+	u32 reserved[15];
+	struct mk_doorbell_word pending[MK_DOORBELL_BLOCKS];
+	u64 route[MK_DOORBELL_LINES];	/* receiver writes; MK_PHYS_CPU_INVALID is none */
+};
+
+/*
  * Shared with one child instance. Each ring has producers in one kernel
  * only, so a kernel that dies mid-send can wedge nothing but its own link,
  * which is cleared when the child is executed again.
@@ -123,6 +146,8 @@ struct mk_shared_data {
 	 * CPUs the first one missed.
 	 */
 	u32 force_halt;
+	struct mk_doorbell_dir db_to_child;
+	struct mk_doorbell_dir db_to_parent;
 	/* What the architecture's kernels tell each other, last as its size is theirs */
 	struct mk_shared_arch arch;
 };
@@ -667,6 +692,7 @@ struct mk_instance {
 	phys_addr_t ipi_phys;           /* IPI buffer physical address */
 	u32 ipi_pages;                  /* IPI buffer size in pages */
 	struct list_head ipi_rx_node;   /* On the parent's drain list while running */
+	struct mk_doorbell_rx *doorbell; /* Lines this kernel takes from the instance */
 	/*
 	 * Host side only: the page the instance's boot tree is written to at
 	 * each exec. It and the IPI ring are allocated on the first load and
@@ -1152,8 +1178,13 @@ struct mk_doorbell {
 
 void mk_doorbell_register(struct mk_doorbell *db);
 void mk_doorbell_unregister(struct mk_doorbell *db);
-void mk_doorbell_ring(mk_phys_cpu_t cpu);
 void mk_doorbell_scan_all(void);
+
+struct irq_affinity_desc;
+
+void mk_doorbell_ring(struct mk_instance *peer, unsigned int line);
+unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
+			     const struct irq_affinity_desc *affinity);
 
 /*
  * A pending word of the virtio device table. The table is little endian,

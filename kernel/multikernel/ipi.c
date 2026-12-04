@@ -100,6 +100,7 @@ void mk_instance_free_ring(struct mk_instance *instance)
 	if (!instance->ipi_phys)
 		return;
 
+	mk_doorbell_destroy(instance);
 	__free_pages(phys_to_page(instance->ipi_phys),
 		     get_order(sizeof(struct mk_shared_data)));
 	instance->ipi_data = NULL;
@@ -386,19 +387,12 @@ advance_tail:
 	}
 }
 
-/**
- * multikernel_interrupt_handler - Handle the multikernel IPI
- *
- * This function is called when a multikernel IPI is received.
- * Messages are drained here, in interrupt context.
- */
-static void multikernel_interrupt_handler(void)
+/* Drain every ring this kernel consumes, in the caller's context */
+static void mk_ipi_drain(void)
 {
 	struct mk_shared_data *ipi_data;
 	struct mk_instance *child, *host;
 	unsigned long flags;
-
-	mk_doorbell_scan_all();
 
 	if (!mk_self)
 		return;
@@ -454,7 +448,7 @@ bool mk_ipi_in_drain(void)
  */
 void mk_ipi_poll(void)
 {
-	multikernel_interrupt_handler();
+	mk_ipi_drain();
 }
 
 /**
@@ -464,7 +458,9 @@ void mk_ipi_poll(void)
  */
 void generic_multikernel_interrupt(void)
 {
-	multikernel_interrupt_handler();
+	mk_doorbell_handle();
+	mk_doorbell_scan_all();
+	mk_ipi_drain();
 }
 
 /**
