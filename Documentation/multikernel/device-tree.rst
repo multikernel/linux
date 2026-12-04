@@ -220,7 +220,6 @@ only the boot handoff knows::
         multikernel,ipi-pages = <65>;
         multikernel,host-ipi-buffer = <...>;        /* the host's ring */
         multikernel,host-ipi-pages = <...>;
-        multikernel,host-ipi-cpu = <...>;           /* the host CPU its doorbell rings, u64 */
 
         multikernel,iommus {                        /* the host's IOMMUs, on x86 */
             #address-cells = <2>;
