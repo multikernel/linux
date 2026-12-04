@@ -322,8 +322,10 @@ int mk_virtio_host_create(struct mk_instance *instance)
 		hdev->index = i;
 	}
 	i = 0;
-	list_for_each_entry(vdev, &instance->virtio_devices, list)
+	list_for_each_entry(vdev, &instance->virtio_devices, list) {
+		host->devs[i].line = vdev->db_block * MK_DOORBELL_BLOCK;
 		strscpy(host->devs[i++].name, vdev->name);
+	}
 
 	mutex_lock(&mk_virtio_mutex);
 	instance->virtio_host = host;

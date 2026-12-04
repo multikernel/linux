@@ -604,6 +604,7 @@ struct mk_virtio_dev {
 	u32 device_id;
 	u32 num_queues;
 	u32 queue_size;
+	u32 db_block;
 	char name[MK_VIRTIO_DEV_NAME_LEN];
 	struct list_head list;
 };
@@ -1232,6 +1233,7 @@ struct mk_virtio_hdev {
 	struct mk_instance *instance;
 	struct mk_virtio_entry *entry;
 	unsigned int index;
+	unsigned int line;	/* first doorbell line of the device's block */
 	char name[MK_VIRTIO_DEV_NAME_LEN];
 	const struct mk_virtio_backend *backend;
 	void *priv;
