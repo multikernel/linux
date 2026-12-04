@@ -370,8 +370,8 @@ void mk_instance_free(struct mk_instance *instance)
 		list_del(&plat_dev->list);
 		kfree(plat_dev);
 	}
-	mk_instance_free_ring(instance);
 	mk_virtio_devices_free(instance);
+	mk_instance_free_ring(instance);
 	kfree(instance->host_tree);
 	kfree(instance->framebuffer);
 	mk_cpu_set_free(instance->cpus);
@@ -480,6 +480,7 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 	 */
 	if (instance->ipi_data) {
 		memset(instance->ipi_data, 0, sizeof(*instance->ipi_data));
+		mk_doorbell_reset(instance);
 		mk_ipi_rx_add(instance);
 	}
 

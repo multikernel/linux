@@ -66,7 +66,7 @@ static void mk_virtio_sync(struct mk_virtio *mk)
 	/* The backend reads status and req_seq once it sees ctrl_pending */
 	smp_wmb();
 	WRITE_ONCE(e->ctrl_pending, 1);
-	mk_doorbell_ring(mk->table->doorbell_cpu);
+	mk_arch_send_ipi(mk->table->doorbell_cpu);
 
 	if (read_poll_timeout(READ_ONCE, ack, ack == mk->seq, 50,
 			      MK_VIRTIO_ACK_TIMEOUT_US, false, e->ack_seq)) {
@@ -147,7 +147,7 @@ static bool mk_virtio_notify(struct virtqueue *vq)
 	struct mk_virtio *mk = to_mk_virtio(vq->vdev);
 
 	mk_virtio_set_pending(&mk->entry->kick_pending, vq->index);
-	mk_doorbell_ring(mk->table->doorbell_cpu);
+	mk_arch_send_ipi(mk->table->doorbell_cpu);
 	return true;
 }
 
@@ -188,7 +188,7 @@ static int mk_virtio_irq_set_affinity(struct irq_data *d,
 	 */
 	smp_mb();
 	if (READ_ONCE(e->call_pending))
-		mk_doorbell_ring(phys);
+		mk_arch_send_ipi(phys);
 	return IRQ_SET_MASK_OK;
 }
 

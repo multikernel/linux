@@ -158,7 +158,7 @@ void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue)
 		if (cpu == MK_PHYS_CPU_INVALID)
 			cpu = mk_cpu_set_first(hdev->instance->cpus);
 	}
-	mk_doorbell_ring(cpu);
+	mk_arch_send_ipi(cpu);
 }
 EXPORT_SYMBOL_GPL(mk_virtio_hdev_call);
 
@@ -169,7 +169,7 @@ void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev)
 	if (cpu == MK_PHYS_CPU_INVALID)
 		cpu = mk_cpu_set_first(hdev->instance->cpus);
 	mk_virtio_set_pending(&hdev->entry->call_pending, MK_VIRTIO_CALL_CONFIG);
-	mk_doorbell_ring(cpu);
+	mk_arch_send_ipi(cpu);
 }
 EXPORT_SYMBOL_GPL(mk_virtio_hdev_config_call);
 

@@ -260,6 +260,12 @@ static inline void mk_iommu_unmap(struct pci_dev *pdev, phys_addr_t start,
 
 #endif /* _KERNEL_MULTIKERNEL_INTERNAL_H */
 
+/* Doorbell lines (doorbell.c) */
+void mk_doorbell_handle(void);
+int mk_doorbell_block_alloc(struct mk_instance *child);
+void mk_doorbell_reset(struct mk_instance *child);
+void mk_doorbell_destroy(struct mk_instance *peer);
+
 /* Host-side virtio device model (virtio_host.c) */
 int mk_virtio_host_create(struct mk_instance *instance);
 void mk_virtio_host_destroy(struct mk_instance *instance);
