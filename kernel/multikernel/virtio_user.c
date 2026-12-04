@@ -224,7 +224,7 @@ static void mk_vu_stop(struct mk_virtio_hdev *hdev)
 	unmap_mapping_range(f->inode->i_mapping, 0, 0, 1);
 }
 
-/* Hardirq, under the doorbell scan's RCU read side */
+/* Hardirq, under the RCU read side the device model takes around a kick */
 static void mk_vu_kick(struct mk_virtio_hdev *hdev, unsigned int queue)
 {
 	struct mk_vu_file *f = hdev->priv;

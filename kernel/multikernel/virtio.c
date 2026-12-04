@@ -17,13 +17,6 @@ static_assert(offsetof(struct mk_virtio_entry, queues) == 384);
 static_assert(MK_VIRTIO_LINES == MK_DOORBELL_BLOCK);
 static_assert(MK_VIRTIO_MAX_QUEUES <= MK_VIRTIO_LINE_CTRL);
 
-static mk_phys_cpu_t mk_virtio_doorbell_cpu(void)
-{
-	if (mk_self->ipi_target != MK_PHYS_CPU_INVALID)
-		return mk_self->ipi_target;
-	return mk_cpu_set_first(mk_self->cpus);
-}
-
 int mk_virtio_table_alloc(struct mk_instance *instance)
 {
 	struct mk_virtio_table *table;
@@ -54,7 +47,6 @@ int mk_virtio_table_alloc(struct mk_instance *instance)
 	table->queues_offset = offsetof(struct mk_virtio_entry, queues);
 	table->queue_size = sizeof(struct mk_virtio_queue);
 	table->num_devices = instance->virtio_device_count;
-	table->doorbell_cpu = mk_virtio_doorbell_cpu();
 	table->device_instance = mk_self->id;
 
 	list_for_each_entry(vdev, &instance->virtio_devices, list) {
@@ -104,8 +96,6 @@ void mk_virtio_table_reset(struct mk_instance *instance)
 		e->status = 0;
 		e->req_seq = 0;
 		e->ack_seq = 0;
-		e->kick_pending = 0;
-		e->ctrl_pending = 0;
 		e->config_written = 0;
 		for (q = 0; q < MK_VIRTIO_MAX_QUEUES; q++) {
 			e->queues[q].desc = 0;

@@ -1187,16 +1187,6 @@ void mk_doorbell_ring(struct mk_instance *peer, unsigned int line);
 unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 			     const struct irq_affinity_desc *affinity);
 
-/*
- * A pending word of the virtio device table. The table is little endian,
- * and so is every kernel that shares one, MULTIKERNEL depends on it:
- * a 64-bit word of the table is a bitmap as it stands.
- */
-static inline void mk_virtio_set_pending(u64 *word, unsigned int bit)
-{
-	set_bit(bit, (unsigned long *)word);
-}
-
 /* Host-served virtio devices: table in the control block, boot tree nodes */
 int mk_virtio_table_alloc(struct mk_instance *instance);
 void mk_virtio_table_reset(struct mk_instance *instance);
@@ -1234,6 +1224,7 @@ struct mk_virtio_hdev {
 	struct mk_virtio_entry *entry;
 	unsigned int index;
 	unsigned int line;	/* first doorbell line of the device's block */
+	unsigned int num_queues;
 	char name[MK_VIRTIO_DEV_NAME_LEN];
 	const struct mk_virtio_backend *backend;
 	void *priv;

@@ -55,12 +55,10 @@ struct mk_virtio_entry {
 	__u64 driver_features;	/* driver writes at finalize_features */
 	__u32 status;		/* driver writes; backend clears FEATURES_OK to refuse */
 	__u32 config_generation;/* backend bumps after changing config */
-	__u32 req_seq;		/* driver bumps after a status or reset write */
+	__u32 req_seq;		/* driver bumps after a status or reset write, then rings */
 	__u32 ack_seq;		/* backend copies req_seq after acting */
-	__u64 kick_pending;	/* bit q: driver kicked queue q */
-	__u32 ctrl_pending;	/* driver rang the doorbell for a req_seq change */
 	__u32 config_written;	/* driver wrote config and bumped req_seq; backend clears */
-	__u32 reserved1[16];
+	__u32 reserved1[19];
 	/* A driver finds the rest through the table header */
 	__u8  config[MK_VIRTIO_CONFIG_SIZE];
 	struct mk_virtio_queue queues[MK_VIRTIO_MAX_QUEUES];
@@ -72,13 +70,12 @@ struct mk_virtio_table {
 	__u32 version;
 	__u32 num_devices;
 	__u32 entry_size;
-	__u64 doorbell_cpu;	/* physical CPU the driver IPIs for kicks and ctrl */
 	__u32 device_instance;	/* instance id of the device side */
 	__u32 config_offset;	/* of config space in an entry */
 	__u32 config_size;
 	__u32 queues_offset;	/* of the queue array in an entry */
 	__u32 queue_size;	/* of one element of it */
-	__u32 reserved[1013];
+	__u32 reserved[1015];
 };
 
 #endif
