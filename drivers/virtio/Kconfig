@@ -174,7 +174,6 @@ config VIRTIO_MMIO_CMDLINE_DEVICES
 config VIRTIO_MULTIKERNEL
 	bool "Virtio transport over multikernel shared memory"
 	depends on MULTIKERNEL && OF
-	select IRQ_DOMAIN
 	select VIRTIO
 	help
 	  Virtio devices served by another kernel on the same machine

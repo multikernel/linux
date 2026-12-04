@@ -146,30 +146,14 @@ static void mk_virtio_host_scan(struct mk_doorbell *db)
 
 void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue)
 {
-	struct mk_virtio_entry *e = hdev->entry;
-	mk_phys_cpu_t cpu;
-
-	mk_virtio_set_pending(&e->call_pending, queue);
-	/* A driver that moves its calls looks at the bits after it did */
-	smp_mb__after_atomic();
-	cpu = READ_ONCE(e->queues[queue].call_cpu);
-	if (!cpu) {
-		cpu = hdev->instance->ipi_target;
-		if (cpu == MK_PHYS_CPU_INVALID)
-			cpu = mk_cpu_set_first(hdev->instance->cpus);
-	}
-	mk_arch_send_ipi(cpu);
+	if (queue < MK_VIRTIO_LINE_CTRL)
+		mk_doorbell_ring(hdev->instance, hdev->line + queue);
 }
 EXPORT_SYMBOL_GPL(mk_virtio_hdev_call);
 
 void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev)
 {
-	mk_phys_cpu_t cpu = hdev->instance->ipi_target;
-
-	if (cpu == MK_PHYS_CPU_INVALID)
-		cpu = mk_cpu_set_first(hdev->instance->cpus);
-	mk_virtio_set_pending(&hdev->entry->call_pending, MK_VIRTIO_CALL_CONFIG);
-	mk_arch_send_ipi(cpu);
+	mk_doorbell_ring(hdev->instance, hdev->line + MK_VIRTIO_LINE_CTRL);
 }
 EXPORT_SYMBOL_GPL(mk_virtio_hdev_config_call);
 

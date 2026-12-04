@@ -3,12 +3,10 @@
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved
  *
  * Virtio transport over a multikernel shared device table. The table
- * entry is plain memory shared with the device-side kernel; kicks and
- * calls are pending bits plus the multikernel IPI.
- *
- * The entry is also the device's interrupt controller: call_pending is
- * its pending register and each queue's call_cpu its routing register,
- * so every queue's call is an interrupt of its own.
+ * entry is plain memory shared with the device-side kernel. Calls and
+ * config changes are doorbell lines of the link to that kernel, so each
+ * is an interrupt of its own; kicks are pending bits plus the multikernel
+ * IPI.
  */
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -38,8 +36,11 @@ struct mk_virtio {
 	u32 config_size;
 	u32 queue_size;
 	u32 num_queues;
-	struct mk_doorbell doorbell;
-	struct irq_domain *irqs;
+	struct mk_instance *host;
+	/* The device's first doorbell line */
+	unsigned int line;
+	unsigned int irqs[MK_VIRTIO_LINE_CTRL];
+	unsigned int config_irq;
 	u32 seq;
 };
 
@@ -151,77 +152,28 @@ static bool mk_virtio_notify(struct virtqueue *vq)
 	return true;
 }
 
-/* Hardirq, on whichever CPU the backend IPIed */
-static void mk_virtio_scan(struct mk_doorbell *db)
+static irqreturn_t mk_virtio_config_irq(int irq, void *data)
 {
-	struct mk_virtio *mk = container_of(db, struct mk_virtio, doorbell);
-	u64 calls = xchg(&mk->entry->call_pending, 0);
-	unsigned long queues = calls;
-	unsigned int q;
+	struct mk_virtio *mk = data;
 
-	if (!calls)
-		return;
-	if (calls & BIT_ULL(MK_VIRTIO_CALL_CONFIG))
-		virtio_config_changed(&mk->vdev);
-	for_each_set_bit(q, &queues, mk->num_queues)
-		generic_handle_domain_irq(mk->irqs, q);
+	virtio_config_changed(&mk->vdev);
+	return IRQ_HANDLED;
 }
-
-static int mk_virtio_irq_set_affinity(struct irq_data *d,
-				      const struct cpumask *mask, bool force)
-{
-	struct mk_virtio *mk = irq_data_get_irq_chip_data(d);
-	struct mk_virtio_entry *e = mk->entry;
-	unsigned int cpu;
-	u64 phys;
-
-	cpu = force ? cpumask_first(mask) :
-		      cpumask_any_and_distribute(mask, cpu_online_mask);
-	if (cpu >= nr_cpu_ids)
-		return -EINVAL;
-	phys = arch_cpu_physical_id(cpu);
-	WRITE_ONCE(mk_virtio_queue(mk, d->hwirq)->call_cpu, phys);
-	irq_data_update_effective_affinity(d, cpumask_of(cpu));
-	/*
-	 * A backend that still read the old CPU set its pending bit before
-	 * that, and the old CPU may be gone when its IPI arrives.
-	 */
-	smp_mb();
-	if (READ_ONCE(e->call_pending))
-		mk_arch_send_ipi(phys);
-	return IRQ_SET_MASK_OK;
-}
-
-static struct irq_chip mk_virtio_irq_chip = {
-	.name = "mk-virtio",
-	.irq_set_affinity = mk_virtio_irq_set_affinity,
-};
-
-static int mk_virtio_irq_map(struct irq_domain *d, unsigned int irq,
-			     irq_hw_number_t hwirq)
-{
-	irq_set_chip_and_handler(irq, &mk_virtio_irq_chip, handle_simple_irq);
-	irq_set_chip_data(irq, d->host_data);
-	return 0;
-}
-
-static const struct irq_domain_ops mk_virtio_irq_ops = {
-	.map = mk_virtio_irq_map,
-};
 
 static int mk_virtio_set_vq_affinity(struct virtqueue *vq,
 				     const struct cpumask *mask)
 {
 	struct mk_virtio *mk = to_mk_virtio(vq->vdev);
+	unsigned int irq = mk->irqs[vq->index];
 
-	return mask ? irq_set_affinity(irq_find_mapping(mk->irqs, vq->index), mask) : 0;
+	return mask && irq ? irq_set_affinity(irq, mask) : 0;
 }
 
 /* Only a managed spread says which CPUs a queue is for */
 static const struct cpumask *mk_virtio_get_vq_affinity(struct virtio_device *vdev,
 						       int index)
 {
-	unsigned int irq = irq_find_mapping(to_mk_virtio(vdev)->irqs, index);
+	unsigned int irq = to_mk_virtio(vdev)->irqs[index];
 	struct irq_data *d = irq ? irq_get_irq_data(irq) : NULL;
 
 	return d && irqd_affinity_is_managed(d) ? irq_data_get_affinity_mask(d) : NULL;
@@ -230,11 +182,12 @@ static const struct cpumask *mk_virtio_get_vq_affinity(struct virtio_device *vde
 static void mk_virtio_del_vq(struct virtqueue *vq)
 {
 	struct mk_virtio *mk = to_mk_virtio(vq->vdev);
-	unsigned int irq = irq_find_mapping(mk->irqs, vq->index);
+	unsigned int irq = mk->irqs[vq->index];
 
 	if (irq) {
 		free_irq(irq, vq);
 		irq_dispose_mapping(irq);
+		mk->irqs[vq->index] = 0;
 	}
 	WRITE_ONCE(mk_virtio_queue(mk, vq->index)->enable, 0);
 	vring_del_virtqueue(vq);
@@ -281,7 +234,7 @@ static struct virtqueue *mk_virtio_setup_vq(struct virtio_device *vdev,
 
 	/* A queue nobody waits on is polled and needs no interrupt */
 	if (info->callback) {
-		irq = irq_create_mapping_affinity(mk->irqs, index, affinity);
+		irq = mk_doorbell_irq(mk->host, mk->line + index, affinity);
 		rc = irq ? request_irq(irq, vring_interrupt, 0,
 				       dev_name(&vdev->dev), vq) : -ENOMEM;
 		if (rc) {
@@ -290,8 +243,9 @@ static struct virtqueue *mk_virtio_setup_vq(struct virtio_device *vdev,
 			vring_del_virtqueue(vq);
 			return ERR_PTR(rc);
 		}
+		mk->irqs[index] = irq;
 	}
-	/* The backend reads the addresses and call_cpu only after enable */
+	/* The backend reads the addresses only after enable */
 	smp_wmb();
 	WRITE_ONCE(q->enable, 1);
 	return vq;
@@ -367,7 +321,8 @@ static int mk_virtio_layout(struct mk_virtio *mk, resource_size_t size)
 	u32 num_queues = mk->entry->num_queues;
 
 	if (t->queue_size < sizeof(struct mk_virtio_queue) ||
-	    num_queues > MK_VIRTIO_CALL_CONFIG ||
+	    num_queues > MK_VIRTIO_LINE_CTRL ||
+	    mk->entry->db_block >= MK_DOORBELL_BLOCKS ||
 	    t->config_offset < fixed || t->queues_offset < fixed ||
 	    (u64)t->config_offset + t->config_size > size ||
 	    t->queues_offset + (u64)num_queues * t->queue_size > size)
@@ -378,6 +333,7 @@ static int mk_virtio_layout(struct mk_virtio *mk, resource_size_t size)
 	mk->queues = (void *)mk->entry + t->queues_offset;
 	mk->queue_size = t->queue_size;
 	mk->num_queues = num_queues;
+	mk->line = mk->entry->db_block * MK_VIRTIO_LINES;
 	return 0;
 }
 
@@ -402,6 +358,11 @@ static int mk_virtio_probe(struct platform_device *pdev)
 	mk = kzalloc_obj(*mk, GFP_KERNEL);
 	if (!mk)
 		return -ENOMEM;
+	mk->host = READ_ONCE(host_instance);
+	if (!mk->host) {
+		rc = -ENODEV;
+		goto free;
+	}
 
 	mk->entry = memremap(res->start, resource_size(res), MEMREMAP_WB);
 	if (!mk->entry) {
@@ -426,25 +387,32 @@ static int mk_virtio_probe(struct platform_device *pdev)
 	mk->vdev.config = &mk_virtio_config_ops;
 	mk->vdev.id.device = mk->entry->device_id;
 	mk->vdev.id.vendor = mk->entry->vendor_id;
-	mk->irqs = irq_domain_create_linear(dev_fwnode(&pdev->dev),
-					    mk->num_queues,
-					    &mk_virtio_irq_ops, mk);
-	if (!mk->irqs) {
+	mk->config_irq = mk_doorbell_irq(mk->host, mk->line + MK_VIRTIO_LINE_CTRL, NULL);
+	if (!mk->config_irq) {
 		rc = -ENOMEM;
 		goto unmap_table;
 	}
-	mk->doorbell.scan = mk_virtio_scan;
-	mk_doorbell_register(&mk->doorbell);
 	platform_set_drvdata(pdev, mk);
 	dev_info(&pdev->dev, "device %u, %u queues\n", mk->entry->device_id,
 		 mk->num_queues);
 
 	rc = register_virtio_device(&mk->vdev);
+	if (rc)
+		goto put;
+	/* A config change from before this is still pending on the line */
+	rc = request_irq(mk->config_irq, mk_virtio_config_irq, 0,
+			 dev_name(&mk->vdev.dev), mk);
 	if (rc) {
-		mk_doorbell_unregister(&mk->doorbell);
-		irq_domain_remove(mk->irqs);
-		put_device(&mk->vdev.dev);
+		get_device(&mk->vdev.dev);
+		unregister_virtio_device(&mk->vdev);
+		goto put;
 	}
+	return 0;
+put:
+	irq_dispose_mapping(mk->config_irq);
+	memunmap(mk->table);
+	memunmap(mk->entry);
+	put_device(&mk->vdev.dev);
 	return rc;
 unmap_table:
 	if (mk->table)
@@ -463,8 +431,8 @@ static void mk_virtio_remove(struct platform_device *pdev)
 	/* The driver's remove still needs its calls; ours comes after it */
 	get_device(&mk->vdev.dev);
 	unregister_virtio_device(&mk->vdev);
-	mk_doorbell_unregister(&mk->doorbell);
-	irq_domain_remove(mk->irqs);
+	free_irq(mk->config_irq, mk);
+	irq_dispose_mapping(mk->config_irq);
 	memunmap(mk->table);
 	memunmap(mk->entry);
 	put_device(&mk->vdev.dev);
