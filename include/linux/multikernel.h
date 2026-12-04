@@ -704,13 +704,6 @@ struct mk_instance {
 	 * freed with the instance; a zero here means the host owns neither.
 	 */
 	phys_addr_t manifest_phys;
-	/*
-	 * Doorbell CPU for the instance's inbox. MK_PHYS_CPU_INVALID means
-	 * derive it from the instance's first owned CPU (its boot CPU);
-	 * a record whose owned set is unknown (the parent's) sets it
-	 * explicitly so routing never masquerades as ownership in @cpus.
-	 */
-	mk_phys_cpu_t ipi_target;
 	/* A request to it went unanswered, so nothing more is sent to it */
 	bool silent;
 
