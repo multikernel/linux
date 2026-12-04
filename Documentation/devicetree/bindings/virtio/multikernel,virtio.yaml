@@ -13,7 +13,8 @@ description:
   A virtio device served by another kernel on the same machine. The node
   points at the device's entry in a shared device table that carries
   feature negotiation, config space, and virtqueue addresses. Kicks and
-  calls are pending bits in the entry plus the multikernel IPI.
+  calls are doorbell lines of the link between the two kernels, which the
+  entry names.
 
 properties:
   compatible:
