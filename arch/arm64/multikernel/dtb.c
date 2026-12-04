@@ -122,5 +122,8 @@ int mk_dtb_add_arch_nodes(void *fdt, struct mk_instance *instance)
 		ret = mk_dtb_add_tenancy(fdt, instance);
 	if (!ret)
 		ret = mk_dtb_add_pci(fdt);
+	/* The control block is in the instance's memory, and not its to use */
+	if (!ret && instance->ctrl_phys)
+		ret = fdt_add_mem_rsv(fdt, instance->ctrl_phys, MK_CTRL_BLOCK_SIZE);
 	return ret;
 }
