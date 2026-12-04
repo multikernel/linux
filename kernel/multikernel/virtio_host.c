@@ -5,26 +5,37 @@
  * Host side of the virtio transport: the status handshake with each
  * spawn's driver, and the backends that serve the devices.
  */
+#include <linux/interrupt.h>
+#include <linux/irqdomain.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/virtio_config.h>
-#include <linux/workqueue.h>
 #include <linux/multikernel.h>
 #include <uapi/linux/multikernel_virtio.h>
 #include "internal.h"
 
+struct mk_virtio_kick {
+	struct mk_virtio_hdev *hdev;
+	unsigned int queue;
+	unsigned int irq;
+};
+
 struct mk_virtio_host {
 	struct mk_instance *instance;
 	struct mk_virtio_table *table;
-	struct mk_doorbell doorbell;
-	struct work_struct work;
-	unsigned long ctrl;		/* devices whose driver rang the control doorbell */
 	struct mutex lock;		/* start, stop and the status handshake */
 	struct list_head list;
 	struct mk_virtio_hdev devs[MK_VIRTIO_MAX_DEVICES];
+	unsigned int ctrl_irqs[MK_VIRTIO_MAX_DEVICES];
+	struct mk_virtio_kick kicks[MK_VIRTIO_MAX_DEVICES][MK_VIRTIO_MAX_QUEUES];
 };
+
+static struct mk_virtio_host *mk_virtio_hdev_host(struct mk_virtio_hdev *hdev)
+{
+	return container_of(hdev - hdev->index, struct mk_virtio_host, devs[0]);
+}
 
 /*
  * Serializes the backend list, the host list, bind and unbind. Taken
@@ -45,13 +56,79 @@ static void mk_virtio_hdev_stop_prepare(struct mk_virtio_hdev *hdev)
 		hdev->backend->stop_prepare(hdev);
 }
 
+static irqreturn_t mk_virtio_kick_irq(int irq, void *data)
+{
+	struct mk_virtio_kick *kick = data;
+
+	/* Backends keep what a kick looks at under RCU */
+	rcu_read_lock();
+	kick->hdev->backend->kick(kick->hdev, kick->queue);
+	rcu_read_unlock();
+	return IRQ_HANDLED;
+}
+
+static void mk_virtio_hdev_kicks_off(struct mk_virtio_hdev *hdev)
+{
+	struct mk_virtio_kick *kicks = mk_virtio_hdev_host(hdev)->kicks[hdev->index];
+	unsigned int q;
+
+	for (q = 0; q < hdev->num_queues; q++) {
+		if (!kicks[q].irq)
+			continue;
+		free_irq(kicks[q].irq, &kicks[q]);
+		irq_dispose_mapping(kicks[q].irq);
+		kicks[q].irq = 0;
+	}
+}
+
+/* A kick from before this is still pending on its line and is taken now */
+static int mk_virtio_hdev_kicks_on(struct mk_virtio_hdev *hdev)
+{
+	struct mk_virtio_kick *kicks = mk_virtio_hdev_host(hdev)->kicks[hdev->index];
+	unsigned int q, irq;
+	int ret;
+
+	for (q = 0; q < hdev->num_queues; q++) {
+		irq = mk_doorbell_irq(hdev->instance, hdev->line + q, NULL);
+		if (!irq) {
+			ret = -ENOMEM;
+			goto off;
+		}
+		kicks[q].hdev = hdev;
+		kicks[q].queue = q;
+		ret = request_irq(irq, mk_virtio_kick_irq, 0, "mk-virtio-kick", &kicks[q]);
+		if (ret) {
+			irq_dispose_mapping(irq);
+			goto off;
+		}
+		kicks[q].irq = irq;
+	}
+	return 0;
+off:
+	mk_virtio_hdev_kicks_off(hdev);
+	return ret;
+}
+
+static void mk_virtio_hdev_start(struct mk_virtio_hdev *hdev)
+{
+	if (hdev->backend->start(hdev))
+		return;
+	if (mk_virtio_hdev_kicks_on(hdev)) {
+		if (hdev->backend->stop_prepare)
+			hdev->backend->stop_prepare(hdev);
+		hdev->backend->stop(hdev);
+		return;
+	}
+	hdev->started = true;
+}
+
 static void mk_virtio_hdev_stop(struct mk_virtio_hdev *hdev)
 {
 	if (!hdev->started)
 		return;
-	WRITE_ONCE(hdev->started, false);
-	/* Kicks run under the doorbell scan's RCU read side */
-	synchronize_rcu();
+	hdev->started = false;
+	/* No kick runs once its interrupt is freed */
+	mk_virtio_hdev_kicks_off(hdev);
 	hdev->backend->stop(hdev);
 }
 
@@ -85,8 +162,6 @@ static void mk_virtio_hdev_ctrl(struct mk_virtio_hdev *hdev)
 	u32 seq = READ_ONCE(e->req_seq);
 	u32 status;
 
-	/* Pairs with the driver's barrier between req_seq and ctrl_pending */
-	smp_rmb();
 	status = READ_ONCE(e->status);
 
 	if (xchg(&e->config_written, 0) && hdev->backend &&
@@ -100,9 +175,8 @@ static void mk_virtio_hdev_ctrl(struct mk_virtio_hdev *hdev)
 		if ((status & VIRTIO_CONFIG_S_FEATURES_OK) &&
 		    (READ_ONCE(e->driver_features) & ~e->device_features))
 			WRITE_ONCE(e->status, status & ~VIRTIO_CONFIG_S_FEATURES_OK);
-		if ((status & VIRTIO_CONFIG_S_DRIVER_OK) && !hdev->started &&
-		    !hdev->backend->start(hdev))
-			WRITE_ONCE(hdev->started, true);
+		if ((status & VIRTIO_CONFIG_S_DRIVER_OK) && !hdev->started)
+			mk_virtio_hdev_start(hdev);
 	}
 
 	/* The driver reads status after it sees the ack */
@@ -110,38 +184,13 @@ static void mk_virtio_hdev_ctrl(struct mk_virtio_hdev *hdev)
 	WRITE_ONCE(e->ack_seq, seq);
 }
 
-static void mk_virtio_host_work(struct work_struct *work)
+static irqreturn_t mk_virtio_ctrl_irq(int irq, void *data)
 {
-	struct mk_virtio_host *host = container_of(work, struct mk_virtio_host, work);
-	unsigned int i;
+	struct mk_virtio_hdev *hdev = data;
 
-	mutex_lock(&host->lock);
-	for_each_set_bit(i, &host->ctrl, MK_VIRTIO_MAX_DEVICES) {
-		clear_bit(i, &host->ctrl);
-		mk_virtio_hdev_ctrl(&host->devs[i]);
-	}
-	mutex_unlock(&host->lock);
-}
-
-/* Hardirq on the host's doorbell CPU */
-static void mk_virtio_host_scan(struct mk_doorbell *db)
-{
-	struct mk_virtio_host *host = container_of(db, struct mk_virtio_host, doorbell);
-	unsigned int i, q;
-
-	for (i = 0; i < host->table->num_devices; i++) {
-		struct mk_virtio_hdev *hdev = &host->devs[i];
-		unsigned long kicks = xchg(&hdev->entry->kick_pending, 0);
-
-		if (xchg(&hdev->entry->ctrl_pending, 0)) {
-			set_bit(i, &host->ctrl);
-			schedule_work(&host->work);
-		}
-		if (!kicks || !READ_ONCE(hdev->started))
-			continue;
-		for_each_set_bit(q, &kicks, MK_VIRTIO_MAX_QUEUES)
-			hdev->backend->kick(hdev, q);
-	}
+	guard(mutex)(&mk_virtio_hdev_host(hdev)->lock);
+	mk_virtio_hdev_ctrl(hdev);
+	return IRQ_HANDLED;
 }
 
 void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue)
@@ -297,7 +346,6 @@ int mk_virtio_host_create(struct mk_instance *instance)
 
 	host->instance = instance;
 	host->table = table;
-	INIT_WORK(&host->work, mk_virtio_host_work);
 	for (i = 0; i < table->num_devices; i++) {
 		struct mk_virtio_hdev *hdev = &host->devs[i];
 
@@ -308,6 +356,8 @@ int mk_virtio_host_create(struct mk_instance *instance)
 	i = 0;
 	list_for_each_entry(vdev, &instance->virtio_devices, list) {
 		host->devs[i].line = vdev->db_block * MK_DOORBELL_BLOCK;
+		host->devs[i].num_queues = min_t(u32, vdev->num_queues,
+						 MK_VIRTIO_MAX_QUEUES);
 		strscpy(host->devs[i++].name, vdev->name);
 	}
 
@@ -325,8 +375,19 @@ int mk_virtio_host_create(struct mk_instance *instance)
 	mutex_unlock(&host->lock);
 	mutex_unlock(&mk_virtio_mutex);
 
-	host->doorbell.scan = mk_virtio_host_scan;
-	mk_doorbell_register(&host->doorbell);
+	for (i = 0; i < table->num_devices; i++) {
+		unsigned int irq = mk_doorbell_irq(instance, host->devs[i].line +
+						   MK_VIRTIO_LINE_CTRL, NULL);
+
+		if (!irq)
+			return -ENOMEM;
+		if (request_threaded_irq(irq, NULL, mk_virtio_ctrl_irq, IRQF_ONESHOT,
+					 "mk-virtio-ctrl", &host->devs[i])) {
+			irq_dispose_mapping(irq);
+			return -ENOMEM;
+		}
+		host->ctrl_irqs[i] = irq;
+	}
 	return 0;
 }
 
@@ -352,8 +413,13 @@ void mk_virtio_host_destroy(struct mk_instance *instance)
 
 	if (!host)
 		return;
-	mk_doorbell_unregister(&host->doorbell);
-	cancel_work_sync(&host->work);
+	/* Before the lock its handler takes */
+	for (i = 0; i < host->table->num_devices; i++) {
+		if (!host->ctrl_irqs[i])
+			continue;
+		free_irq(host->ctrl_irqs[i], &host->devs[i]);
+		irq_dispose_mapping(host->ctrl_irqs[i]);
+	}
 
 	mutex_lock(&mk_virtio_mutex);
 	mutex_lock(&host->lock);

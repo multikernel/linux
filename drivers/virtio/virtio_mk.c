@@ -3,10 +3,9 @@
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved
  *
  * Virtio transport over a multikernel shared device table. The table
- * entry is plain memory shared with the device-side kernel. Calls and
- * config changes are doorbell lines of the link to that kernel, so each
- * is an interrupt of its own; kicks are pending bits plus the multikernel
- * IPI.
+ * entry is plain memory shared with the device-side kernel. Kicks, calls,
+ * status requests and config changes are doorbell lines of the link to
+ * that kernel, so each call is an interrupt of its own.
  */
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -64,10 +63,8 @@ static void mk_virtio_sync(struct mk_virtio *mk)
 
 	mk->seq++;
 	WRITE_ONCE(e->req_seq, mk->seq);
-	/* The backend reads status and req_seq once it sees ctrl_pending */
-	smp_wmb();
-	WRITE_ONCE(e->ctrl_pending, 1);
-	mk_arch_send_ipi(mk->table->doorbell_cpu);
+	/* Setting the line pending orders status and req_seq before it */
+	mk_doorbell_ring(mk->host, mk->line + MK_VIRTIO_LINE_CTRL);
 
 	if (read_poll_timeout(READ_ONCE, ack, ack == mk->seq, 50,
 			      MK_VIRTIO_ACK_TIMEOUT_US, false, e->ack_seq)) {
@@ -147,8 +144,7 @@ static bool mk_virtio_notify(struct virtqueue *vq)
 {
 	struct mk_virtio *mk = to_mk_virtio(vq->vdev);
 
-	mk_virtio_set_pending(&mk->entry->kick_pending, vq->index);
-	mk_arch_send_ipi(mk->table->doorbell_cpu);
+	mk_doorbell_ring(mk->host, mk->line + vq->index);
 	return true;
 }
 
