@@ -20,6 +20,7 @@
 #include <linux/multikernel.h>
 #include <linux/sched.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 
 #include <asm/setup.h>
 
@@ -230,13 +231,36 @@ out_put:
 static int kexec_mk_getfd(struct mk_instance *instance);
 
 /*
+ * The kernel file as it was read is as large as the kernel. A loader that
+ * assembles the kernel in a buffer of its own leaves no segment to copy
+ * from the file again, and then nothing needs it once the image is loaded.
+ */
+static void kimage_free_kernel_buf(struct kimage *image)
+{
+	const void *start = image->kernel_buf;
+	const void *end = start + image->kernel_buf_len;
+	unsigned long i;
+
+	for (i = 0; i < image->nr_segments; i++) {
+		const void *kbuf = image->segment[i].kbuf;
+
+		if (kbuf >= start && kbuf < end)
+			return;
+	}
+
+	vfree(image->kernel_buf);
+	image->kernel_buf = NULL;
+}
+
+/*
  * Make a completely loaded image visible to start, unload and IPI, and
  * return a file descriptor for its instance. On an error the image is still
  * the caller's to free.
  *
  * Its load-time buffers are not freed here as they are for other images: an
  * instance is booted more than once and re-copies its segments from them on
- * every start, so they live until kimage_free_multikernel().
+ * every start, so they live until kimage_free_multikernel(). All but the
+ * kernel file, when no segment is copied from it.
  */
 int kimage_publish_multikernel(struct kimage *image)
 {
@@ -247,6 +271,7 @@ int kimage_publish_multikernel(struct kimage *image)
 	if (fd < 0)
 		return fd;
 
+	kimage_free_kernel_buf(image);
 	instance->kimage = image;
 	if (instance->ipi_phys)
 		instance->ipi_data = phys_to_virt(instance->ipi_phys);
