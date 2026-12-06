@@ -104,13 +104,9 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_identity_mapped)
 	wrmsr
 
 	/*
-	 * Clearing CR0.WP below is a #GP while CR4.CET is set, and this CPU
-	 * inherits CR4 from whichever kernel parked it.
+	 * Clearing CR0.WP is a #GP while CR4.CET is set, which it is not:
+	 * this CPU comes from its park cell, see mk_cell_park.
 	 */
-	movq	%cr4, %rax
-	andq	$~(X86_CR4_CET), %rax
-	movq	%rax, %cr4
-
 	movq	%cr0, %rax
 	andq	$~(X86_CR0_AM | X86_CR0_WP | X86_CR0_TS | X86_CR0_EM), %rax
 	orl	$(X86_CR0_PG | X86_CR0_PE), %eax
@@ -188,12 +184,10 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_secondary_identity)
 	movq	%rax, %cr3
 
 	/*
-	 * Restore CR4 minus CET: a CPU parked by a spawn kernel carries that
-	 * kernel's IBT arming, and the jump below lands on a NOENDBR entry.
-	 * The spawn kernel re-enables CET for this CPU in cpu_init(), the
-	 * same as after the boot trampoline's CET clear.
+	 * The jump below lands on a NOENDBR entry. That is fine, as the
+	 * park cell disarmed IBT: CR4 comes back without CET, and the
+	 * kernel we join arms it again for this CPU in cpu_init().
 	 */
-	andq	$~X86_CR4_CET, %rbx
 	movq	%rbx, %cr4
 
 	movl	$MSR_GS_BASE, %ecx
@@ -239,8 +233,22 @@ SYM_CODE_START_NOALIGN(mk_cell_park)
 	movq	%rdx, %rbx		/* code page */
 	movq	%rcx, %r15		/* MWAIT usable */
 
+	/*
+	 * Drop CET with PGE: IBT is armed for the kernel that parks us, and
+	 * the trampoline of the kernel that wakes us has ENDBR only if that
+	 * one is built with IBT too. Disarm it in the MSR as well: a kernel
+	 * without IBT sets CR4.CET again on a secondary, for shadow stacks,
+	 * before it looks at the MSR. Only a CPU with CR4.CET has the MSR.
+	 */
 	movq	%cr4, %rax
-	andq	$~X86_CR4_PGE, %rax
+	testl	$X86_CR4_CET, %eax
+	jz	1f
+	movl	$MSR_IA32_S_CET, %ecx
+	xorl	%eax, %eax
+	xorl	%edx, %edx
+	wrmsr
+	movq	%cr4, %rax
+1:	andq	$~(X86_CR4_PGE | X86_CR4_CET), %rax
 	movq	%rax, %cr4
 
 	movq	%rdi, %cr3
