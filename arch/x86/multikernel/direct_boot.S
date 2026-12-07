@@ -31,6 +31,10 @@ multikernel_relocate_kernel_start:
 /*
  * multikernel_relocate_kernel - Initial spawn boot trampoline
  *
+ * Entered from a park cell, see mk_cell_park: at its physical address, on
+ * the identity page table, with interrupts off and CR4.PGE and CR4.CET
+ * clear.
+ *
  * Args: %rdi=identity_cr3, %rsi=boot_params, %rdx=entry, %rcx=trampoline_phys
  * Exit: RDI=identity_cr3, RSI=boot_params, jumps to spawn kernel entry
  */
@@ -41,32 +45,9 @@ SYM_CODE_START_NOALIGN(multikernel_relocate_kernel)
 	movq	%rdi, %r13
 	movq	%rsi, %r15
 	movq	%rdx, %r14
-	movq	%rcx, %r12
 
-	cli
-
-	/* Disable PGE for clean TLB invalidation */
-	movq	%cr4, %rax
-	andq	$~X86_CR4_PGE, %rax
-	movq	%rax, %cr4
-
-	movq	%r13, %cr3
-	movq	%cr3, %rax
-	movq	%rax, %cr3
-
-	/* Jump to identity-mapped physical address */
-0:	addq	$mk_identity_mapped - 0b, %r12
-	subq	$multikernel_relocate_kernel - 0b, %r12
-	ANNOTATE_RETPOLINE_SAFE
-	jmp	*%r12
-SYM_CODE_END(multikernel_relocate_kernel)
-
-SYM_CODE_START_LOCAL_NOALIGN(mk_identity_mapped)
-	UNWIND_HINT_END_OF_STACK
-	ENDBR
-
-	/* Temporary stack at top of this page - R12 has our physical address */
-	movq	%r12, %rsp
+	/* Temporary stack at top of this page */
+	movq	%rcx, %rsp
 	andq	$~(PAGE_SIZE-1), %rsp
 	addq	$PAGE_SIZE, %rsp
 	subq	$16, %rsp
@@ -130,13 +111,15 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_identity_mapped)
 
 	ANNOTATE_RETPOLINE_SAFE
 	jmp	*%r14
-SYM_CODE_END(mk_identity_mapped)
+SYM_CODE_END(multikernel_relocate_kernel)
 
 /*
  * mk_secondary_trampoline - Secondary CPU wakeup trampoline
  *
- * Two-stage CR3 switch: identity_cr3 -> jump to phys addr -> spawn_cr3
- * This avoids needing identity mapping in spawn_cr3.
+ * Entered from a park cell like multikernel_relocate_kernel, so the
+ * switch to identity_cr3 and the jump to trampoline_phys are behind us.
+ * What is left is the switch to the page table of the kernel we join,
+ * which maps this code at its physical address too.
  *
  * Args: %rdi=identity_cr3, %rsi=entry, %rdx=gs_base, %rcx=stack,
  *       %r8=trampoline_phys, %r9=spawn_cr3
@@ -146,63 +129,27 @@ SYM_CODE_START_NOALIGN(mk_secondary_trampoline)
 	UNWIND_HINT_END_OF_STACK
 	ENDBR
 
-	movq	%r9, %r12
-	movq	%rsi, %r13
-	movq	%rdx, %r14
-	movq	%rcx, %r15
-	movq	%r8, %rbp
-
-	cli
-
-	movq	%cr4, %rax
-	movq	%rax, %rbx
-	andq	$~X86_CR4_PGE, %rax
-	movq	%rax, %cr4
-
-	/* First CR3 switch: to identity page table */
-	movq	%rdi, %cr3
+	movq	%r9, %cr3
 	movq	%cr3, %rax
 	movq	%rax, %cr3
 
-0:	addq	$mk_secondary_identity - mk_secondary_trampoline, %rbp
-	ANNOTATE_RETPOLINE_SAFE
-	jmp	*%rbp
-SYM_CODE_END(mk_secondary_trampoline)
-
-/*
- * mk_secondary_identity - Continuation at identity-mapped address
- *
- * Registers: R12=spawn_cr3, R13=entry, R14=gs_base, R15=stack, RBX=saved_cr4
- */
-SYM_CODE_START_LOCAL_NOALIGN(mk_secondary_identity)
-	UNWIND_HINT_END_OF_STACK
-	ENDBR
-
-	/* Second CR3 switch: to spawn kernel's full page tables */
-	movq	%r12, %cr3
-	movq	%cr3, %rax
-	movq	%rax, %cr3
-
-	/*
-	 * The jump below lands on a NOENDBR entry. That is fine, as the
-	 * park cell disarmed IBT: CR4 comes back without CET, and the
-	 * kernel we join arms it again for this CPU in cpu_init().
-	 */
-	movq	%rbx, %cr4
+	/* Stack now accessible (vmalloc mapped in spawn_cr3) */
+	movq	%rcx, %rsp
+	xorq	%rbp, %rbp
 
 	movl	$MSR_GS_BASE, %ecx
-	movq	%r14, %rax
-	movq	%r14, %rdx
+	movq	%rdx, %rax
 	shrq	$32, %rdx
 	wrmsr
 
-	/* Stack now accessible (vmalloc mapped in spawn_cr3) */
-	movq	%r15, %rsp
-	xorq	%rbp, %rbp
-
+	/*
+	 * The entry is NOENDBR. That is fine, as the park cell disarmed
+	 * IBT, and the kernel we join arms it again for this CPU in
+	 * cpu_init().
+	 */
 	ANNOTATE_RETPOLINE_SAFE
-	jmp	*%r13
-SYM_CODE_END(mk_secondary_identity)
+	jmp	*%rsi
+SYM_CODE_END(mk_secondary_trampoline)
 
 /*
  * mk_cell_park - Wait in this CPU's park table cell
