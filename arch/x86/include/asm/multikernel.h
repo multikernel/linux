@@ -169,6 +169,7 @@ void __noreturn multikernel_play_dead(void);
 
 /* Build a spawn E820 table from the instance's current memory grant */
 int mk_e820_fill(struct mk_instance *instance, struct boot_params *params);
+int mk_e820_emit_firmware_ram(void *fdt);
 
 /* Initialize boot context tracking in spawn kernel */
 void mk_init_boot_context(phys_addr_t ctx_phys);

@@ -248,6 +248,12 @@ and it is there only when a bit is set. The host makes it, and
 the run was started with ``KEXEC_MK_START_MAY_FENCE``, and only then does
 ``KEXEC_MK_IOC_FENCE`` in the spawn do anything but fail with ``EPERM``.
 
+A spawn that may fence also gets ``multikernel,firmware-ram`` on x86: pairs
+of base and size, each two cells, of what the firmware called RAM. It
+takes them into its own firmware map when it has fenced the host and not
+before, so that memory it then maps without owning it, such as a file
+system kept through the takeover, counts as RAM and not as a device's.
+
 The message ring is optional. An instance gets one only if the ``chosen``
 node of its ``instance-create`` carries an empty ``multikernel,ipi-buffer``
 property, which the host replaces with the address of the ring it

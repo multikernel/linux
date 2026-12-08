@@ -48,6 +48,11 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 {
 	int ret;
 
+	if (instance->may_fence) {
+		ret = mk_e820_emit_firmware_ram(fdt);
+		if (ret)
+			return ret;
+	}
 	if (!mk_iommu_vtd() && !mk_amd_vi_units())
 		return 0;
 	ret = fdt_begin_node(fdt, "multikernel,iommus");
