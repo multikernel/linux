@@ -70,11 +70,6 @@ u64 __weak mk_arch_pci_bus_ecam(struct pci_bus *bus)
 	return 0;
 }
 
-u64 __weak mk_arch_pci_iommu(struct pci_dev *pdev)
-{
-	return 0;
-}
-
 int __weak mk_arch_pcifront_prepare(struct pci_host_bridge *bridge, int domain)
 {
 	return 0;

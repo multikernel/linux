@@ -7,8 +7,6 @@
  *       iommu@fed90000 { ... };
  *   };
  *
- * and each PCI function node names its unit in multikernel,iommu-base.
- *
  * A spawn registers the units with the vendor's driver as driven by another
  * kernel, and that driver remaps the interrupts of the spawn's functions in
  * tables of its own, which no unit loads. The host owns the tables that are
@@ -62,17 +60,6 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 	if (!ret)
 		ret = mk_amd_vi_emit_units(fdt);
 	return ret ? ret : fdt_end_node(fdt);
-}
-
-u64 mk_arch_pci_iommu(struct pci_dev *pdev)
-{
-	u16 devid;
-	u64 base;
-
-	if (dmar_device_unit(pdev, &base) &&
-	    amd_iommu_device_unit(pdev, &base, &devid))
-		return 0;
-	return base;
 }
 
 int mk_arch_lease_grant(struct mk_instance *instance, struct pci_dev *pdev)

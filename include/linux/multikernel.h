@@ -324,7 +324,6 @@ struct mk_device_resource_payload {
 	/* Device add to a running instance, which may lack the function and its bus */
 	u16 vendor;
 	u16 device;
-	u64 iommu;		/* Its IOMMU unit, from mk_arch_pci_iommu() */
 	struct mk_pci_bus_desc bus_desc;
 	char label[MK_PCI_LABEL_LEN];	/* Its name where it was pooled, "" if none */
 };
@@ -960,7 +959,7 @@ int mk_pcifront_config(unsigned int domain, unsigned int bus,
 		       bool write);
 void mk_pcifront_host_fenced(void);
 int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn, u16 vendor,
-			     u16 device, u64 iommu, const char *label,
+			     u16 device, const char *label,
 			     const struct mk_pci_bus_desc *desc);
 int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn);
 #else
@@ -975,7 +974,7 @@ static inline int mk_pcifront_config(unsigned int domain, unsigned int bus,
 	return -ENODEV;
 }
 static inline int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn,
-					   u16 vendor, u16 device, u64 iommu,
+					   u16 vendor, u16 device,
 					   const char *label,
 					   const struct mk_pci_bus_desc *desc)
 {
@@ -1368,7 +1367,6 @@ phys_addr_t mk_arch_cpu_msi_doorbell(mk_phys_cpu_t phys_cpu);
 u64 mk_arch_pci_bus_ecam(struct pci_bus *bus);
 
 /* The register base of the IOMMU unit a function sits behind, or 0 if none */
-u64 mk_arch_pci_iommu(struct pci_dev *pdev);
 
 /*
  * Arch part of setting up a root bus of a spawn kernel, its bridge not

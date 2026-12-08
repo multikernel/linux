@@ -161,7 +161,6 @@ kernel that writes the tree, which keeps driving them::
             vendor-id = <0x1af4>;
             device-id = <0x1041>;
             label = "enp9s0";                       /* its name where it was pooled */
-            multikernel,iommu-base = <0x0 0xfed90000>; /* its IOMMU unit, if any */
         };
     };
 
@@ -230,6 +229,7 @@ only the boot handoff knows::
                 linux,pci-domain = <0>;
                 numa-node-id = <0>;                 /* when the host knows it */
                 multikernel,irte-block = <0x100 0x100>; /* first, count; if it remaps */
+                multikernel,functions = <0x0 0x8>, <0x900 0x1>; /* rid, count */
             };
             iommu@fedc0000 {                        /* or, on AMD */
                 compatible = "multikernel,amd-vi";
@@ -279,7 +279,9 @@ What a spawn does with its tree:
 * on x86, registers each ``multikernel,vtd`` unit as driven by the host,
   and composes the interrupt remapping entries of its devices in the
   unit's ``multikernel,irte-block``, which the host checks against the
-  lease and writes. A device names its unit in ``multikernel,iommu-base``;
+  lease and writes. ``multikernel,functions`` says which functions sit
+  behind the unit, by requester ID. It passes that on to its own spawns
+  unchanged;
 * on x86, registers each ``multikernel,amd-vi`` unit as driven by the host,
   with what ``multikernel,msi-map`` says of the functions behind it, and
   remaps the interrupts of its devices in tables of its own. The host

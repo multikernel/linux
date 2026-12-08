@@ -9,7 +9,12 @@
  *       linux,pci-domain = <0>;
  *       numa-node-id = <0>;			if known
  *       multikernel,irte-block = <first count>;	if it remaps
+ *       multikernel,functions = <rid count>, ...;
  *   };
+ *
+ * The functions are those behind the unit, by requester ID, which the
+ * firmware told the host and nothing tells a spawn. A spawn passes on what
+ * it was told unchanged.
  *
  * A unit has one interrupt remapping table, the host's, so the host lends
  * each spawn a block of it. The spawn composes its entries there; the host
@@ -35,6 +40,8 @@
 #include <asm/multikernel.h>
 
 #include "iommu.h"
+
+#define MK_DMAR_FUNCTIONS	"multikernel,functions"
 
 /* 256 entries per spawn and unit, in an aligned block */
 #define MK_IRTE_ORDER		8
@@ -89,6 +96,98 @@ static struct mk_irte_block *mk_irte_block_of(struct mk_instance *instance, u64 
 	return b;
 }
 
+/* The @i-th unit, or with @i < 0 the one at @base */
+static struct device_node *mk_dmar_unit_node(int i, u64 base)
+{
+	struct device_node *units, *np;
+	u64 reg;
+
+	units = of_find_node_by_path(MK_IOMMUS_PATH);
+	if (!units)
+		return NULL;
+	for_each_child_of_node(units, np) {
+		if (!of_device_is_compatible(np, "multikernel,vtd") ||
+		    of_property_read_u64(np, "reg", &reg))
+			continue;
+		if (i < 0 ? reg == base : !i--)
+			break;
+	}
+	of_node_put(units);
+	return np;
+}
+
+/* One <rid count> of a unit's functions */
+struct mk_dmar_range {
+	u32 rid;
+	u32 count;
+};
+
+static int mk_dmar_range_add(struct mk_dmar_range **map, int *n, u32 rid)
+{
+	struct mk_dmar_range *last = *n ? &(*map)[*n - 1] : NULL, *grown;
+
+	if (last && last->rid + last->count == rid) {
+		last->count++;
+		return 0;
+	}
+	grown = krealloc_array(*map, *n + 1, sizeof(**map), GFP_KERNEL);
+	if (!grown)
+		return -ENOMEM;
+	grown[(*n)++] = (struct mk_dmar_range){ rid, 1 };
+	*map = grown;
+	return 0;
+}
+
+/* A virtual function sits behind its physical function's unit, enabled or not yet */
+static int mk_dmar_ranges(const struct dmar_unit_desc *unit,
+			  struct mk_dmar_range **map, int *n)
+{
+	struct pci_dev *pdev = NULL;
+	int i, ret = 0;
+	u64 base;
+
+	for_each_pci_dev(pdev) {
+		if (pdev->is_virtfn || pci_domain_nr(pdev->bus) != unit->segment ||
+		    dmar_device_unit(pdev, &base) || base != unit->base)
+			continue;
+		ret = mk_dmar_range_add(map, n, pci_dev_id(pdev));
+		for (i = 0; !ret && i < pci_sriov_get_totalvfs(pdev); i++)
+			ret = mk_dmar_range_add(map, n,
+						PCI_DEVID(pci_iov_virtfn_bus(pdev, i),
+							  pci_iov_virtfn_devfn(pdev, i)));
+		if (ret) {
+			pci_dev_put(pdev);
+			break;
+		}
+	}
+	return ret;
+}
+
+static int mk_dt_emit_functions(void *fdt, const struct dmar_unit_desc *unit)
+{
+	struct device_node *told __free(device_node) =
+		mk_dmar_unit_node(-1, unit->base);
+	struct mk_dmar_range *map = NULL;
+	const void *cells;
+	fdt32_t *out;
+	int n = 0, len, i, ret;
+
+	cells = of_get_property(told, MK_DMAR_FUNCTIONS, &len);
+	if (cells)
+		return fdt_property(fdt, MK_DMAR_FUNCTIONS, cells, len);
+
+	ret = mk_dmar_ranges(unit, &map, &n);
+	if (!ret && n)
+		ret = fdt_property_placeholder(fdt, MK_DMAR_FUNCTIONS,
+					       n * sizeof(*map), (void **)&out);
+	for (i = 0; !ret && i < n; i++) {
+		out[2 * i] = cpu_to_fdt32(map[i].rid);
+		out[2 * i + 1] = cpu_to_fdt32(map[i].count);
+	}
+	kfree(map);
+	return ret;
+}
+
 static int mk_dt_emit_unit(void *fdt, struct mk_instance *instance,
 			   const struct dmar_unit_desc *unit)
 {
@@ -107,6 +206,8 @@ static int mk_dt_emit_unit(void *fdt, struct mk_instance *instance,
 		ret = fdt_property_u32(fdt, "linux,pci-domain", unit->segment);
 	if (!ret && unit->node != NUMA_NO_NODE)
 		ret = fdt_property_u32(fdt, "numa-node-id", unit->node);
+	if (!ret)
+		ret = mk_dt_emit_functions(fdt, unit);
 	if (ret)
 		return ret;
 
@@ -228,26 +329,6 @@ int mk_dmar_irte_apply(struct mk_instance *instance,
 	return ret;
 }
 
-/* The @i-th unit, or with @i < 0 the one at @base */
-static struct device_node *mk_dmar_unit_node(int i, u64 base)
-{
-	struct device_node *units, *np;
-	u64 reg;
-
-	units = of_find_node_by_path(MK_IOMMUS_PATH);
-	if (!units)
-		return NULL;
-	for_each_child_of_node(units, np) {
-		if (!of_device_is_compatible(np, "multikernel,vtd") ||
-		    of_property_read_u64(np, "reg", &reg))
-			continue;
-		if (i < 0 ? reg == base : !i--)
-			break;
-	}
-	of_node_put(units);
-	return np;
-}
-
 static int mk_dmar_unit(int i, struct dmar_unit_desc *desc)
 {
 	struct device_node *np = mk_dmar_unit_node(i, 0);
@@ -265,11 +346,35 @@ static int mk_dmar_unit(int i, struct dmar_unit_desc *desc)
 	return ret ? -EINVAL : 0;
 }
 
+static bool mk_dmar_unit_has(struct device_node *np, struct pci_dev *pdev)
+{
+	u32 segment = 0, rid, count;
+	int i;
+
+	of_property_read_u32(np, "linux,pci-domain", &segment);
+	if (segment != pci_domain_nr(pdev->bus))
+		return false;
+	for (i = 0; !of_property_read_u32_index(np, MK_DMAR_FUNCTIONS, 2 * i, &rid) &&
+		    !of_property_read_u32_index(np, MK_DMAR_FUNCTIONS, 2 * i + 1, &count); i++)
+		if (pci_dev_id(pdev) - rid < count)
+			return true;
+	return false;
+}
+
 static int mk_dmar_device_unit(struct pci_dev *pdev, u64 *base)
 {
-	struct device_node *np = pci_device_to_OF_node(pdev);
+	struct device_node *np;
+	int i;
 
-	return np && !of_property_read_u64(np, "multikernel,iommu-base", base) ? 0 : -ENODEV;
+	for (i = 0; (np = mk_dmar_unit_node(i, 0)); i++) {
+		bool has = mk_dmar_unit_has(np, pdev) &&
+			   !of_property_read_u64(np, "reg", base);
+
+		of_node_put(np);
+		if (has)
+			return 0;
+	}
+	return -ENODEV;
 }
 
 static int mk_irte_block(u64 unit, u32 *first, u32 *count)
