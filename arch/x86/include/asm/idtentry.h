@@ -705,8 +705,11 @@ DECLARE_IDTENTRY_SYSVEC(CALL_FUNCTION_SINGLE_VECTOR,	sysvec_call_function_single
 DECLARE_IDTENTRY_SYSVEC(CALL_FUNCTION_VECTOR,		sysvec_call_function);
 # ifdef CONFIG_MULTIKERNEL
 DECLARE_IDTENTRY_SYSVEC(MULTIKERNEL_VECTOR,			sysvec_multikernel);
+# else
+#  define fred_sysvec_multikernel			NULL
 # endif
 #else
+# define fred_sysvec_multikernel			NULL
 # define fred_sysvec_reschedule_ipi			NULL
 # define fred_sysvec_reboot				NULL
 # define fred_sysvec_call_function_single		NULL
