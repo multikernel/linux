@@ -104,7 +104,7 @@ int mk_e820_emit_firmware_ram(void *fdt)
  * and maps it uncached into a guest if not. A spawn's map lists only the
  * RAM it booted with, which is right for as long as it has a host.
  */
-void mk_arch_promote(void)
+void mk_e820_promote(void)
 {
 	struct device_node *chosen __free(device_node) =
 		of_find_node_by_path("/chosen");

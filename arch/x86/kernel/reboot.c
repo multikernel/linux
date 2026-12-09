@@ -803,7 +803,8 @@ static void native_machine_power_off(void)
 	tboot_shutdown(TB_SHUTDOWN_HALT);
 }
 
-struct machine_ops machine_ops __ro_after_init = {
+/* A multikernel spawn gets the native ones back when it fences its host */
+struct machine_ops machine_ops __read_mostly = {
 	.power_off = native_machine_power_off,
 	.shutdown = native_machine_shutdown,
 	.emergency_restart = native_machine_emergency_restart,

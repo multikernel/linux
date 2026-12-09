@@ -17,11 +17,12 @@
 /*
  * A reset or power off through firmware acts on the whole machine, so a
  * spawn that reached it would take the host down with it. Every way down
- * ends here first, and in a spawn it does not return.
+ * ends here first, and in a spawn it does not return. A spawn that fenced
+ * its host is the machine and goes down as one.
  */
 void mk_spawn_machine_halt(void)
 {
-	if (mk_spawned())
+	if (mk_spawned() && !mk_host_fenced())
 		mk_halt_to_pool();
 }
 

@@ -27,6 +27,7 @@
 #include <linux/memblock.h>
 #include <linux/multikernel.h>
 #include <linux/percpu.h>
+#include <linux/reboot.h>
 #include <linux/set_memory.h>
 #include <linux/sched.h>
 
@@ -950,6 +951,42 @@ unsigned long mk_get_identity_cr3(struct mk_ident_pgtable *pgt)
 	return pgt ? pgt->pgd_phys : 0;
 }
 
+static struct machine_ops mk_native_ops __ro_after_init;
+static bool mk_panic_parks __ro_after_init;
+
+/*
+ * The native restart asks ACPI, the keyboard controller and the BIOS in
+ * turn, and leaves a flag for the BIOS in low memory: a spawn has none of
+ * them. The reset control register needs no firmware.
+ */
+static void __noreturn mk_machine_reset(void)
+{
+	u8 code = reboot_mode == REBOOT_WARM ? 0x06 : 0x0E;
+	u8 cf9 = inb(0xcf9) & ~code;
+
+	for (;;) {
+		outb(cf9 | 2, 0xcf9);
+		udelay(50);
+		outb(cf9 | code, 0xcf9);
+		udelay(50);
+	}
+}
+
+/*
+ * A spawn that fenced its host is the machine: nothing is left to hand
+ * parked CPUs out again, so from here on it goes down as a machine does.
+ */
+void mk_arch_promote(void)
+{
+	mk_e820_promote();
+
+	machine_ops = mk_native_ops;
+	machine_ops.emergency_restart = mk_machine_reset;
+	/* With an armed successor of its own, a panic here is its cue, not a reset */
+	if (mk_panic_parks && panic_timeout == -1)
+		panic_timeout = 0;
+}
+
 /*
  * halt/poweroff/reboot in a spawn kernel must not go through the native
  * machine ops: native_machine_halt() disables the local APICs, which
@@ -985,6 +1022,7 @@ static int __init mk_spawn_reboot_init(void)
 	if (!mk_boot_context)
 		return 0;
 
+	mk_native_ops = machine_ops;
 	machine_ops.halt = mk_machine_halt;
 	machine_ops.power_off = mk_machine_halt;
 	machine_ops.restart = mk_machine_restart;
@@ -993,12 +1031,14 @@ static int __init mk_spawn_reboot_init(void)
 
 	/*
 	 * A panicked spawn kernel spinning in the panic loop holds its
-	 * CPUs hostage. "Reboot on panic" is mk_machine_halt here, which
-	 * notifies the host and parks, so make it the default; the panic
+	 * CPUs hostage. "Reboot on panic" parks them while there is a host,
+	 * which it also notifies, so make it the default; the panic
 	 * output has already been flushed to the console by then.
 	 */
-	if (!panic_timeout)
+	if (!panic_timeout) {
 		panic_timeout = -1;
+		mk_panic_parks = true;
+	}
 	return 0;
 }
 core_initcall(mk_spawn_reboot_init);
