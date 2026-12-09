@@ -3888,8 +3888,7 @@ static struct its_collection *its_foreign_collection(struct its_node *its,
 						     unsigned int cpu)
 {
 	if (cpu >= nr_cpu_ids || !cpu_possible(cpu) ||
-	    its->collections[cpu].col_id != cpu ||
-	    (cpu && !its->collections[cpu].target_address))
+	    its->collections[cpu].target_address == ~0ULL)
 		return NULL;
 
 	if ((its->flags & ITS_FLAGS_WORKAROUND_CAVIUM_23144) &&
