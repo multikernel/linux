@@ -1339,8 +1339,12 @@ static int __init register_kernel_offset_dumper(void)
 __initcall(register_kernel_offset_dumper);
 
 #ifdef CONFIG_HOTPLUG_CPU
+/*
+ * The boot CPU of a PC is where the firmware and the legacy interrupts
+ * expect to find the kernel. A platform without either can let it go.
+ */
 bool arch_cpu_is_hotpluggable(int cpu)
 {
-	return cpu > 0;
+	return cpu > 0 || x86_platform.legacy.no_bsp_restriction;
 }
 #endif /* CONFIG_HOTPLUG_CPU */

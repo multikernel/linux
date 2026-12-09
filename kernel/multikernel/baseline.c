@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 #include <linux/cpumask.h>
 #include <linux/mm.h>
+#include <linux/cpu.h>
 #include <linux/numa.h>
 #include <linux/multikernel.h>
 #include <linux/ioport.h>
@@ -217,8 +218,8 @@ static int mk_baseline_validate_cpus(const struct mk_cpu_set *requested)
 			return -ENODEV;
 		}
 
-		if (logical_cpu == 0) {
-			pr_err("Baseline CPU %llu is the boot CPU, which stays with this kernel\n",
+		if (!arch_cpu_is_hotpluggable(logical_cpu)) {
+			pr_err("Baseline CPU %llu cannot leave this kernel\n",
 			       phys_cpu_id);
 			return -EINVAL;
 		}

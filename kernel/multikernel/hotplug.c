@@ -203,9 +203,8 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id)
 		return 0;
 	}
 
-	/* Don't allow removing CPU 0 (boot processor) */
-	if (logical_cpu == 0) {
-		pr_err("Multikernel hotplug: Cannot remove boot CPU\n");
+	if (!arch_cpu_is_hotpluggable(logical_cpu)) {
+		pr_err("Multikernel hotplug: CPU %llu cannot leave this kernel\n", cpu_id);
 		return -EINVAL;
 	}
 
