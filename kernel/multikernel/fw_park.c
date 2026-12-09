@@ -37,17 +37,3 @@ void mk_stop_this_cpu(void)
 	if (mk_self)
 		mk_arch_enter_pool_state(NULL);
 }
-
-/*
- * A panicked spawn kernel spinning in the panic loop holds its CPUs
- * hostage. "Reboot on panic" is mk_spawn_machine_halt() here, which
- * notifies the host and returns the CPUs to firmware, so make it the
- * default.
- */
-static int __init mk_spawn_reboot_init(void)
-{
-	if (mk_spawned() && !panic_timeout)
-		panic_timeout = -1;
-	return 0;
-}
-core_initcall(mk_spawn_reboot_init);

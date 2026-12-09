@@ -952,7 +952,6 @@ unsigned long mk_get_identity_cr3(struct mk_ident_pgtable *pgt)
 }
 
 static struct machine_ops mk_native_ops __ro_after_init;
-static bool mk_panic_parks __ro_after_init;
 
 /*
  * The native restart asks ACPI, the keyboard controller and the BIOS in
@@ -982,9 +981,6 @@ void mk_arch_promote(void)
 
 	machine_ops = mk_native_ops;
 	machine_ops.emergency_restart = mk_machine_reset;
-	/* With an armed successor of its own, a panic here is its cue, not a reset */
-	if (mk_panic_parks && panic_timeout == -1)
-		panic_timeout = 0;
 }
 
 /*
@@ -1029,16 +1025,6 @@ static int __init mk_spawn_reboot_init(void)
 	machine_ops.emergency_restart = mk_machine_halt;
 	smp_ops.stop_this_cpu = mk_stop_this_cpu;
 
-	/*
-	 * A panicked spawn kernel spinning in the panic loop holds its
-	 * CPUs hostage. "Reboot on panic" parks them while there is a host,
-	 * which it also notifies, so make it the default; the panic
-	 * output has already been flushed to the console by then.
-	 */
-	if (!panic_timeout) {
-		panic_timeout = -1;
-		mk_panic_parks = true;
-	}
 	return 0;
 }
 core_initcall(mk_spawn_reboot_init);

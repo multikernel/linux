@@ -12,6 +12,7 @@
 #include <linux/io.h>
 #include <linux/kexec.h>
 #include <linux/multikernel.h>
+#include <linux/panic.h>
 #include <linux/notifier.h>
 #include <linux/pci.h>
 #include <linux/reboot.h>
@@ -2038,6 +2039,24 @@ static int mk_fence_cpus(struct mk_instance *instance,
 	return 0;
 }
 
+static bool mk_panic_parks __ro_after_init;
+
+/*
+ * A panicked spawn spinning in the panic loop holds its CPUs hostage.
+ * "Reboot on panic" parks them while there is a host, which it also
+ * notifies, so make it the default; the panic output has already been
+ * flushed to the console by then.
+ */
+static int __init mk_spawn_panic_init(void)
+{
+	if (mk_spawned() && !panic_timeout) {
+		panic_timeout = -1;
+		mk_panic_parks = true;
+	}
+	return 0;
+}
+core_initcall(mk_spawn_panic_init);
+
 /*
  * A fenced host is gone for good, which leaves this kernel the root of
  * the machine. It takes ID 0, as a host booted there has it, and the
@@ -2052,6 +2071,9 @@ static void mk_promote(struct mk_instance *host)
 
 	mk_instance_set_state(host, MK_STATE_FENCED);
 	mk_arch_promote();
+	/* With an armed successor of its own, a panic here is its cue, not a reset */
+	if (mk_panic_parks && panic_timeout == -1)
+		panic_timeout = 0;
 	/* While the host still has the ID its connections were made to */
 	mk_instance_notify_stopped(host);
 
