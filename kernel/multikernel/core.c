@@ -205,17 +205,11 @@ static void mk_instance_track_dump(struct mk_instance *instance,
  */
 int mk_instance_alloc_manifest(struct mk_instance *instance)
 {
-	struct page *manifest;
-
 	if (instance->manifest_phys)
 		return 0;
 
-	manifest = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(MK_MANIFEST_SIZE));
-	if (!manifest)
-		return -ENOMEM;
-
-	instance->manifest_phys = page_to_phys(manifest);
-	return 0;
+	instance->manifest_phys = mk_pool_zalloc(MK_MANIFEST_SIZE);
+	return instance->manifest_phys ? 0 : -ENOMEM;
 }
 
 static void mk_instance_free_manifest(struct mk_instance *instance)
@@ -223,8 +217,7 @@ static void mk_instance_free_manifest(struct mk_instance *instance)
 	if (!instance->manifest_phys)
 		return;
 
-	__free_pages(phys_to_page(instance->manifest_phys),
-		     get_order(MK_MANIFEST_SIZE));
+	mk_pool_zfree(instance->manifest_phys, MK_MANIFEST_SIZE);
 	instance->manifest_phys = 0;
 }
 

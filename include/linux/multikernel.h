@@ -499,6 +499,8 @@ int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_shrink(phys_addr_t start, size_t size);
 int mk_pool_map(phys_addr_t start, size_t size);
 void mk_pool_unmap(phys_addr_t start, size_t size);
+phys_addr_t mk_pool_zalloc(size_t size);
+void mk_pool_zfree(phys_addr_t phys, size_t size);
 extern phys_addr_t multikernel_alloc(size_t size, int node);
 extern void multikernel_free(phys_addr_t addr, size_t size);
 struct resource *mk_pool_chunk_resource(phys_addr_t addr);

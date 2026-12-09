@@ -66,26 +66,26 @@ void mk_ipi_rx_del(struct mk_instance *instance)
 
 /**
  * mk_instance_alloc_ring() - Allocate the message ring of an instance
- * @instance: Record of a kernel this one is the parent of, or its own
+ * @instance: Record of a kernel this one is the parent of
  *
  * The ring lives as long as the record, across loads, unloads and
- * re-spawns. Allocating it again is a no-op.
+ * re-spawns. Allocating it again is a no-op. It is pool memory: a spawn
+ * that takes over keeps it as its own ring.
  *
  * Returns 0 on success, -ENOMEM on failure.
  */
 int mk_instance_alloc_ring(struct mk_instance *instance)
 {
-	struct page *ring;
+	phys_addr_t ring;
 
 	if (instance->ipi_phys)
 		return 0;
 
-	ring = alloc_pages(GFP_KERNEL | __GFP_ZERO,
-			   get_order(sizeof(struct mk_shared_data)));
+	ring = mk_pool_zalloc(sizeof(struct mk_shared_data));
 	if (!ring)
 		return -ENOMEM;
 
-	instance->ipi_phys = page_to_phys(ring);
+	instance->ipi_phys = ring;
 	instance->ipi_pages = PAGE_ALIGN(sizeof(struct mk_shared_data)) >> PAGE_SHIFT;
 	return 0;
 }
@@ -105,8 +105,7 @@ void mk_instance_free_ring(struct mk_instance *instance)
 		instance->ipi_irq = 0;
 	}
 	mk_doorbell_destroy(instance);
-	__free_pages(phys_to_page(instance->ipi_phys),
-		     get_order(sizeof(struct mk_shared_data)));
+	mk_pool_zfree(instance->ipi_phys, sizeof(struct mk_shared_data));
 	instance->ipi_data = NULL;
 	instance->ipi_phys = 0;
 }

@@ -204,14 +204,17 @@ static int __init mk_restore_instance_cpus(struct mk_dt_config *config)
 /* Allocate this kernel's own IPI inbox and record where it lives */
 static int __init mk_instance_alloc_ipi(struct mk_instance *instance)
 {
-	int ret = mk_instance_alloc_ring(instance);
+	size_t size = sizeof(struct mk_shared_data);
 
-	if (ret) {
+	/* There is no pool yet, and nothing outlives the kernel firmware booted */
+	instance->ipi_data = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
+	if (!instance->ipi_data) {
 		pr_err("Failed to allocate IPI buffer for instance %d\n",
 		       instance->id);
-		return ret;
+		return -ENOMEM;
 	}
-	instance->ipi_data = phys_to_virt(instance->ipi_phys);
+	instance->ipi_phys = virt_to_phys(instance->ipi_data);
+	instance->ipi_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
 
 	pr_info("Allocated IPI buffer for instance %d: phys=0x%llx, pages=%u\n",
 		instance->id, (unsigned long long)instance->ipi_phys,

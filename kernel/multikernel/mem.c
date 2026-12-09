@@ -747,6 +747,39 @@ void mk_pool_unmap(phys_addr_t start, size_t size)
 	put_online_mems();
 }
 
+/**
+ * mk_pool_zalloc() - Zeroed pool memory for what this kernel shares with a spawn
+ * @size: bytes, rounded up to whole pages
+ *
+ * What a spawn keeps using once this kernel is gone must not lie in this
+ * kernel's RAM: the spawn takes that over in whole granules, and would
+ * lose one around every such page for good. Reached through __va().
+ *
+ * Returns the physical address, or 0 on failure.
+ */
+phys_addr_t mk_pool_zalloc(size_t size)
+{
+	phys_addr_t phys;
+
+	size = PAGE_ALIGN(size);
+	phys = multikernel_alloc(size, NUMA_NO_NODE);
+	if (!phys)
+		return 0;
+	if (mk_pool_map(phys, size)) {
+		multikernel_free(phys, size);
+		return 0;
+	}
+	memset(phys_to_virt(phys), 0, size);
+	return phys;
+}
+
+void mk_pool_zfree(phys_addr_t phys, size_t size)
+{
+	size = PAGE_ALIGN(size);
+	mk_pool_unmap(phys, size);
+	multikernel_free(phys, size);
+}
+
 static void mk_pool_chunk_return(struct mk_pool_chunk *chunk)
 {
 	int online_type = chunk->movable ? MMOP_ONLINE_MOVABLE : MMOP_ONLINE_KERNEL;
