@@ -7,6 +7,7 @@
 #include <linux/errno.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
+#include <uapi/linux/multikernel_virtio.h>
 
 #include <asm/page.h>
 #include <asm/smp.h>
@@ -69,8 +70,8 @@ static inline void mk_wrap_hart_entry(unsigned int cpu, unsigned long *entry,
 
 #endif
 
-/* Nothing of RISC-V's lives in the control block, so it is never allocated */
-#define MK_CTRL_BLOCK_SIZE	PAGE_SIZE
+/* Nothing of RISC-V's lives in the control block, only the virtio table */
+#define MK_CTRL_BLOCK_SIZE	PAGE_ALIGN(MK_VIRTIO_TABLE_SIZE)
 
 #endif /* !__ASSEMBLY__ */
 
