@@ -53,7 +53,6 @@ static void mk_instance_return_all_cpus(struct mk_instance *instance)
 static void mk_instance_return_pci_devices(struct mk_instance *instance)
 {
 	struct mk_pci_device *pci_dev, *pci_tmp;
-	int returned_count = 0;
 
 	if (!instance || !instance->pci_devices_valid)
 		return;
@@ -61,20 +60,15 @@ static void mk_instance_return_pci_devices(struct mk_instance *instance)
 	if (instance == mk_self || instance == host_instance)
 		return;
 
-	if (!mk_self) {
-		pr_warn("Cannot return PCI devices from instance %d (%s): no self instance\n",
-			instance->id, instance->name);
+	if (!mk_self)
 		goto cleanup;
-	}
 
 	/* A spawn's pool is its tree; the device just loses its reserved status */
 	if (mk_manifest_phys()) {
-		list_for_each_entry(pci_dev, &instance->pci_devices, list) {
+		list_for_each_entry(pci_dev, &instance->pci_devices, list)
 			mk_of_pci_take_back(pci_dev->domain, pci_dev->bus,
 					    PCI_DEVFN(pci_dev->slot, pci_dev->func));
-			returned_count++;
-		}
-		goto done;
+		goto cleanup;
 	}
 
 	list_for_each_entry_safe(pci_dev, pci_tmp, &instance->pci_devices, list) {
@@ -90,18 +84,6 @@ static void mk_instance_return_pci_devices(struct mk_instance *instance)
 		list_add_tail(&self_dev->list, &mk_self->pci_devices);
 		mk_self->pci_device_count++;
 		mk_self->pci_devices_valid = true;
-
-		pr_debug("Returned PCI device %04x:%02x:%02x.%d from instance %d to root\n",
-			 self_dev->domain, self_dev->bus, self_dev->slot,
-			 self_dev->func, instance->id);
-
-		returned_count++;
-	}
-
-done:
-	if (returned_count > 0) {
-		pr_info("Returned %d PCI devices from instance %d (%s) to self instance\n",
-			returned_count, instance->id, instance->name);
 	}
 
 cleanup:
@@ -116,7 +98,6 @@ cleanup:
 static void mk_instance_return_platform_devices(struct mk_instance *instance)
 {
 	struct mk_platform_device *plat_dev, *plat_tmp;
-	int returned_count = 0;
 
 	if (!instance || !instance->platform_devices_valid)
 		return;
@@ -124,11 +105,8 @@ static void mk_instance_return_platform_devices(struct mk_instance *instance)
 	if (instance == mk_self || instance == host_instance)
 		return;
 
-	if (!mk_self) {
-		pr_warn("Cannot return platform devices from instance %d (%s): no self instance\n",
-			instance->id, instance->name);
+	if (!mk_self)
 		goto cleanup;
-	}
 
 	list_for_each_entry_safe(plat_dev, plat_tmp, &instance->platform_devices, list) {
 		struct mk_platform_device *self_dev;
@@ -143,16 +121,6 @@ static void mk_instance_return_platform_devices(struct mk_instance *instance)
 		list_add_tail(&self_dev->list, &mk_self->platform_devices);
 		mk_self->platform_device_count++;
 		mk_self->platform_devices_valid = true;
-
-		pr_debug("Returned platform device '%s' from instance %d to root\n",
-			 self_dev->name, instance->id);
-
-		returned_count++;
-	}
-
-	if (returned_count > 0) {
-		pr_info("Returned %d platform devices from instance %d (%s) to self instance\n",
-			returned_count, instance->id, instance->name);
 	}
 
 cleanup:
@@ -218,9 +186,6 @@ static void mk_instance_free_manifest(struct mk_instance *instance)
 static void mk_instance_release(struct kref *kref)
 {
 	struct mk_instance *instance = container_of(kref, struct mk_instance, refcount);
-
-	pr_info("Releasing multikernel instance %d (%s), returning resources to root\n",
-		instance->id, instance->name);
 
 	mk_instance_return_all_cpus(instance);
 	mk_instance_return_platform_devices(instance);
@@ -507,19 +472,11 @@ bool multikernel_allow_emergency_restart(void)
 
 		if (instance->state == MK_STATE_ACTIVE ||
 		    instance->state == MK_STATE_LOADED) {
-			pr_info("Found active spawn instance %d (%s) in state %d\n",
-				 instance->id, instance->name, instance->state);
 			has_active_spawn = true;
 			break;
 		}
 	}
 	mutex_unlock(&mk_instance_mutex);
-
-	if (has_active_spawn) {
-		pr_info("emergency_restart() BLOCKED: spawn kernel instance(s) active\n");
-	} else {
-		pr_info("emergency_restart() ALLOWED: no active spawn instances\n");
-	}
 
 	return !has_active_spawn;
 }
@@ -570,20 +527,14 @@ int mk_instance_transfer_cpus(struct mk_instance *instance,
 	unsigned int i, requested_count;
 	mk_phys_cpu_t phys_cpu, kind;
 	int unavailable = 0;
-	char buf[256];
 	int ret;
 
-	if (!cpus || !instance->cpus || !mk_pool) {
-		pr_err("Invalid CPU sets for transfer\n");
+	if (!cpus || !instance->cpus || !mk_pool)
 		return -EINVAL;
-	}
 
 	requested_count = mk_cpu_set_count(cpus);
-	if (requested_count == 0) {
-		pr_info("No CPUs requested for instance %d (%s)\n",
-			instance->id, instance->name);
+	if (requested_count == 0)
 		return 0;
-	}
 
 	kind = mk_cpu_set_first(mk_cpu_set_empty(instance->cpus) ?
 				cpus : instance->cpus);
@@ -611,11 +562,8 @@ int mk_instance_transfer_cpus(struct mk_instance *instance,
 		}
 	}
 
-	if (unavailable > 0) {
-		pr_err("Instance %d (%s): %d CPUs are not available\n",
-		       instance->id, instance->name, unavailable);
+	if (unavailable > 0)
 		return -EBUSY;
-	}
 
 	ret = mk_cpu_set_reserve(instance->cpus, requested_count);
 	if (ret)
@@ -625,10 +573,6 @@ int mk_instance_transfer_cpus(struct mk_instance *instance,
 		mk_cpu_set_del(mk_pool->cpus, phys_cpu);
 		mk_cpu_set_add(instance->cpus, phys_cpu);
 	}
-
-	mk_cpu_set_format(buf, sizeof(buf), instance->cpus);
-	pr_info("Transferred %u CPUs from pool to instance %d (%s): %s\n",
-		requested_count, instance->id, instance->name, buf);
 
 	return 0;
 }
@@ -649,20 +593,14 @@ int mk_instance_return_cpus(struct mk_instance *instance,
 	unsigned int i, requested_count;
 	mk_phys_cpu_t phys_cpu;
 	int not_found = 0;
-	char buf[256];
 	int ret;
 
-	if (!cpus || !instance->cpus || !mk_pool) {
-		pr_err("Invalid CPU sets for return\n");
+	if (!cpus || !instance->cpus || !mk_pool)
 		return -EINVAL;
-	}
 
 	requested_count = mk_cpu_set_count(cpus);
-	if (requested_count == 0) {
-		pr_info("No CPUs requested to return from instance %d (%s)\n",
-			instance->id, instance->name);
+	if (requested_count == 0)
 		return 0;
-	}
 
 	/* Validate all CPUs are assigned to this instance */
 	mk_cpu_set_for_each(i, phys_cpu, cpus) {
@@ -673,17 +611,12 @@ int mk_instance_return_cpus(struct mk_instance *instance,
 		}
 	}
 
-	if (not_found > 0) {
-		pr_err("Instance %d (%s): %d CPUs are not assigned to this instance\n",
-		       instance->id, instance->name, not_found);
+	if (not_found > 0)
 		return -EINVAL;
-	}
 
 	ret = mk_cpu_set_reserve(mk_pool->cpus, requested_count);
 	if (ret)
 		return ret;
-
-	mk_cpu_set_format(buf, sizeof(buf), cpus);
 
 	/*
 	 * @cpus may alias instance->cpus (returning everything on
@@ -695,9 +628,6 @@ int mk_instance_return_cpus(struct mk_instance *instance,
 		mk_cpu_set_add(mk_pool->cpus, phys_cpu);
 		mk_cpu_set_del(instance->cpus, phys_cpu);
 	}
-
-	pr_info("Returned %u CPUs from instance %d (%s) to the pool: %s\n",
-		requested_count, instance->id, instance->name, buf);
 
 	return 0;
 }
@@ -739,11 +669,8 @@ bool mk_pool_cpus_returned(void)
 static int mk_instance_reserve_cpus(struct mk_instance *instance,
 				    const struct mk_dt_config *config)
 {
-	if (!config->cpus) {
-		pr_warn("No CPU configuration for instance %d (%s)\n",
-			instance->id, instance->name);
+	if (!config->cpus)
 		return 0;
-	}
 
 	return mk_instance_transfer_cpus(instance, config->cpus);
 }
@@ -753,13 +680,10 @@ static int mk_instance_transfer_pci_devices(struct mk_instance *instance,
 					     int requested_count)
 {
 	struct mk_pci_device *req_dev, *self_dev, *tmp;
-	int transferred = 0;
 	int not_found = 0;
 	bool found;
 
 	if (requested_count == 0 || list_empty(requested_devices)) {
-		pr_info("No PCI devices requested for instance %d (%s)\n",
-			instance->id, instance->name);
 		instance->pci_devices_valid = true;
 		return 0;
 	}
@@ -784,11 +708,8 @@ static int mk_instance_transfer_pci_devices(struct mk_instance *instance,
 
 			if (ret)
 				return ret;
-			transferred++;
 		}
 		instance->pci_devices_valid = true;
-		pr_info("Lent %d PCI devices to instance %d (%s)\n",
-			transferred, instance->id, instance->name);
 		return 0;
 	}
 
@@ -818,11 +739,8 @@ static int mk_instance_transfer_pci_devices(struct mk_instance *instance,
 		}
 	}
 
-	if (not_found > 0) {
-		pr_err("Instance %d (%s): %d PCI devices not available\n",
-		       instance->id, instance->name, not_found);
+	if (not_found > 0)
 		return -ENOENT;
-	}
 
 	list_for_each_entry(req_dev, requested_devices, list) {
 		list_for_each_entry_safe(self_dev, tmp, &mk_self->pci_devices, list) {
@@ -837,21 +755,12 @@ static int mk_instance_transfer_pci_devices(struct mk_instance *instance,
 				list_add_tail(&self_dev->list, &instance->pci_devices);
 				mk_self->pci_device_count--;
 				instance->pci_device_count++;
-				transferred++;
-
-				pr_debug("Transferred PCI device %04x:%04x@%04x:%02x:%02x.%x to instance %d\n",
-					 self_dev->vendor, self_dev->device, self_dev->domain,
-					 self_dev->bus, self_dev->slot, self_dev->func,
-					 instance->id);
 				break;
 			}
 		}
 	}
 
 	instance->pci_devices_valid = true;
-	pr_info("Transferred %d PCI devices from root to instance %d (%s), root pool remaining: %d devices\n",
-		transferred, instance->id, instance->name, mk_self->pci_device_count);
-
 	return 0;
 }
 
@@ -861,8 +770,6 @@ static int mk_instance_reserve_pci_devices(struct mk_instance *instance,
 	if (!config->pci_devices_valid || config->pci_device_count == 0) {
 		instance->pci_devices_valid = true;
 		instance->pci_device_count = 0;
-		pr_debug("No PCI devices to reserve for instance %d (%s)\n",
-			 instance->id, instance->name);
 		return 0;
 	}
 
@@ -876,7 +783,6 @@ static int mk_instance_transfer_platform_devices(struct mk_instance *instance,
 						 int requested_count)
 {
 	struct mk_platform_device *req_dev, *self_dev, *tmp;
-	int transferred = 0;
 	int not_found = 0;
 	bool found;
 
@@ -886,8 +792,6 @@ static int mk_instance_transfer_platform_devices(struct mk_instance *instance,
 	}
 
 	if (requested_count == 0 || list_empty(requested_devices)) {
-		pr_info("No platform devices requested for instance %d (%s)\n",
-			instance->id, instance->name);
 		instance->platform_devices_valid = true;
 		return 0;
 	}
@@ -907,11 +811,8 @@ static int mk_instance_transfer_platform_devices(struct mk_instance *instance,
 		}
 	}
 
-	if (not_found > 0) {
-		pr_err("Instance %d (%s): %d platform devices not available\n",
-		       instance->id, instance->name, not_found);
+	if (not_found > 0)
 		return -ENOENT;
-	}
 
 	list_for_each_entry(req_dev, requested_devices, list) {
 		list_for_each_entry_safe(self_dev, tmp, &mk_self->platform_devices, list) {
@@ -920,19 +821,12 @@ static int mk_instance_transfer_platform_devices(struct mk_instance *instance,
 				list_add_tail(&self_dev->list, &instance->platform_devices);
 				mk_self->platform_device_count--;
 				instance->platform_device_count++;
-				transferred++;
-
-				pr_debug("Transferred platform device '%s' to instance %d\n",
-					 self_dev->name, instance->id);
 				break;
 			}
 		}
 	}
 
 	instance->platform_devices_valid = true;
-	pr_info("Transferred %d platform devices from root to instance %d (%s), root pool remaining: %d devices\n",
-		transferred, instance->id, instance->name, mk_self->platform_device_count);
-
 	return 0;
 }
 
@@ -942,8 +836,6 @@ static int mk_instance_reserve_platform_devices(struct mk_instance *instance,
 	if (!config->platform_devices_valid || config->platform_device_count == 0) {
 		instance->platform_devices_valid = true;
 		instance->platform_device_count = 0;
-		pr_debug("No platform devices to reserve for instance %d (%s)\n",
-			 instance->id, instance->name);
 		return 0;
 	}
 
@@ -996,9 +888,6 @@ int mk_instance_add_pci_device(struct mk_instance *instance,
 		if (ret)
 			pr_err("PCI device %04x:%02x:%02x.%x is not this kernel's to lend\n",
 			       domain, bus, slot, func);
-		else
-			pr_info("Lent PCI device %04x:%02x:%02x.%x to instance %d\n",
-				domain, bus, slot, func, instance->id);
 		return ret;
 	}
 
@@ -1018,10 +907,6 @@ int mk_instance_add_pci_device(struct mk_instance *instance,
 			mk_self->pci_device_count--;
 			instance->pci_device_count++;
 			instance->pci_devices_valid = true;
-
-			pr_info("Transferred PCI device %04x:%04x@%04x:%02x:%02x.%x to instance %d\n",
-				self_dev->vendor, self_dev->device, domain, bus, slot, func,
-				instance->id);
 			return 0;
 		}
 	}
@@ -1056,10 +941,8 @@ int mk_instance_remove_pci_device(struct mk_instance *instance,
 		return -EINVAL;
 	}
 
-	if (!mk_self) {
-		pr_err("Cannot return PCI device: no self instance\n");
+	if (!mk_self)
 		return -EINVAL;
-	}
 
 	list_for_each_entry_safe(inst_dev, tmp, &instance->pci_devices, list) {
 		if (inst_dev->domain == domain &&
@@ -1072,8 +955,6 @@ int mk_instance_remove_pci_device(struct mk_instance *instance,
 				list_del(&inst_dev->list);
 				kfree(inst_dev);
 				instance->pci_device_count--;
-				pr_info("Took PCI device %04x:%02x:%02x.%x back from instance %d\n",
-					domain, bus, slot, func, instance->id);
 				return 0;
 			}
 
@@ -1091,10 +972,6 @@ int mk_instance_remove_pci_device(struct mk_instance *instance,
 			list_del(&inst_dev->list);
 			kfree(inst_dev);
 			instance->pci_device_count--;
-
-			pr_info("Returned PCI device %04x:%04x@%04x:%02x:%02x.%x from instance %d to root\n",
-				self_dev->vendor, self_dev->device, domain, bus, slot, func,
-				instance->id);
 			return 0;
 		}
 	}
@@ -1212,10 +1089,6 @@ int mk_root_add_pci_device(u16 domain, u8 bus, u8 devfn, const char *label)
 	list_add_tail(&self_dev->list, &mk_self->pci_devices);
 	mk_self->pci_device_count++;
 	mk_self->pci_devices_valid = true;
-
-	pr_info("PCI device %04x:%04x@%04x:%02x:%02x.%x is free in the root pool\n",
-		self_dev->vendor, self_dev->device, domain, bus,
-		self_dev->slot, self_dev->func);
 	return 0;
 }
 
@@ -1266,16 +1139,11 @@ static int mk_instance_transfer_memory(struct mk_instance *instance, u64 size,
 	int ret = 0;
 	int region_num = 0;
 
-	if (size == 0) {
-		pr_info("No memory requested for instance %d (%s)\n",
-			instance->id, instance->name);
+	if (size == 0)
 		return 0;
-	}
 
-	if (!mk_self) {
-		pr_err("No self instance - cannot transfer memory\n");
+	if (!mk_self)
 		return -EINVAL;
-	}
 
 	available = mk_pool_avail_bytes();
 
@@ -1299,11 +1167,8 @@ static int mk_instance_transfer_memory(struct mk_instance *instance, u64 size,
 	pool = (struct gen_pool *)instance->instance_pool;
 
 	list_for_each_entry(chunk, &pool->chunks, next_chunk) {
-		resource_size_t chunk_size = chunk->end_addr - chunk->start_addr + 1;
-
 		region = kzalloc(sizeof(*region), GFP_KERNEL);
 		if (!region) {
-			pr_err("Failed to allocate memory region structure\n");
 			ret = -ENOMEM;
 			goto cleanup;
 		}
@@ -1334,19 +1199,7 @@ static int mk_instance_transfer_memory(struct mk_instance *instance, u64 size,
 		list_add_tail(&region->list, &instance->memory_regions);
 		instance->region_count++;
 		region_num++;
-
-		pr_debug("Created region %d for instance %d: 0x%llx-0x%llx (%llu bytes)\n",
-			 region_num - 1, instance->id,
-			 (unsigned long long)region->res.start,
-			 (unsigned long long)region->res.end,
-			 chunk_size);
 	}
-
-	pr_info("Transferred 0x%llx bytes from root to instance %d (%s)\n",
-		size, instance->id, instance->name);
-
-	pr_info("Created instance pool %d: %d chunks, total size=%zu bytes\n",
-		instance->id, instance->region_count, instance->pool_size);
 
 	return 0;
 
@@ -1377,7 +1230,6 @@ static int mk_instance_reserve_memory(struct mk_instance *instance,
 void mk_instance_free_memory(struct mk_instance *instance)
 {
 	struct mk_memory_region *region, *tmp;
-	u64 total_freed = 0;
 
 	if (!instance)
 		return;
@@ -1407,16 +1259,11 @@ void mk_instance_free_memory(struct mk_instance *instance)
 		multikernel_free(region->res.start, region_size);
 		kfree(region->res.name);
 		kfree(region);
-
-		total_freed += region_size;
 	}
 	instance->region_count = 0;
 
-	if (instance->instance_pool) {
-		pr_info("Returned 0x%llx bytes from instance %d (%s) back to multikernel pool\n",
-			total_freed, instance->id, instance->name);
+	if (instance->instance_pool)
 		multikernel_destroy_instance_pool(instance->instance_pool);
-	}
 	instance->instance_pool = NULL;
 	instance->pool_size = 0;
 }
@@ -1432,61 +1279,36 @@ void mk_instance_free_memory(struct mk_instance *instance)
  * Returns 0 on success, negative error code on failure.
  */
 int mk_instance_reserve_resources(struct mk_instance *instance,
-			       const struct mk_dt_config *config)
+				       const struct mk_dt_config *config)
 {
 	int ret;
 
-	if (!config || !instance) {
-		pr_err("Invalid parameters to mk_instance_reserve_resources\n");
+	if (!config || !instance)
 		return -EINVAL;
-	}
 
-	/* Free any existing memory regions first */
 	mk_instance_free_memory(instance);
 
-	/* Reserve memory regions */
 	ret = mk_instance_reserve_memory(instance, config);
-	if (ret) {
-		pr_err("Failed to reserve memory regions for instance %d (%s): %d\n",
-		       instance->id, instance->name, ret);
+	if (ret)
 		return ret;
-	}
 
-	/* Reserve CPU resources */
+	/* None of these keeps the instance from being created */
 	ret = mk_instance_reserve_cpus(instance, config);
-	if (ret) {
-		pr_err("Failed to reserve CPU resources for instance %d (%s): %d\n",
-		       instance->id, instance->name, ret);
-		/* Don't fail the whole operation for CPU reservation failure */
-		pr_warn("Continuing without CPU assignment\n");
-	}
+	if (ret)
+		pr_warn("Instance %d (%s): created without its CPUs: %d\n",
+			instance->id, instance->name, ret);
 
-	/* Reserve PCI device resources */
 	ret = mk_instance_reserve_pci_devices(instance, config);
-	if (ret) {
-		pr_err("Failed to reserve PCI device resources for instance %d (%s): %d\n",
-		       instance->id, instance->name, ret);
-		/* Don't fail the whole operation for PCI reservation failure */
-		pr_warn("Continuing without PCI device assignment\n");
-	}
+	if (ret)
+		pr_warn("Instance %d (%s): created without its PCI devices: %d\n",
+			instance->id, instance->name, ret);
 
-	/* Reserve platform device resources */
 	ret = mk_instance_reserve_platform_devices(instance, config);
-	if (ret) {
-		pr_err("Failed to reserve platform device resources for instance %d (%s): %d\n",
-		       instance->id, instance->name, ret);
-		/* Don't fail the whole operation for platform reservation failure */
-		pr_warn("Continuing without platform device assignment\n");
-	}
+	if (ret)
+		pr_warn("Instance %d (%s): created without its platform devices: %d\n",
+			instance->id, instance->name, ret);
 
-	ret = mk_instance_reserve_virtio_devices(instance, config);
-	if (ret) {
-		pr_err("Failed to reserve virtio devices for instance %d (%s): %d\n",
-		       instance->id, instance->name, ret);
-		return ret;
-	}
-
-	return 0;
+	return mk_instance_reserve_virtio_devices(instance, config);
 }
 
 /**
@@ -1554,10 +1376,8 @@ static void *mk_instance_mem_alloc_range(struct mk_instance *instance, size_t si
 	phys_addr_t phys_addr;
 	void *virt_addr;
 
-	if (!instance || !instance->instance_pool) {
-		pr_debug("%s: instance %p has no pool\n", __func__, instance);
+	if (!instance || !instance->instance_pool)
 		return NULL;
-	}
 
 	scoped_guard(mutex, &instance->pool_lock)
 		phys_addr = multikernel_instance_alloc(instance->instance_pool, size, align,
@@ -1794,9 +1614,6 @@ static void mk_halted_work_fn(struct work_struct *work)
 	if (instance) {
 		mk_instance_settle_halted(instance);
 		mk_instance_put(instance);
-	} else {
-		pr_warn("Shutdown ACK from unknown instance %d\n",
-			aw->instance_id);
 	}
 
 	kfree(aw);
@@ -2031,11 +1848,8 @@ static int mk_fence_cpus(struct mk_instance *instance,
 		}
 	}
 
-	if (missing) {
-		pr_err("Instance %d: %d of %u CPUs never parked\n",
-		       instance->id, missing, mk_cpu_set_count(targets));
+	if (missing)
 		return -ETIMEDOUT;
-	}
 	pr_info("Instance %d: %u CPUs confirmed parked in %lld ms\n",
 		instance->id, mk_cpu_set_count(targets),
 		ktime_ms_delta(ktime_get(), start));
