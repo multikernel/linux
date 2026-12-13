@@ -92,28 +92,15 @@ static int mk_wait_cpu_off(mk_phys_cpu_t mpidr)
  * PSCI cannot turn another CPU off, so a kernel that no longer answers
  * has to be made to turn its CPUs off itself. SDEI reaches a CPU whatever
  * it has masked, but only one that said it can take the event. The stop
- * IPI its own smp_send_stop() would use goes to every CPU regardless: as
+ * IPI its own smp_send_stop() would use is for a CPU that cannot: as
  * IPI_CPU_STOP_NMI a kernel running with pseudo-NMIs takes it even with
  * interrupts masked, and to any other kernel it is an ordinary SGI.
- */
-void mk_arch_force_stop_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu)
-{
-	int ret;
-
-	mk_sdei_stop_cpu(instance, phys_cpu);
-
-	ret = gic_v3_send_sgi_to_mpidr(phys_cpu, IPI_CPU_STOP_NMI);
-	if (ret)
-		pr_err("No stop SGI to CPU 0x%llx: %d\n", phys_cpu, ret);
-}
-
-/*
- * A fenced host's CPUs go off one at a time with a single stop event in
- * flight each: firmware can wedge a core whose power down is interrupted,
- * and many cores powering down at once did wedge one. SDEI goes first: a
- * stop SGI taken as an NMI inside an interrupt handler leaves both
- * interrupts active at the GIC through CPU_OFF, and that wedged a busy
- * core. The SGI is for a CPU that cannot take the event.
+ *
+ * The CPUs go off one at a time with a single stop event in flight each:
+ * firmware can wedge a core whose power down is interrupted, and many
+ * cores powering down at once did wedge one. SDEI goes first: a stop SGI
+ * taken as an NMI inside an interrupt handler leaves both interrupts
+ * active at the GIC through CPU_OFF, and that wedged a busy core.
  */
 int mk_arch_fence_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu)
 {

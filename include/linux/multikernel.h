@@ -1278,11 +1278,11 @@ void __noreturn mk_arch_enter_pool_state(void *info);
 
 /*
  * Make a CPU of another instance park, whatever its kernel is doing (NMI
- * on x86, SDEI or pseudo-NMI on arm64, SSE on riscv). It may fail to
- * reach a CPU where the architecture has nothing that gets through;
- * mk_arch_confirm_parked() tells, and a graceful shutdown works without.
+ * on x86, SDEI or pseudo-NMI on arm64, SSE on riscv), and see it parked.
+ * It fails for a CPU the architecture has nothing to get through to; a
+ * graceful shutdown works without.
  */
-void mk_arch_force_stop_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu);
+int mk_arch_fence_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu);
 
 /*
  * Build the boot state for @instance from the loaded @image and start
@@ -1337,12 +1337,6 @@ static inline bool mk_cpus_same_kind(mk_phys_cpu_t a, mk_phys_cpu_t b)
 
 /* Whether a kernel that died of a hardware error named this CPU as broken */
 bool mk_arch_cpu_faulty(mk_phys_cpu_t phys_cpu);
-
-/*
- * Stop one CPU of a host being fenced and see it parked. The default
- * is mk_arch_force_stop_cpu() and mk_arch_confirm_parked().
- */
-int mk_arch_fence_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu);
 
 /* The arch's part in becoming the root of the machine, its host fenced */
 void mk_arch_promote(void);

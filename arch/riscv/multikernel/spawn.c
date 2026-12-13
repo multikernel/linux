@@ -201,7 +201,7 @@ void __noreturn mk_arch_enter_pool_state(void *info)
  * event. A hart neither reaches never reports STOPPED, and the host
  * keeps the instance's memory rather than overwrite code it may run.
  */
-void mk_arch_force_stop_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu)
+int mk_arch_fence_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu)
 {
 	int ret = mk_sse_stop_hart(phys_cpu);
 
@@ -211,6 +211,8 @@ void mk_arch_force_stop_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu
 		pr_err_ratelimited("No SSE stop to hart %llu: %d\n", phys_cpu, ret);
 
 	mk_arch_send_ipi(phys_cpu);
+
+	return mk_arch_confirm_parked(phys_cpu);
 }
 
 /**

@@ -1679,7 +1679,7 @@ void mk_kimage_free(struct kimage *image, void *virt_addr, size_t size)
  *
  * 2. Forcible shutdown (NMI-based, mk_instance_force_halt):
  *    - Host sets shutdown flag in shared memory for target CPUs
- *    - Host sends NMI directly to spawn CPUs
+ *    - Host sends NMI directly to spawn CPUs, and sees each of them park
  *    - NMI handler checks shared memory marker and stops if flagged
  *    - Works when spawn kernel is stuck or crashed
  */
@@ -1971,6 +1971,8 @@ int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms)
  * Forces a spawn kernel's CPUs to stop by arming the force-halt marker
  * in the instance's shared IPI area and sending NMIs directly to each
  * CPU. The NMI handler tests the marker and parks the CPU in the pool.
+ * The instance is stopped either way; a CPU that is not seen parked
+ * keeps it loaded until a repeat reaches it.
  *
  * No message is queued and no doorbell is rung: a ring message is
  * consumed by the instance's ordinary interrupt path, which on a
@@ -1983,7 +1985,8 @@ int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms)
  * already-halted instance absorbs the NMIs in the park loop, so a rerun
  * only rescues CPUs an earlier halt missed.
  *
- * Returns: 0 on success, negative error code on failure
+ * Returns: 0 once every CPU is parked, -ETIMEDOUT if one never did, another
+ * negative error code if the instance cannot be force halted
  */
 /*
  * Build the set of physical CPUs a fence should NMI. We do not know the
@@ -2009,12 +2012,12 @@ static int mk_fence_targets(struct mk_cpu_set *targets)
 }
 
 /*
- * Stop the fence targets one at a time. A target that never parks leaves
- * the fence incomplete: -ETIMEDOUT, so this kernel never takes over a
- * machine with a CPU possibly still running the dead host.
+ * Stop CPUs that run the kernel of @instance, one at a time. One that
+ * never parks may still run it: -ETIMEDOUT, and the caller does not go on
+ * as if that kernel were gone.
  */
 static int mk_fence_cpus(struct mk_instance *instance,
-			 struct mk_cpu_set *targets)
+			 const struct mk_cpu_set *targets)
 {
 	ktime_t start = ktime_get();
 	mk_phys_cpu_t phys;
@@ -2023,18 +2026,19 @@ static int mk_fence_cpus(struct mk_instance *instance,
 
 	mk_cpu_set_for_each(i, phys, targets) {
 		if (mk_arch_fence_cpu(instance, phys)) {
-			pr_err("Host CPU 0x%llx never parked\n", phys);
+			pr_err("Instance %d: CPU 0x%llx never parked\n",
+			       instance->id, phys);
 			missing++;
 		}
 	}
 
 	if (missing) {
-		pr_err("Fence incomplete: %d of the host's CPUs never parked\n",
-		       missing);
+		pr_err("Instance %d: %d of %u CPUs never parked\n",
+		       instance->id, missing, mk_cpu_set_count(targets));
 		return -ETIMEDOUT;
 	}
-	pr_info("Host fenced: %u CPUs confirmed parked in %lld ms\n",
-		mk_cpu_set_count(targets),
+	pr_info("Instance %d: %u CPUs confirmed parked in %lld ms\n",
+		instance->id, mk_cpu_set_count(targets),
 		ktime_ms_delta(ktime_get(), start));
 	return 0;
 }
@@ -2100,10 +2104,8 @@ static void mk_promote(struct mk_instance *host)
 
 int mk_instance_force_halt(struct mk_instance *instance)
 {
-	mk_phys_cpu_t phys_cpu;
-	unsigned int i;
 	int mk_id = instance->id;
-	int cpu_count = 0;
+	int ret;
 
 	if (instance == mk_self || instance == host_instance) {
 		pr_err("Cannot force halt this kernel or its host (id %d)\n",
@@ -2133,14 +2135,10 @@ int mk_instance_force_halt(struct mk_instance *instance)
 
 	mk_arm_force_halt(instance);
 
-	/* It parks on its own context and settles as a graceful halt does */
-	mk_cpu_set_for_each(i, phys_cpu, instance->cpus) {
-		mk_arch_force_stop_cpu(instance, phys_cpu);
-		cpu_count++;
-	}
-	pr_info("Sent NMI to %d CPUs in instance %d\n", cpu_count, mk_id);
+	ret = mk_fence_cpus(instance, instance->cpus);
+	/* Also with a CPU left: it stays loaded, to be force halted again */
 	mk_instance_settle_halted(instance);
-	return 0;
+	return ret;
 }
 
 /* The user space of this kernel has no say in the tree it booted with */

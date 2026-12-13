@@ -30,13 +30,6 @@ bool __weak mk_arch_cpu_faulty(mk_phys_cpu_t phys_cpu)
 	return false;
 }
 
-int __weak mk_arch_fence_cpu(struct mk_instance *instance,
-			     mk_phys_cpu_t phys_cpu)
-{
-	mk_arch_force_stop_cpu(instance, phys_cpu);
-	return mk_arch_confirm_parked(phys_cpu);
-}
-
 void __weak mk_arch_promote(void)
 {
 }
