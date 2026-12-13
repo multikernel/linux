@@ -61,13 +61,6 @@ static void mk_instance_return_pci_devices(struct mk_instance *instance)
 	if (instance == mk_self || instance == host_instance)
 		return;
 
-	/* A CPU still on may drive them, BARs mapped: they stay with nobody */
-	if (!mk_cpu_set_empty(instance->cpus_started)) {
-		pr_warn("Instance %d (%s): keeping its PCI devices, a CPU of it is still on\n",
-			instance->id, instance->name);
-		goto cleanup;
-	}
-
 	if (!mk_self) {
 		pr_warn("Cannot return PCI devices from instance %d (%s): no self instance\n",
 			instance->id, instance->name);
@@ -233,7 +226,6 @@ static void mk_instance_release(struct kref *kref)
 	mk_instance_return_platform_devices(instance);
 	mk_virtio_devices_free(instance);
 	mk_instance_free_memory(instance);
-	/* After the memory, which is where the CPUs are seen off */
 	mk_instance_return_pci_devices(instance);
 	mk_instance_free_manifest(instance);
 	mk_instance_free_ring(instance);
@@ -480,6 +472,8 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 
 	/* A previous run that died without a word left its leases */
 	mk_instance_fence_devices(instance);
+	/* Whatever the last run did not answer, this one may */
+	WRITE_ONCE(instance->silent, false);
 
 	ret = mk_instance_grant_devices(instance);
 	if (ret) {
@@ -534,20 +528,14 @@ bool multikernel_allow_emergency_restart(void)
  * CPU management functions for instances
  */
 
-/**
- * mk_instance_confirm_parked() - Wait for an instance's CPUs to park
- * @instance: Instance that has been shut down
- *
- * A halted instance acknowledges the shutdown before its CPUs have
- * actually reached the park page: they still have to run the rest of the
- * shutdown path, which lives in the instance's own kernel image. Loading
- * a new image over that memory while a CPU is still executing it kills
- * the machine, so callers that are about to rewrite the image wait here
- * first.
+/*
+ * Wait for the CPUs of a halted instance to park. It acknowledges the
+ * shutdown before they have reached the park page: they still have to run
+ * the rest of the shutdown path, which lives in its own kernel image.
  *
  * Returns 0 when every CPU is parked, -EBUSY if any did not get there.
  */
-int mk_instance_confirm_parked(struct mk_instance *instance)
+static int mk_instance_confirm_parked(struct mk_instance *instance)
 {
 	mk_phys_cpu_t phys_cpu;
 	unsigned int i;
@@ -1389,7 +1377,6 @@ static int mk_instance_reserve_memory(struct mk_instance *instance,
 void mk_instance_free_memory(struct mk_instance *instance)
 {
 	struct mk_memory_region *region, *tmp;
-	bool give_back = true;
 	u64 total_freed = 0;
 
 	if (!instance)
@@ -1399,20 +1386,11 @@ void mk_instance_free_memory(struct mk_instance *instance)
 	 * The arch's boot structures are all carved from the control block,
 	 * so they are returned to the pool as one allocation rather than
 	 * individually. Freeing them piecemeal would punch holes in the
-	 * block's bitmap and leave the rest of it allocated. Every CPU the
-	 * instance started has to be parked first.
+	 * block's bitmap and leave the rest of it allocated.
 	 */
-	if (instance->instance_pool && mk_instance_release_spawn_state(instance)) {
-		/*
-		 * A CPU never parked: it may still run this instance's
-		 * kernel. Handing the memory back would let the next
-		 * instance overwrite code a CPU is running, so leak all of
-		 * it instead.
-		 */
-		pr_err("Instance %d (%s): leaking its %zu byte pool, a lost CPU still parks in it\n",
-		       instance->id, instance->name, instance->pool_size);
-		give_back = false;
-	} else if (instance->ctrl_va) {
+	if (instance->instance_pool)
+		mk_instance_release_spawn_state(instance);
+	if (instance->ctrl_va) {
 		mk_pool_unmap(instance->ctrl_phys, MK_CTRL_BLOCK_SIZE);
 		mk_instance_mem_free(instance, instance->ctrl_va, MK_CTRL_BLOCK_SIZE);
 		instance->ctrl_va = NULL;
@@ -1426,8 +1404,7 @@ void mk_instance_free_memory(struct mk_instance *instance)
 		list_del(&region->list);
 		if (region->res.parent)
 			remove_resource(&region->res);
-		if (give_back)
-			multikernel_free(region->res.start, region_size);
+		multikernel_free(region->res.start, region_size);
 		kfree(region->res.name);
 		kfree(region);
 
@@ -1435,7 +1412,7 @@ void mk_instance_free_memory(struct mk_instance *instance)
 	}
 	instance->region_count = 0;
 
-	if (give_back && instance->instance_pool) {
+	if (instance->instance_pool) {
 		pr_info("Returned 0x%llx bytes from instance %d (%s) back to multikernel pool\n",
 			total_freed, instance->id, instance->name);
 		multikernel_destroy_instance_pool(instance->instance_pool);
@@ -1758,21 +1735,48 @@ static void mk_shutdown_work_fn(struct work_struct *work)
 }
 
 /*
- * Mark a halted instance re-spawnable. No wakeups are published here:
- * the instance's CPUs may still be on their way to the park loop, and
- * poking its context while its (old or next) kernel also publishes on
- * it corrupts the single-producer mailbox. The kexec path confirms the
- * CPUs are parked before it rewrites the image.
+ * The kernel of a halted instance is going or gone: nothing more is said
+ * to it, and it has no device left to drive. No wakeups are published
+ * here: its CPUs may still be on their way to the park loop, and poking
+ * its context while its kernel also publishes on it corrupts the
+ * single-producer mailbox.
  */
-static void mk_instance_settle_halted(struct mk_instance *instance)
+static void mk_instance_cut_off(struct mk_instance *instance)
 {
-	pr_info("Instance %d (%s) halted, CPUs parking in pool\n",
-		instance->id, instance->name);
+	WRITE_ONCE(instance->silent, true);
+	mk_ipi_rx_del(instance);
 	/* Not at the next boot: a backend may set its device up again before then */
 	mk_virtio_table_reset(instance);
 	mk_instance_fence_devices(instance);
-	mk_instance_set_state(instance, MK_STATE_LOADED);
 	mk_instance_notify_stopped(instance);
+}
+
+/*
+ * An instance is active for as long as a CPU may run its kernel, whatever
+ * that kernel said: its image, memory, CPUs and devices are taken from an
+ * active instance only by asking its kernel, and one that was cut off
+ * answers nothing. So a halt stops the instance only once every CPU it
+ * started is seen parked. Until then it can be force halted, and that is
+ * all.
+ */
+static int mk_instance_settle_halted(struct mk_instance *instance)
+{
+	guard(mutex)(&instance->image_lock);
+
+	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE)
+		return 0;
+
+	mk_instance_cut_off(instance);
+	if (mk_instance_confirm_parked(instance)) {
+		pr_err("Instance %d (%s) halted with CPUs still running: it stays active until a force halt stops them\n",
+		       instance->id, instance->name);
+		return -ETIMEDOUT;
+	}
+
+	mk_instance_set_state(instance, MK_STATE_LOADED);
+	pr_info("Instance %d (%s) halted, CPUs parked in pool\n",
+		instance->id, instance->name);
+	return 0;
 }
 
 struct mk_halted_work {
@@ -1914,9 +1918,10 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
  * Use when: The spawn kernel is responsive and able to process messages.
  *
  * Returns: 0 if the instance halted, was asked to with no wait, or was not
- * running in the first place; -ETIMEDOUT if it is still running, -EINTR if
- * a signal ended the wait; another negative error code if it could not be
- * asked.
+ * running in the first place; -ETIMEDOUT if it is still running, which
+ * includes one that said it halted and has a CPU that never parked; -EINTR
+ * if a signal ended the wait; another negative error code if it could not
+ * be asked.
  */
 int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms)
 {
@@ -1951,15 +1956,8 @@ int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms)
 		return 0;
 
 	ret = mk_msg_pending_wait_interruptible(pending, timeout_ms);
-	if (ret == 0) {
-		if (mk_instance_confirm_parked(instance))
-			pr_warn("Multikernel instance %d halted with CPUs unaccounted for\n",
-				instance->id);
-
-		mk_instance_settle_halted(instance);
-		pr_info("Multikernel instance %d halted (graceful)\n",
-			instance->id);
-	}
+	if (ret == 0)
+		ret = mk_instance_settle_halted(instance);
 
 	return ret;
 }
@@ -1971,8 +1969,8 @@ int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms)
  * Forces a spawn kernel's CPUs to stop by arming the force-halt marker
  * in the instance's shared IPI area and sending NMIs directly to each
  * CPU. The NMI handler tests the marker and parks the CPU in the pool.
- * The instance is stopped either way; a CPU that is not seen parked
- * keeps it loaded until a repeat reaches it.
+ * The instance is cut off either way; a CPU that is not seen parked
+ * keeps it active until a repeat reaches it.
  *
  * No message is queued and no doorbell is rung: a ring message is
  * consumed by the instance's ordinary interrupt path, which on a
@@ -1981,12 +1979,13 @@ int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms)
  * instance is re-executed, so the NMIs act on it regardless of timing.
  *
  * Use when: The spawn kernel is stuck/crashed and not responding to graceful
- * shutdown, or when graceful shutdown has failed. May be repeated: an
- * already-halted instance absorbs the NMIs in the park loop, so a rerun
- * only rescues CPUs an earlier halt missed.
+ * shutdown, or when graceful shutdown has failed. May be repeated: a CPU
+ * that is already parked absorbs the NMI in the park loop, so a rerun only
+ * rescues CPUs an earlier halt missed.
  *
- * Returns: 0 once every CPU is parked, -ETIMEDOUT if one never did, another
- * negative error code if the instance cannot be force halted
+ * Returns: 0 once every CPU is parked or if the instance was not running,
+ * -ETIMEDOUT if a CPU never parked, another negative error code if the
+ * instance cannot be force halted
  */
 /*
  * Build the set of physical CPUs a fence should NMI. We do not know the
@@ -2116,18 +2115,10 @@ int mk_instance_force_halt(struct mk_instance *instance)
 		return -EINVAL;
 	}
 
-	/*
-	 * LOADED is allowed for the retry case: a previous halt already
-	 * settled the state, but a CPU that missed its NMI is still
-	 * running the old image and kexec refuses to reload it. Without
-	 * a rerun the instance is stuck for good.
-	 */
-	if (instance->state != MK_STATE_ACTIVE &&
-	    instance->state != MK_STATE_LOADED) {
-		pr_err("Instance %d not running (state=%d), nothing to force halt\n",
-			mk_id, instance->state);
-		return -EINVAL;
-	}
+	guard(mutex)(&instance->image_lock);
+
+	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE)
+		return 0;
 
 	if (mk_cpu_set_empty(instance->cpus)) {
 		pr_err("Instance %d: no force-halt targets\n", mk_id);
@@ -2139,8 +2130,10 @@ int mk_instance_force_halt(struct mk_instance *instance)
 	mk_arm_force_halt(instance);
 
 	ret = mk_fence_cpus(instance, instance->cpus);
-	/* Also with a CPU left: it stays loaded, to be force halted again */
-	mk_instance_settle_halted(instance);
+	mk_instance_cut_off(instance);
+	/* With a CPU left it stays active, to be force halted again */
+	if (!ret)
+		mk_instance_set_state(instance, MK_STATE_LOADED);
 	return ret;
 }
 

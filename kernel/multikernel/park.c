@@ -70,10 +70,7 @@ int mk_instance_start_boot_cpu(struct mk_instance *instance,
 	return 0;
 }
 
-/*
- * See every CPU an instance started parked. One that does not park stays
- * tracked, and the caller must not free the instance's memory.
- */
+/* See every CPU an instance started parked, and stop tracking those that are */
 static int mk_instance_confirm_all_parked(struct mk_instance *instance)
 {
 	struct mk_cpu_set *started = instance->cpus_started;
@@ -102,28 +99,17 @@ static int mk_instance_confirm_all_parked(struct mk_instance *instance)
  * mk_instance_release_spawn_state - Let go of what an instance was started with
  * @instance: Instance being torn down
  *
- * Fails without releasing anything if a CPU never parked: it may still
- * run the instance's kernel, so the caller must keep its memory alive.
+ * No CPU runs its kernel any more: an instance is active until every CPU
+ * it started has parked, and an active one is not torn down.
  */
-int mk_instance_release_spawn_state(struct mk_instance *instance)
+void mk_instance_release_spawn_state(struct mk_instance *instance)
 {
-	int ret;
-
-	ret = mk_instance_confirm_all_parked(instance);
-	if (ret) {
-		char buf[256];
-
-		mk_cpu_set_format(buf, sizeof(buf), instance->cpus_started);
-		pr_err("Instance %d (%s): CPUs %s never parked, keeping its memory\n",
-		       instance->id, instance->name, buf);
-		return ret;
-	}
+	WARN_ON(mk_instance_confirm_all_parked(instance));
 
 	mk_cpu_set_free(instance->cpus_started);
 	instance->cpus_started = NULL;
 
 	mk_arch_release_instance(instance);
-	return 0;
 }
 
 /**

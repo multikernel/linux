@@ -71,7 +71,8 @@ void mk_doorbell_ring(struct mk_instance *peer, unsigned int line)
 	struct mk_doorbell_dir *dir;
 	mk_phys_cpu_t cpu;
 
-	if (line >= MK_DOORBELL_LINES || READ_ONCE(peer->state) != MK_STATE_ACTIVE)
+	if (line >= MK_DOORBELL_LINES || READ_ONCE(peer->state) != MK_STATE_ACTIVE ||
+	    READ_ONCE(peer->silent))
 		return;
 	link = mk_doorbell_link(peer);
 	if (!link)

@@ -1915,13 +1915,6 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
 		return -ENODEV;
 
 	if (target_instance->state != MK_STATE_ACTIVE) {
-		/* A CPU of a halted instance still on may drive the function */
-		ret = mk_instance_confirm_parked(target_instance);
-		if (ret) {
-			pr_err("Multikernel hotplug: Device %04x:%02x:%02x.%x stays with instance %d, a CPU of it is still on\n",
-			       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), instance_id);
-			goto out;
-		}
 		ret = mk_instance_remove_pci_device(target_instance, domain, bus, devfn);
 		goto out;
 	}

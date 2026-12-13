@@ -705,7 +705,7 @@ struct mk_instance {
 	 * freed with the instance; a zero here means the host owns neither.
 	 */
 	phys_addr_t manifest_phys;
-	/* A request to it went unanswered, so nothing more is sent to it */
+	/* It halted or left a request unanswered: nothing more is sent to it */
 	bool silent;
 
 	/* Kexec integration */
@@ -1413,12 +1413,5 @@ static inline int mk_arch_pool_park_regions(u64 *pairs, int max)
 	return 0;
 }
 #endif
-
-/*
- * Wait until every CPU an instance owns is parked. Its kernel image may
- * only be overwritten once this succeeds: a CPU still executing that
- * image when it is rewritten takes the machine down with it.
- */
-int mk_instance_confirm_parked(struct mk_instance *instance);
 
 #endif /* _LINUX_MULTIKERNEL_H */

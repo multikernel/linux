@@ -203,17 +203,6 @@ int kimage_init_multikernel(struct kimage *image, struct mk_instance *instance)
 		goto out_put;
 	}
 
-	/*
-	 * A CPU of the previous run may still execute in the memory the new
-	 * image is about to be copied into.
-	 */
-	ret = mk_instance_confirm_parked(instance);
-	if (ret) {
-		pr_err("Multikernel instance %d still has running CPUs, refusing to load\n",
-		       mk_id);
-		goto out_put;
-	}
-
 	ret = mk_instance_alloc_manifest(instance);
 	if (ret)
 		goto out_put;
@@ -308,7 +297,7 @@ int kimage_unload_multikernel(struct mk_instance *instance,
 		return -ENOENT;
 	}
 
-	/* Its segments hold the kernel that is running there */
+	/* Its segments hold the kernel that a CPU may still be running */
 	if (READ_ONCE(instance->state) == MK_STATE_ACTIVE) {
 		pr_err("Multikernel instance %d is running, halt it before unloading\n",
 		       mk_id);
@@ -402,19 +391,6 @@ static int multikernel_kexec(struct mk_instance *instance, char *cmdline,
 		pr_err("No CPU assignment found for multikernel instance %d - CPU assignment is required\n",
 		       mk_id);
 		rc = -EINVAL;
-		goto unlock;
-	}
-
-	/*
-	 * Every CPU of a previous run must be parked before the image is
-	 * rewritten underneath it. A CPU still executing the old image
-	 * when it is overwritten faults with interrupts disabled and takes
-	 * the machine down, console included.
-	 */
-	rc = mk_instance_confirm_parked(instance);
-	if (rc) {
-		pr_err("Instance %d still has running CPUs, refusing to reload its image\n",
-		       mk_id);
 		goto unlock;
 	}
 
