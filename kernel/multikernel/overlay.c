@@ -519,11 +519,8 @@ static int mk_overlay_pool_take_chunk(struct mk_overlay_tx *tx, u64 base,
 	 * that matches no chunk at all never costs the pool its park area.
 	 */
 	ret = mk_pool_mem_shrink(base, size);
-	if (ret != -EBUSY || !mk_arch_pool_park_uses(base, size)) {
-		if (ret)
-			pr_err("Failed to resize the pool: %d\n", ret);
-		return ret;
-	}
+	if (ret != -EBUSY || !mk_arch_pool_park_uses(base, size))
+		goto out;
 
 	ret = mk_arch_pool_park_teardown();
 	if (ret) {
@@ -534,12 +531,11 @@ static int mk_overlay_pool_take_chunk(struct mk_overlay_tx *tx, u64 base,
 
 	ret = mk_pool_mem_shrink(base, size);
 	if (ret) {
-		pr_err("Failed to resize the pool: %d\n", ret);
 		/* The chunk stayed, so the pool must get its park area back */
 		if (mk_arch_pool_park_setup())
 			pr_err("Overlay tx%d: the pool park area could not be rebuilt; a memory-add will retry\n",
 			       tx->id);
-		return ret;
+		goto out;
 	}
 
 	ret = mk_arch_pool_park_setup();
@@ -548,7 +544,12 @@ static int mk_overlay_pool_take_chunk(struct mk_overlay_tx *tx, u64 base,
 	if (ret)
 		pr_err("Overlay tx%d: chunk removed but the pool park area could not be rebuilt (%d); a memory-add will retry\n",
 		       tx->id, ret);
+	return ret;
 
+out:
+	if (ret)
+		pr_err("Overlay tx%d: cannot take 0x%llx+0x%llx out of the pool: %d\n",
+		       tx->id, base, size, ret);
 	return ret;
 }
 
@@ -580,13 +581,10 @@ static int mk_overlay_pool_memory_add(struct mk_overlay_tx *tx, const void *fdt,
 		return 0;
 	}
 
-	pr_info("Overlay tx%d: +memory %llu MB numa=%d -> %s\n",
-		tx->id, size >> 20, node, MK_OVERLAY_POOL_PATH);
-
 	ret = mk_pool_mem_grow(size, node, NULL);
 	if (ret)
-		pr_err("Failed to grow the pool by %llu MB: %d\n", size >> 20,
-		       ret);
+		pr_err("Overlay tx%d: cannot grow the pool by %llu MB: %d\n",
+		       tx->id, size >> 20, ret);
 	return ret;
 }
 
@@ -601,12 +599,8 @@ static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
 	if (ret)
 		return ret;
 
-	if (!undo) {
-		pr_info("Overlay tx%d: -memory 0x%llx-0x%llx (%llu MB) from %s\n",
-			tx->id, base, base + size - 1, size >> 20,
-			MK_OVERLAY_POOL_PATH);
+	if (!undo)
 		return mk_overlay_pool_take_chunk(tx, base, size);
-	}
 
 	/*
 	 * Only the capacity can be restored: the kernel has since handed
@@ -614,11 +608,10 @@ static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
 	 * down with the chunk is rebuilt inside the new one by the grow
 	 * itself.
 	 */
-	pr_info("Rollback tx%d: regrowing the pool by %llu MB\n", tx->id,
-		size >> 20);
 	ret = mk_pool_mem_grow(size, node, NULL);
 	if (ret)
-		pr_err("Failed to resize the pool: %d\n", ret);
+		pr_err("Rollback tx%d: cannot grow the pool back by %llu MB: %d\n",
+		       tx->id, size >> 20, ret);
 	return ret;
 }
 
@@ -674,11 +667,6 @@ static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
 		if (ret)
 			return ret;
 
-		pr_info("%s tx%d: %cmemory 0x%llx-0x%llx (%llu MB) numa=%d %s %s\n",
-			verb, tx->id, give ? '+' : '-', base, base + size - 1,
-			size >> 20, node, give ? "->" : "from",
-			target->instance->name);
-
 		if (give)
 			ret = mk_send_mem_add(target->instance->id,
 					      base >> PAGE_SHIFT,
@@ -690,7 +678,9 @@ static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
 						 base >> PAGE_SHIFT,
 						 size >> PAGE_SHIFT);
 		if (ret < 0) {
-			pr_err("Failed to send memory IPI: %d\n", ret);
+			pr_err("%s tx%d: cannot move memory 0x%llx-0x%llx %s %s: %d\n",
+			       verb, tx->id, base, base + size - 1,
+			       give ? "to" : "from", target->instance->name, ret);
 			return ret;
 		}
 	}
@@ -701,7 +691,7 @@ static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
 /**
  * mk_overlay_op_cpu - Move the CPUs listed under a cpu-add or cpu-remove node
  * @give: True to hand the CPUs to the target, false to take them back
- * @undo: True while rolling the transaction back, for the log line
+ * @undo: True while rolling the transaction back, for the error message
  */
 static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 			     int op_node, const struct mk_overlay_target *target,
@@ -733,10 +723,6 @@ static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 
 		flags = mk_overlay_parse_u32(fdt, item_node, "flags");
 
-		pr_info("%s tx%d: %ccpu %llu numa=%d %s %s\n",
-			verb, tx->id, give ? '+' : '-', cpu_id, node,
-			give ? "->" : "from", mk_overlay_target_name(target));
-
 		if (target->kind == MK_OVERLAY_TARGET_POOL)
 			ret = give ? mk_pool_cpu_add(cpu_id) :
 				     mk_pool_cpu_remove(cpu_id, (u32)node, flags);
@@ -747,7 +733,9 @@ static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 			ret = mk_send_cpu_remove(target->instance->id, cpu_id);
 
 		if (ret < 0) {
-			pr_err("Failed to move CPU %llu: %d\n", cpu_id, ret);
+			pr_err("%s tx%d: cannot move CPU %llu %s %s: %d\n",
+			       verb, tx->id, cpu_id, give ? "to" : "from",
+			       mk_overlay_target_name(target), ret);
 			return ret;
 		}
 	}
@@ -758,7 +746,7 @@ static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 /**
  * mk_overlay_op_device - Move the devices listed under a device-* node
  * @give: True to hand the devices to the target, false to take them back
- * @undo: True while rolling the transaction back, for the log line
+ * @undo: True while rolling the transaction back, for the error message
  */
 static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 				int op_node,
@@ -798,19 +786,6 @@ static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 		flags = mk_overlay_parse_u32(fdt, item_node, "flags");
 
 		if (target->kind == MK_OVERLAY_TARGET_POOL)
-			pr_info("%s tx%d: %cdevice %04x:%02x:%02x.%x %s %s\n",
-				verb, tx->id, give ? '+' : '-', domain, bus,
-				PCI_SLOT(devfn), PCI_FUNC(devfn),
-				give ? "->" : "from",
-				mk_overlay_target_name(target));
-		else
-			pr_info("%s tx%d: %cdevice %04x:%02x:%02x.%x driver=%s %s %s\n",
-				verb, tx->id, give ? '+' : '-', domain, bus,
-				PCI_SLOT(devfn), PCI_FUNC(devfn),
-				driver ? driver : "none", give ? "->" : "from",
-				mk_overlay_target_name(target));
-
-		if (target->kind == MK_OVERLAY_TARGET_POOL)
 			ret = give ? mk_pool_device_add(domain, bus, devfn,
 							label) :
 				     mk_pool_device_remove(domain, bus, devfn,
@@ -823,9 +798,10 @@ static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 						    domain, bus, devfn);
 
 		if (ret < 0) {
-			pr_err("Failed to move device %04x:%02x:%02x.%x: %d\n",
-			       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn),
-			       ret);
+			pr_err("%s tx%d: cannot move device %04x:%02x:%02x.%x %s %s: %d\n",
+			       verb, tx->id, domain, bus, PCI_SLOT(devfn),
+			       PCI_FUNC(devfn), give ? "to" : "from",
+			       mk_overlay_target_name(target), ret);
 			return ret;
 		}
 	}
@@ -866,11 +842,10 @@ static int mk_overlay_op_iommu_add(struct mk_overlay_tx *tx, const void *fdt,
 			return -EINVAL;
 		}
 		base = fdt64_to_cpu(*reg);
-		pr_info("Overlay tx%d: +iommu %llx -> %s\n", tx->id, base,
-			mk_overlay_target_name(target));
 		ret = mk_arch_iommu_claim(base);
 		if (ret) {
-			pr_err("Failed to take over IOMMU %llx: %d\n", base, ret);
+			pr_err("Overlay tx%d: cannot take over IOMMU %llx: %d\n",
+			       tx->id, base, ret);
 			return ret;
 		}
 	}
@@ -953,21 +928,14 @@ static int mk_overlay_op_instance_create(struct mk_overlay_tx *tx,
 		return -EEXIST;
 	}
 
-	pr_info("Overlay tx%d: Creating instance '%s'\n", tx->id, instance_name);
-
 	ret = mk_create_instance_from_dtb(instance_name, instance_id, fdt,
 					  chosen_node, resources_node);
 	mutex_unlock(&mk_instance_mutex);
 
-	if (ret) {
-		pr_err("Overlay tx%d: Failed to create instance '%s': %d\n",
+	if (ret)
+		pr_err("Overlay tx%d: cannot create instance '%s': %d\n",
 		       tx->id, instance_name, ret);
-		return ret;
-	}
-
-	pr_info("Overlay tx%d: Instance '%s' created successfully\n",
-		tx->id, instance_name);
-	return 0;
+	return ret;
 }
 
 /*
@@ -996,12 +964,9 @@ static int mk_overlay_destroy_instance(struct mk_overlay_tx *tx,
 		return -ENOENT;
 	}
 
-	pr_info("%s tx%d: Removing instance '%s' (ID: %d)\n", verb, tx->id,
-		instance_name, instance->id);
-
 	ret = mk_instance_destroy(instance);
 	if (ret < 0)
-		pr_err("%s tx%d: Failed to remove instance '%s': %d\n", verb,
+		pr_err("%s tx%d: cannot remove instance '%s': %d\n", verb,
 		       tx->id, instance_name, ret);
 	return ret;
 }
@@ -1262,19 +1227,18 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 
 	mk_overlay_parse_metadata(tx, dtbo_data);
 
-	pr_info("Applying overlay transaction %d (target=%s, resources=%s)\n",
-		tx->id, tx->target_path, tx->resources);
-
 	guard(mutex)(&mk_overlay_mutex);
 
 	ret = mk_overlay_walk(tx, dtbo_data, false);
 	if (ret < 0) {
-		pr_err("Failed to apply overlay transaction %d: %d\n", tx->id, ret);
+		pr_err("Overlay tx%d: not applied to %s: %d\n", tx->id,
+		       tx->target_path, ret);
 		/* It still gets a directory, where the failure can be read */
 		tx->status = MK_OVERLAY_TX_FAILED;
 	} else {
+		pr_info("Overlay tx%d: applied to %s\n", tx->id,
+			tx->target_path);
 		tx->status = MK_OVERLAY_TX_APPLIED;
-		pr_info("Overlay transaction %d applied successfully\n", tx->id);
 	}
 
 	snprintf(tx_name, sizeof(tx_name), "tx_%d", tx->id);
@@ -1375,18 +1339,15 @@ int mk_overlay_rmdir(struct kernfs_node *kn)
 		if (list_empty(&tx->list))
 			return -ENOENT;
 
-		pr_info("Removing overlay transaction %d\n", tx->id);
-
 		ret = mk_overlay_walk(tx, tx->dtbo_data, true);
 		if (ret < 0) {
-			pr_err("Failed to rollback overlay transaction %d: %d\n",
-			       tx->id, ret);
+			pr_err("Rollback tx%d: not rolled back: %d\n", tx->id,
+			       ret);
 			tx->status = MK_OVERLAY_TX_FAILED;
 			return ret;
 		}
 
-		pr_info("Overlay transaction %d rolled back successfully\n",
-			tx->id);
+		pr_info("Rollback tx%d: rolled back\n", tx->id);
 		list_del_init(&tx->list);
 	}
 
@@ -1404,8 +1365,6 @@ int mk_overlay_rmdir(struct kernfs_node *kn)
 int mk_overlay_init(void)
 {
 	struct kernfs_node *kn;
-
-	pr_info("Initializing multikernel overlay subsystem\n");
 
 	if (!mk_root_kn) {
 		pr_err("Multikernel root kernfs node not available\n");
@@ -1428,6 +1387,5 @@ int mk_overlay_init(void)
 		return PTR_ERR(kn);
 	}
 
-	pr_info("Multikernel overlay subsystem initialized\n");
 	return 0;
 }
