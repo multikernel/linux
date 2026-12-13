@@ -2063,16 +2063,19 @@ core_initcall(mk_spawn_panic_init);
 
 /*
  * A fenced host is gone for good, which leaves this kernel the root of
- * the machine. It takes ID 0, as a host booted there has it, and the
- * host leaves the instance namespace and host_instance. The record
- * itself is never freed: a reader that loaded host_instance just before
- * may still send to it, which the silent host then never answers.
+ * the machine: everything that follows from that is done here. This
+ * kernel takes ID 0, as a host booted there has it, and the host leaves
+ * the instance namespace and host_instance. The record itself is never
+ * freed: a reader that loaded host_instance just before may still send
+ * to it, which the silent host then never answers.
  */
 static void mk_promote(struct mk_instance *host)
 {
 	struct kernfs_node *host_kn, *self_kn;
 	int old_id;
 
+	mk_fault_publish();
+	mk_pcifront_host_fenced();
 	mk_instance_set_state(host, MK_STATE_FENCED);
 	mk_arch_promote();
 	/* With an armed successor of its own, a panic here is its cue, not a reset */
@@ -2188,11 +2191,8 @@ int mk_fence_host(struct mk_instance *host)
 	mk_arm_force_halt(host);
 
 	ret = mk_fence_cpus(host, targets);
-	if (!ret) {
-		mk_fault_publish();
-		mk_pcifront_host_fenced();
+	if (!ret)
 		mk_promote(host);
-	}
 out:
 	mk_cpu_set_free(targets);
 	return ret;
