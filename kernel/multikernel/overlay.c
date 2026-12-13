@@ -35,7 +35,7 @@
 static int mk_overlay_parse_cpu_reg(const void *fdt, int item_node,
 				    const char *name, mk_phys_cpu_t *cpu_id)
 {
-	const void *reg;
+	const fdt32_t *reg;
 	int len;
 
 	reg = fdt_getprop(fdt, item_node, "reg", &len);
@@ -44,20 +44,14 @@ static int mk_overlay_parse_cpu_reg(const void *fdt, int item_node,
 		return -EINVAL;
 	}
 
-	if (len == sizeof(fdt64_t))
-		*cpu_id = fdt64_to_cpu(*(const fdt64_t *)reg);
-	else
-		*cpu_id = fdt32_to_cpu(*(const fdt32_t *)reg);
-
+	*cpu_id = of_read_number(reg, len / sizeof(fdt32_t));
 	return 0;
 }
 
 /* Transaction status */
 enum mk_overlay_tx_status {
-	MK_OVERLAY_TX_PENDING = 0,
 	MK_OVERLAY_TX_APPLIED,
 	MK_OVERLAY_TX_FAILED,
-	MK_OVERLAY_TX_REMOVED,
 };
 
 /* Overlay transaction descriptor */
@@ -82,89 +76,53 @@ static LIST_HEAD(mk_overlay_tx_list);            /* List of all transactions */
 DEFINE_MUTEX(mk_overlay_mutex);
 static atomic_t mk_overlay_next_id = ATOMIC_INIT(1); /* Next transaction ID */
 
-/* Forward declarations */
-static ssize_t mk_overlay_new_write(struct kernfs_open_file *of, char *buf,
-				     size_t nbytes, loff_t off);
-
-/**
- * Status to string conversion
- */
 static const char *mk_overlay_status_str(enum mk_overlay_tx_status status)
 {
-	switch (status) {
-	case MK_OVERLAY_TX_PENDING:
-		return "pending";
-	case MK_OVERLAY_TX_APPLIED:
-		return "applied";
-	case MK_OVERLAY_TX_FAILED:
-		return "failed";
-	case MK_OVERLAY_TX_REMOVED:
-		return "removed";
-	default:
-		return "unknown";
-	}
+	return status == MK_OVERLAY_TX_APPLIED ? "applied" : "failed";
 }
 
-/**
- * Transaction attribute file operations
- */
+/* The files of a transaction directory, tx_N */
 
-/* tx_XXX/id */
 static int tx_id_seq_show(struct seq_file *sf, void *v)
 {
 	struct kernfs_open_file *of = sf->private;
 	struct mk_overlay_tx *tx = of->kn->priv;
 
-	if (!tx)
-		return -EINVAL;
 	seq_printf(sf, "%d\n", tx->id);
 	return 0;
 }
 
-/* tx_XXX/status */
 static int tx_status_seq_show(struct seq_file *sf, void *v)
 {
 	struct kernfs_open_file *of = sf->private;
 	struct mk_overlay_tx *tx = of->kn->priv;
 
-	if (!tx)
-		return -EINVAL;
 	seq_printf(sf, "%s\n", mk_overlay_status_str(tx->status));
 	return 0;
 }
 
-/* tx_XXX/instance */
 static int tx_instance_seq_show(struct seq_file *sf, void *v)
 {
 	struct kernfs_open_file *of = sf->private;
 	struct mk_overlay_tx *tx = of->kn->priv;
 
-	if (!tx)
-		return -EINVAL;
 	seq_printf(sf, "%s\n", tx->target_path);
 	return 0;
 }
 
-/* tx_XXX/resources */
 static int tx_resources_seq_show(struct seq_file *sf, void *v)
 {
 	struct kernfs_open_file *of = sf->private;
 	struct mk_overlay_tx *tx = of->kn->priv;
 
-	if (!tx)
-		return -EINVAL;
 	seq_printf(sf, "%s\n", tx->resources);
 	return 0;
 }
 
-/* tx_XXX/dtbo - binary attribute */
 static ssize_t tx_dtbo_read(struct kernfs_open_file *of, char *buf,
 			     size_t nbytes, loff_t off)
 {
 	struct mk_overlay_tx *tx = of->kn->priv;
-
-	if (!tx || !tx->dtbo_data)
-		return -EINVAL;
 
 	if (off >= tx->dtbo_size)
 		return 0;
@@ -176,34 +134,15 @@ static ssize_t tx_dtbo_read(struct kernfs_open_file *of, char *buf,
 	return nbytes;
 }
 
-static struct kernfs_ops tx_id_ops = {
-	.seq_show = tx_id_seq_show,
-};
-
-static struct kernfs_ops tx_status_ops = {
-	.seq_show = tx_status_seq_show,
-};
-
-static struct kernfs_ops tx_instance_ops = {
-	.seq_show = tx_instance_seq_show,
-};
-
-static struct kernfs_ops tx_resources_ops = {
-	.seq_show = tx_resources_seq_show,
-};
-
-static struct kernfs_ops tx_dtbo_ops = {
-	.read = tx_dtbo_read,
-};
-
-/*
- * Without atomic_write_len kernfs hands the handler one page per write,
- * and a large overlay would be parsed truncated and then rejected on the
- * next chunk for its non-zero offset.
- */
-static struct kernfs_ops mk_overlay_new_ops = {
-	.write = mk_overlay_new_write,
-	.atomic_write_len = MK_OVERLAY_MAX_SIZE,
+static const struct {
+	const char *name;
+	struct kernfs_ops ops;
+} mk_overlay_tx_files[] = {
+	{ "id",		{ .seq_show = tx_id_seq_show } },
+	{ "status",	{ .seq_show = tx_status_seq_show } },
+	{ "instance",	{ .seq_show = tx_instance_seq_show } },
+	{ "resources",	{ .seq_show = tx_resources_seq_show } },
+	{ "dtbo",	{ .read = tx_dtbo_read } },
 };
 
 /*
@@ -286,7 +225,6 @@ struct mk_overlay_target {
 };
 
 #define MK_OVERLAY_FRAGMENT_PREFIX	"fragment@"
-#define MK_OVERLAY_FRAGMENT_PREFIX_LEN	(sizeof(MK_OVERLAY_FRAGMENT_PREFIX) - 1)
 
 struct mk_overlay_fragment {
 	u32 unit;
@@ -304,6 +242,17 @@ static int mk_overlay_fragment_cmp(const void *a, const void *b)
 	return x->unit < y->unit ? -1 : 1;
 }
 
+/* The unit address of a fragment@N node as it is written, NULL for any other */
+static const char *mk_overlay_fragment_unit(const void *fdt, int node)
+{
+	const char *name = fdt_get_name(fdt, node, NULL);
+
+	if (!name || !str_has_prefix(name, MK_OVERLAY_FRAGMENT_PREFIX))
+		return NULL;
+
+	return name + strlen(MK_OVERLAY_FRAGMENT_PREFIX);
+}
+
 /**
  * mk_overlay_collect_fragments - Gather fragment@N nodes in unit-address order
  * @fdt: Overlay blob
@@ -318,10 +267,7 @@ static int mk_overlay_collect_fragments(const void *fdt,
 	int node, n = 0;
 
 	fdt_for_each_subnode(node, fdt, 0) {
-		const char *name = fdt_get_name(fdt, node, NULL);
-
-		if (name && !strncmp(name, MK_OVERLAY_FRAGMENT_PREFIX,
-				     MK_OVERLAY_FRAGMENT_PREFIX_LEN))
+		if (mk_overlay_fragment_unit(fdt, node))
 			n++;
 	}
 
@@ -334,15 +280,14 @@ static int mk_overlay_collect_fragments(const void *fdt,
 
 	n = 0;
 	fdt_for_each_subnode(node, fdt, 0) {
-		const char *name = fdt_get_name(fdt, node, NULL);
+		const char *unit = mk_overlay_fragment_unit(fdt, node);
 
-		if (!name || strncmp(name, MK_OVERLAY_FRAGMENT_PREFIX,
-				     MK_OVERLAY_FRAGMENT_PREFIX_LEN))
+		if (!unit)
 			continue;
 
-		if (kstrtou32(name + MK_OVERLAY_FRAGMENT_PREFIX_LEN, 16,
-			      &frags[n].unit)) {
-			pr_err("Overlay: '%s' has no valid unit address\n", name);
+		if (kstrtou32(unit, 16, &frags[n].unit)) {
+			pr_err("Overlay: '%s' has no valid unit address\n",
+			       fdt_get_name(fdt, node, NULL));
 			kfree(frags);
 			return -EINVAL;
 		}
@@ -366,21 +311,12 @@ static void mk_overlay_parse_metadata(struct mk_overlay_tx *tx, const void *fdt)
 {
 	struct mk_overlay_fragment *frags;
 	const char *prop;
-	int root_node, len, nr;
+	int len, nr;
 
 	strscpy(tx->target_path, "unknown", sizeof(tx->target_path));
 	strscpy(tx->resources, "unknown", sizeof(tx->resources));
 
-	if (fdt_check_header(fdt) != 0) {
-		pr_warn("Invalid FDT header in overlay\n");
-		return;
-	}
-
-	root_node = fdt_path_offset(fdt, "/");
-	if (root_node < 0)
-		return;
-
-	prop = fdt_getprop(fdt, root_node, "mk,resources", &len);
+	prop = fdt_getprop(fdt, 0, "mk,resources", &len);
 	if (prop && len > 0)
 		strscpy(tx->resources, prop, sizeof(tx->resources));
 
@@ -500,8 +436,8 @@ static int mk_overlay_parse_mem_reg(const void *fdt, int item_node,
 		return -EINVAL;
 	}
 
-	*base = ((u64)fdt32_to_cpu(reg[0]) << 32) | fdt32_to_cpu(reg[1]);
-	*size = ((u64)fdt32_to_cpu(reg[2]) << 32) | fdt32_to_cpu(reg[3]);
+	*base = of_read_number(reg, 2);
+	*size = of_read_number(reg + 2, 2);
 	return 0;
 }
 
@@ -517,7 +453,7 @@ static int mk_overlay_parse_mem_size(const void *fdt, int item_node,
 		return -EINVAL;
 	}
 
-	*size = ((u64)fdt32_to_cpu(prop[0]) << 32) | fdt32_to_cpu(prop[1]);
+	*size = of_read_number(prop, 2);
 	if (!*size || !PAGE_ALIGNED(*size)) {
 		pr_err("%s: size 0x%llx is not a positive page multiple\n",
 		       name, *size);
@@ -565,31 +501,6 @@ static u32 mk_overlay_parse_u32(const void *fdt, int item_node,
 		return 0;
 
 	return fdt32_to_cpu(*prop);
-}
-
-static int mk_overlay_parse_pci_id(const void *fdt, int item_node,
-				   const char *name, u16 *domain, u8 *bus,
-				   u8 *devfn)
-{
-	unsigned int d, b, slot, func;
-	const char *pci_id_str;
-	int len;
-
-	pci_id_str = fdt_getprop(fdt, item_node, "pci-id", &len);
-	if (!pci_id_str || len <= 0 || pci_id_str[len - 1] != '\0') {
-		pr_err("Invalid pci-id property in %s\n", name);
-		return -EINVAL;
-	}
-
-	if (sscanf(pci_id_str, "%x:%x:%x.%x", &d, &b, &slot, &func) != 4) {
-		pr_err("Invalid pci-id format '%s'\n", pci_id_str);
-		return -EINVAL;
-	}
-
-	*domain = (u16)d;
-	*bus = (u8)b;
-	*devfn = PCI_DEVFN(slot, func);
-	return 0;
 }
 
 /*
@@ -872,8 +783,7 @@ static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 		if (!name || strncmp(name, "pci@", 4))
 			continue;
 
-		ret = mk_overlay_parse_pci_id(fdt, item_node, name, &domain,
-					      &bus, &devfn);
+		ret = mk_dt_parse_pci_id(fdt, item_node, &domain, &bus, &devfn);
 		if (ret)
 			return ret;
 
@@ -1161,6 +1071,10 @@ static int mk_overlay_fragment_overlay_node(struct mk_overlay_tx *tx,
 	return overlay_node;
 }
 
+/*
+ * In the order a fragment runs them: a resource is released by its source
+ * before its destination acquires it.
+ */
 enum mk_overlay_op {
 	MK_OVERLAY_OP_INSTANCE_CREATE,
 	MK_OVERLAY_OP_MEMORY_REMOVE,
@@ -1184,19 +1098,6 @@ static const char * const mk_overlay_op_names[MK_OVERLAY_OP_COUNT] = {
 	[MK_OVERLAY_OP_DEVICE_ADD]	= "device-add",
 	[MK_OVERLAY_OP_IOMMU_ADD]	= "iommu-add",
 	[MK_OVERLAY_OP_INSTANCE_REMOVE]	= "instance-remove",
-};
-
-/* A resource is released by its source before its destination acquires it */
-static const u8 mk_overlay_order[MK_OVERLAY_OP_COUNT] = {
-	MK_OVERLAY_OP_INSTANCE_CREATE,
-	MK_OVERLAY_OP_MEMORY_REMOVE,
-	MK_OVERLAY_OP_MEMORY_ADD,
-	MK_OVERLAY_OP_CPU_REMOVE,
-	MK_OVERLAY_OP_CPU_ADD,
-	MK_OVERLAY_OP_DEVICE_REMOVE,
-	MK_OVERLAY_OP_DEVICE_ADD,
-	MK_OVERLAY_OP_IOMMU_ADD,
-	MK_OVERLAY_OP_INSTANCE_REMOVE,
 };
 
 /*
@@ -1263,7 +1164,7 @@ static int mk_overlay_walk_fragment(struct mk_overlay_tx *tx, const void *fdt,
 				    int fragment, bool undo)
 {
 	struct mk_overlay_target target;
-	const u8 *order;
+	bool pool;
 	int overlay_node, i, ret;
 
 	ret = mk_overlay_resolve_target(tx, fdt, fragment, &target);
@@ -1275,14 +1176,13 @@ static int mk_overlay_walk_fragment(struct mk_overlay_tx *tx, const void *fdt,
 	if (overlay_node < 0)
 		return -EINVAL;
 
-	order = target.kind == MK_OVERLAY_TARGET_POOL ? mk_overlay_pool_order
-						      : mk_overlay_order;
+	pool = target.kind == MK_OVERLAY_TARGET_POOL;
 
 	for (i = 0; i < MK_OVERLAY_OP_COUNT; i++) {
-		enum mk_overlay_op op = undo ? order[MK_OVERLAY_OP_COUNT - 1 - i]
-					     : order[i];
+		int step = undo ? MK_OVERLAY_OP_COUNT - 1 - i : i;
 
-		ret = mk_overlay_run_op(tx, fdt, overlay_node, &target, op,
+		ret = mk_overlay_run_op(tx, fdt, overlay_node, &target,
+					pool ? mk_overlay_pool_order[step] : step,
 					undo);
 		if (ret)
 			return ret;
@@ -1291,71 +1191,28 @@ static int mk_overlay_walk_fragment(struct mk_overlay_tx *tx, const void *fdt,
 	return 0;
 }
 
-static int mk_overlay_apply_fragment(struct mk_overlay_tx *tx, const void *fdt,
-				     int fragment)
-{
-	return mk_overlay_walk_fragment(tx, fdt, fragment, false);
-}
-
-static int mk_overlay_rollback_fragment(struct mk_overlay_tx *tx,
-					const void *fdt, int fragment)
-{
-	return mk_overlay_walk_fragment(tx, fdt, fragment, true);
-}
-
 /**
- * mk_overlay_parse_and_apply - Apply every fragment of a transaction
+ * mk_overlay_walk - Apply or undo every fragment of a transaction
+ * @undo: Walk the fragments, and the operations inside them, in reverse
  *
  * Returns 0 on success, negative error code on failure.
  */
-static int mk_overlay_parse_and_apply(struct mk_overlay_tx *tx, const void *fdt)
+static int mk_overlay_walk(struct mk_overlay_tx *tx, const void *fdt, bool undo)
 {
 	struct mk_overlay_fragment *frags;
 	int i, nr, ret = 0;
 
 	nr = mk_overlay_collect_fragments(fdt, &frags);
 	if (nr < 0) {
-		pr_err("Overlay tx%d: no usable fragment@N node: %d\n",
-		       tx->id, nr);
+		pr_err("%s tx%d: no usable fragment@N node: %d\n",
+		       undo ? "Rollback" : "Overlay", tx->id, nr);
 		return nr;
 	}
 
-	for (i = 0; i < nr; i++) {
-		ret = mk_overlay_apply_fragment(tx, fdt, frags[i].node);
-		if (ret)
-			break;
-	}
-
-	kfree(frags);
-	return ret;
-}
-
-/**
- * mk_overlay_parse_and_rollback - Undo every fragment of a transaction
- *
- * Fragments and the operations inside them are walked in reverse of the
- * apply order, so a resource is released before it is handed back.
- *
- * Returns 0 on success, negative error code on failure.
- */
-static int mk_overlay_parse_and_rollback(struct mk_overlay_tx *tx,
-					 const void *fdt)
-{
-	struct mk_overlay_fragment *frags;
-	int i, nr, ret = 0;
-
-	nr = mk_overlay_collect_fragments(fdt, &frags);
-	if (nr < 0) {
-		pr_err("Rollback tx%d: no usable fragment@N node: %d\n",
-		       tx->id, nr);
-		return nr;
-	}
-
-	for (i = nr - 1; i >= 0; i--) {
-		ret = mk_overlay_rollback_fragment(tx, fdt, frags[i].node);
-		if (ret)
-			break;
-	}
+	for (i = 0; i < nr && !ret; i++)
+		ret = mk_overlay_walk_fragment(tx, fdt,
+					       frags[undo ? nr - 1 - i : i].node,
+					       undo);
 
 	kfree(frags);
 	return ret;
@@ -1364,45 +1221,31 @@ static int mk_overlay_parse_and_rollback(struct mk_overlay_tx *tx,
 static int mk_overlay_create_tx_files(struct mk_overlay_tx *tx)
 {
 	struct kernfs_node *kn;
+	int i;
 
-	kn = __kernfs_create_file(tx->dir_kn, "id", 0444,
-				  GLOBAL_ROOT_UID, GLOBAL_ROOT_GID, 0,
-				  &tx_id_ops, tx, NULL, NULL);
-	if (IS_ERR(kn))
-		return PTR_ERR(kn);
-
-	kn = __kernfs_create_file(tx->dir_kn, "status", 0444,
-				  GLOBAL_ROOT_UID, GLOBAL_ROOT_GID, 0,
-				  &tx_status_ops, tx, NULL, NULL);
-	if (IS_ERR(kn))
-		return PTR_ERR(kn);
-
-	kn = __kernfs_create_file(tx->dir_kn, "instance", 0444,
-				  GLOBAL_ROOT_UID, GLOBAL_ROOT_GID, 0,
-				  &tx_instance_ops, tx, NULL, NULL);
-	if (IS_ERR(kn))
-		return PTR_ERR(kn);
-
-	kn = __kernfs_create_file(tx->dir_kn, "resources", 0444,
-				  GLOBAL_ROOT_UID, GLOBAL_ROOT_GID, 0,
-				  &tx_resources_ops, tx, NULL, NULL);
-	if (IS_ERR(kn))
-		return PTR_ERR(kn);
-
-	kn = __kernfs_create_file(tx->dir_kn, "dtbo", 0444,
-				  GLOBAL_ROOT_UID, GLOBAL_ROOT_GID, 0,
-				  &tx_dtbo_ops, tx, NULL, NULL);
-	if (IS_ERR(kn))
-		return PTR_ERR(kn);
+	for (i = 0; i < ARRAY_SIZE(mk_overlay_tx_files); i++) {
+		kn = __kernfs_create_file(tx->dir_kn, mk_overlay_tx_files[i].name,
+					  0444, GLOBAL_ROOT_UID, GLOBAL_ROOT_GID,
+					  0, &mk_overlay_tx_files[i].ops, tx,
+					  NULL, NULL);
+		if (IS_ERR(kn))
+			return PTR_ERR(kn);
+	}
 
 	return 0;
+}
+
+static void mk_overlay_tx_free(struct mk_overlay_tx *tx)
+{
+	kfree(tx->dtbo_data);
+	kfree(tx);
 }
 
 static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 {
 	struct mk_overlay_tx *tx;
-	int ret, tx_id;
 	char tx_name[32];
+	int ret;
 
 	tx = kzalloc(sizeof(*tx), GFP_KERNEL);
 	if (!tx)
@@ -1414,10 +1257,7 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 		return -ENOMEM;
 	}
 	tx->dtbo_size = dtbo_size;
-
-	tx_id = atomic_inc_return(&mk_overlay_next_id);
-	tx->id = tx_id;
-	tx->status = MK_OVERLAY_TX_PENDING;
+	tx->id = atomic_inc_return(&mk_overlay_next_id);
 	INIT_LIST_HEAD(&tx->list);
 
 	mk_overlay_parse_metadata(tx, dtbo_data);
@@ -1427,12 +1267,11 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 
 	guard(mutex)(&mk_overlay_mutex);
 
-	ret = mk_overlay_parse_and_apply(tx, dtbo_data);
-
+	ret = mk_overlay_walk(tx, dtbo_data, false);
 	if (ret < 0) {
 		pr_err("Failed to apply overlay transaction %d: %d\n", tx->id, ret);
+		/* It still gets a directory, where the failure can be read */
 		tx->status = MK_OVERLAY_TX_FAILED;
-		/* Continue to create sysfs entry so user can see failure */
 	} else {
 		tx->status = MK_OVERLAY_TX_APPLIED;
 		pr_info("Overlay transaction %d applied successfully\n", tx->id);
@@ -1444,8 +1283,7 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 		ret = PTR_ERR(tx->dir_kn);
 		pr_err("Failed to create kernfs directory for transaction %d: %d\n",
 		       tx->id, ret);
-		kfree(tx->dtbo_data);
-		kfree(tx);
+		mk_overlay_tx_free(tx);
 		return ret;
 	}
 
@@ -1454,8 +1292,7 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 		pr_err("Failed to create attribute files for transaction %d: %d\n",
 		       tx->id, ret);
 		kernfs_remove(tx->dir_kn);
-		kfree(tx->dtbo_data);
-		kfree(tx);
+		mk_overlay_tx_free(tx);
 		return ret;
 	}
 
@@ -1463,7 +1300,7 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 
 	list_add_tail(&tx->list, &mk_overlay_tx_list);
 
-	return tx->id;
+	return 0;
 }
 
 /**
@@ -1474,7 +1311,6 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 static ssize_t mk_overlay_new_write(struct kernfs_open_file *of, char *buf,
 				     size_t nbytes, loff_t off)
 {
-	void *dtbo_copy;
 	int ret;
 
 	if (off != 0)
@@ -1483,33 +1319,33 @@ static ssize_t mk_overlay_new_write(struct kernfs_open_file *of, char *buf,
 	if (nbytes == 0)
 		return -EINVAL;
 
-	dtbo_copy = kmalloc(nbytes, GFP_KERNEL);
-	if (!dtbo_copy)
-		return -ENOMEM;
-
-	memcpy(dtbo_copy, buf, nbytes);
-
-	ret = fdt_check_header(dtbo_copy);
+	ret = fdt_check_header(buf);
 	if (ret != 0) {
 		pr_err("Invalid overlay FDT header: %d\n", ret);
-		kfree(dtbo_copy);
 		return -EINVAL;
 	}
-	if (fdt_totalsize(dtbo_copy) > nbytes) {
+	if (fdt_totalsize(buf) > nbytes) {
 		pr_err("Overlay blob truncated: header says %u bytes, got %zu\n",
-		       fdt_totalsize(dtbo_copy), nbytes);
-		kfree(dtbo_copy);
+		       fdt_totalsize(buf), nbytes);
 		return -EINVAL;
 	}
 
-	ret = mk_overlay_apply(dtbo_copy, nbytes);
-	kfree(dtbo_copy);
-
+	ret = mk_overlay_apply(buf, nbytes);
 	if (ret < 0)
 		return ret;
 
 	return nbytes;
 }
+
+/*
+ * Without atomic_write_len kernfs hands the handler one page per write,
+ * and a large overlay would be parsed truncated and then rejected on the
+ * next chunk for its non-zero offset.
+ */
+static const struct kernfs_ops mk_overlay_new_ops = {
+	.write = mk_overlay_new_write,
+	.atomic_write_len = MK_OVERLAY_MAX_SIZE,
+};
 
 /**
  * mk_overlay_rmdir - Roll a transaction back on rmdir of its directory
@@ -1541,7 +1377,7 @@ int mk_overlay_rmdir(struct kernfs_node *kn)
 
 		pr_info("Removing overlay transaction %d\n", tx->id);
 
-		ret = mk_overlay_parse_and_rollback(tx, tx->dtbo_data);
+		ret = mk_overlay_walk(tx, tx->dtbo_data, true);
 		if (ret < 0) {
 			pr_err("Failed to rollback overlay transaction %d: %d\n",
 			       tx->id, ret);
@@ -1551,7 +1387,6 @@ int mk_overlay_rmdir(struct kernfs_node *kn)
 
 		pr_info("Overlay transaction %d rolled back successfully\n",
 			tx->id);
-		tx->status = MK_OVERLAY_TX_REMOVED;
 		list_del_init(&tx->list);
 	}
 
@@ -1561,8 +1396,7 @@ int mk_overlay_rmdir(struct kernfs_node *kn)
 	 * files before the transaction they point at goes away.
 	 */
 	kernfs_remove_self(kn);
-	kfree(tx->dtbo_data);
-	kfree(tx);
+	mk_overlay_tx_free(tx);
 
 	return 0;
 }

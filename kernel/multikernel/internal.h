@@ -30,6 +30,8 @@ int mk_dt_parse_chosen(const void *fdt, int chosen_node,
 		       struct mk_instance *instance);
 int mk_dt_emit_host_tree(void *fdt, const struct mk_instance *instance);
 int mk_dt_emit_framebuffer(void *fdt, const struct mk_instance *instance);
+int mk_dt_parse_pci_id(const void *fdt, int node, u16 *domain, u8 *bus,
+		       u8 *devfn);
 int mk_dt_parse_resources(const void *fdt, int resources_node,
 			  const char *instance_name, struct mk_dt_config *config);
 int mk_dt_emit_boot_tree(struct mk_instance *instance, void *fdt, size_t size,

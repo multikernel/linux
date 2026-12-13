@@ -285,28 +285,48 @@ static int mk_dt_add_pci_device(const void *source_fdt, int dev_node,
 	return 0;
 }
 
+/* pci-id = "DDDD:BB:SS.F" */
+int mk_dt_parse_pci_id(const void *fdt, int node, u16 *domain, u8 *bus,
+		       u8 *devfn)
+{
+	unsigned int d, b, slot, func;
+	const char *pci_id;
+	int len;
+
+	pci_id = fdt_getprop(fdt, node, "pci-id", &len);
+	if (!pci_id || len <= 0 || pci_id[len - 1] != '\0') {
+		pr_err("No valid pci-id property in '%s'\n",
+		       fdt_get_name(fdt, node, NULL));
+		return -EINVAL;
+	}
+
+	if (sscanf(pci_id, "%x:%x:%x.%x", &d, &b, &slot, &func) != 4) {
+		pr_err("Invalid pci-id format: '%s' (expected domain:bus:slot.func)\n",
+		       pci_id);
+		return -EINVAL;
+	}
+
+	*domain = d;
+	*bus = b;
+	*devfn = PCI_DEVFN(slot, func);
+	return 0;
+}
+
 static int mk_dt_parse_single_pci_device(const void *source_fdt, int dev_node,
 					 struct mk_dt_config *config,
 					 const char *device_name)
 {
-	unsigned int domain, bus, slot, func;
-	const char *pci_id_str;
-	int len;
+	u16 domain;
+	u8 bus, devfn;
+	int ret;
 
-	pci_id_str = fdt_getprop(source_fdt, dev_node, "pci-id", &len);
-	if (!pci_id_str) {
-		pr_err("No pci-id property in device '%s'\n", device_name);
-		return -EINVAL;
-	}
-
-	if (sscanf(pci_id_str, "%x:%x:%x.%x", &domain, &bus, &slot, &func) != 4) {
-		pr_err("Invalid pci-id format: '%s' (expected domain:bus:slot.func)\n",
-		       pci_id_str);
-		return -EINVAL;
-	}
+	ret = mk_dt_parse_pci_id(source_fdt, dev_node, &domain, &bus, &devfn);
+	if (ret)
+		return ret;
 
 	return mk_dt_add_pci_device(source_fdt, dev_node, config, device_name,
-				    domain, bus, slot, func);
+				    domain, bus, PCI_SLOT(devfn),
+				    PCI_FUNC(devfn));
 }
 
 /*
