@@ -592,108 +592,13 @@ static int mk_overlay_parse_pci_id(const void *fdt, int item_node,
 	return 0;
 }
 
-/**
- * mk_overlay_op_memory_add - Apply or undo a memory-add operation
- * @undo: Send the inverse operation instead of the operation itself
- *
- * A pool item requests a size, since the pool picks the base; an
- * instance item names the range explicitly.
- */
-static int mk_overlay_op_memory_add(struct mk_overlay_tx *tx, const void *fdt,
-				    int op_node,
-				    const struct mk_overlay_target *target,
-				    bool undo)
-{
-	const char *verb = undo ? "Rollback" : "Overlay";
-	int item_node, ret;
-
-	ret = mk_overlay_check_resource_target(tx, target, "memory-add");
-	if (ret)
-		return ret;
-
-	fdt_for_each_subnode(item_node, fdt, op_node) {
-		const char *name = fdt_get_name(fdt, item_node, NULL);
-		u64 base, size;
-		int node, len;
-
-		if (!name || strncmp(name, "memory@", 7))
-			continue;
-
-		ret = mk_overlay_parse_numa(fdt, item_node, name, &node);
-		if (ret)
-			return ret;
-
-		if (target->kind == MK_OVERLAY_TARGET_POOL) {
-			if (fdt_getprop(fdt, item_node, "reg", &len)) {
-				pr_err("Overlay tx%d: %s adds pool memory by size, not by reg\n",
-				       tx->id, name);
-				return -EINVAL;
-			}
-
-			ret = mk_overlay_parse_mem_size(fdt, item_node, name,
-							&size);
-			if (ret)
-				return ret;
-
-			/*
-			 * The pool chose the base at grow time and the
-			 * overlay never recorded it, so the chunk cannot
-			 * be identified for a shrink.
-			 */
-			if (undo) {
-				pr_warn("Rollback tx%d: cannot release the %llu MB the pool grew by\n",
-					tx->id, size >> 20);
-				continue;
-			}
-
-			pr_info("Overlay tx%d: +memory %llu MB numa=%d -> %s\n",
-				tx->id, size >> 20, node, target->path);
-
-			ret = mk_pool_mem_grow(size, node, NULL);
-			if (ret) {
-				pr_err("Failed to grow the pool by %llu MB: %d\n",
-				       size >> 20, ret);
-				return ret;
-			}
-			continue;
-		}
-
-		ret = mk_overlay_parse_mem_reg(fdt, item_node, name, &base,
-					       &size);
-		if (ret)
-			return ret;
-
-		pr_info("%s tx%d: %cmemory 0x%llx-0x%llx (%llu MB) numa=%d %s %s\n",
-			verb, tx->id, undo ? '-' : '+', base, base + size - 1,
-			size >> 20, node, undo ? "from" : "->",
-			target->instance->name);
-
-		if (undo)
-			ret = mk_send_mem_remove(target->instance->id,
-						 base >> PAGE_SHIFT,
-						 size >> PAGE_SHIFT);
-		else
-			ret = mk_send_mem_add(target->instance->id,
-					      base >> PAGE_SHIFT,
-					      size >> PAGE_SHIFT, (u32)node,
-					      mk_overlay_parse_u32(fdt, item_node,
-								   "mem-type"));
-		if (ret < 0) {
-			pr_err("Failed to send memory IPI: %d\n", ret);
-			return ret;
-		}
-	}
-
-	return 0;
-}
-
 /*
  * Take one chunk out of the pool. The pool park area is pool memory, so
  * the chunk holding it only comes out once every pool CPU is home, and
  * whatever memory the pool has left has to host the area again: nothing
  * else would rebuild it until the pool next grows.
  */
-static int mk_overlay_pool_mem_remove(struct mk_overlay_tx *tx, u64 base,
+static int mk_overlay_pool_take_chunk(struct mk_overlay_tx *tx, u64 base,
 				      u64 size)
 {
 	int ret;
@@ -736,19 +641,95 @@ static int mk_overlay_pool_mem_remove(struct mk_overlay_tx *tx, u64 base,
 	return ret;
 }
 
+/* The pool picks the base of the memory it grows by, so an item gives a size */
+static int mk_overlay_pool_memory_add(struct mk_overlay_tx *tx, const void *fdt,
+				      int item_node, const char *name, int node,
+				      bool undo)
+{
+	u64 size;
+	int ret;
+
+	if (fdt_getprop(fdt, item_node, "reg", NULL)) {
+		pr_err("Overlay tx%d: %s adds pool memory by size, not by reg\n",
+		       tx->id, name);
+		return -EINVAL;
+	}
+
+	ret = mk_overlay_parse_mem_size(fdt, item_node, name, &size);
+	if (ret)
+		return ret;
+
+	/*
+	 * The pool chose the base at grow time and the overlay never
+	 * recorded it, so the chunk cannot be identified for a shrink.
+	 */
+	if (undo) {
+		pr_warn("Rollback tx%d: cannot release the %llu MB the pool grew by\n",
+			tx->id, size >> 20);
+		return 0;
+	}
+
+	pr_info("Overlay tx%d: +memory %llu MB numa=%d -> %s\n",
+		tx->id, size >> 20, node, MK_OVERLAY_POOL_PATH);
+
+	ret = mk_pool_mem_grow(size, node, NULL);
+	if (ret)
+		pr_err("Failed to grow the pool by %llu MB: %d\n", size >> 20,
+		       ret);
+	return ret;
+}
+
+static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
+					 const void *fdt, int item_node,
+					 const char *name, int node, bool undo)
+{
+	u64 base, size;
+	int ret;
+
+	ret = mk_overlay_parse_mem_reg(fdt, item_node, name, &base, &size);
+	if (ret)
+		return ret;
+
+	if (!undo) {
+		pr_info("Overlay tx%d: -memory 0x%llx-0x%llx (%llu MB) from %s\n",
+			tx->id, base, base + size - 1, size >> 20,
+			MK_OVERLAY_POOL_PATH);
+		return mk_overlay_pool_take_chunk(tx, base, size);
+	}
+
+	/*
+	 * Only the capacity can be restored: the kernel has since handed
+	 * the old range back to the buddy allocator. A pool park area torn
+	 * down with the chunk is rebuilt inside the new one by the grow
+	 * itself.
+	 */
+	pr_info("Rollback tx%d: regrowing the pool by %llu MB\n", tx->id,
+		size >> 20);
+	ret = mk_pool_mem_grow(size, node, NULL);
+	if (ret)
+		pr_err("Failed to resize the pool: %d\n", ret);
+	return ret;
+}
+
 /**
- * mk_overlay_op_memory_remove - Apply or undo a memory-remove operation
- * @undo: Send the inverse operation instead of the operation itself
+ * mk_overlay_op_memory - Move the memory listed under a memory-* node
+ * @add: True for memory-add, false for memory-remove
+ * @undo: True while rolling the transaction back, which inverts the move
+ *
+ * An instance item names its range. The pool is asked by size when it
+ * grows and by range when it shrinks, so its two directions share nothing.
  */
-static int mk_overlay_op_memory_remove(struct mk_overlay_tx *tx, const void *fdt,
-				       int op_node,
-				       const struct mk_overlay_target *target,
-				       bool undo)
+static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
+				int op_node,
+				const struct mk_overlay_target *target,
+				bool add, bool undo)
 {
 	const char *verb = undo ? "Rollback" : "Overlay";
+	bool give = add != undo;
 	int item_node, ret;
 
-	ret = mk_overlay_check_resource_target(tx, target, "memory-remove");
+	ret = mk_overlay_check_resource_target(tx, target, add ? "memory-add" :
+								  "memory-remove");
 	if (ret)
 		return ret;
 
@@ -760,51 +741,34 @@ static int mk_overlay_op_memory_remove(struct mk_overlay_tx *tx, const void *fdt
 		if (!name || strncmp(name, "memory@", 7))
 			continue;
 
-		ret = mk_overlay_parse_mem_reg(fdt, item_node, name, &base,
-					       &size);
-		if (ret)
-			return ret;
-
 		ret = mk_overlay_parse_numa(fdt, item_node, name, &node);
 		if (ret)
 			return ret;
 
 		if (target->kind == MK_OVERLAY_TARGET_POOL) {
-			if (undo) {
-				/*
-				 * Only the capacity can be restored: the
-				 * kernel has since handed the old range
-				 * back to the buddy allocator. A pool park
-				 * area torn down below is rebuilt inside
-				 * the new chunk by the grow itself.
-				 */
-				pr_info("Rollback tx%d: regrowing the pool by %llu MB\n",
-					tx->id, size >> 20);
-				ret = mk_pool_mem_grow(size, node, NULL);
-				if (ret) {
-					pr_err("Failed to resize the pool: %d\n",
-					       ret);
-					return ret;
-				}
-				continue;
-			}
-
-			pr_info("Overlay tx%d: -memory 0x%llx-0x%llx (%llu MB) from %s\n",
-				tx->id, base, base + size - 1, size >> 20,
-				target->path);
-
-			ret = mk_overlay_pool_mem_remove(tx, base, size);
+			if (add)
+				ret = mk_overlay_pool_memory_add(tx, fdt, item_node,
+								 name, node, undo);
+			else
+				ret = mk_overlay_pool_memory_remove(tx, fdt,
+								    item_node, name,
+								    node, undo);
 			if (ret)
 				return ret;
 			continue;
 		}
 
-		pr_info("%s tx%d: %cmemory 0x%llx-0x%llx (%llu MB) %s %s\n",
-			verb, tx->id, undo ? '+' : '-', base, base + size - 1,
-			size >> 20, undo ? "->" : "from",
+		ret = mk_overlay_parse_mem_reg(fdt, item_node, name, &base,
+					       &size);
+		if (ret)
+			return ret;
+
+		pr_info("%s tx%d: %cmemory 0x%llx-0x%llx (%llu MB) numa=%d %s %s\n",
+			verb, tx->id, give ? '+' : '-', base, base + size - 1,
+			size >> 20, node, give ? "->" : "from",
 			target->instance->name);
 
-		if (undo)
+		if (give)
 			ret = mk_send_mem_add(target->instance->id,
 					      base >> PAGE_SHIFT,
 					      size >> PAGE_SHIFT, (u32)node,
@@ -1096,13 +1060,48 @@ static int mk_overlay_op_instance_create(struct mk_overlay_tx *tx,
 	return 0;
 }
 
+/*
+ * Destroy the instance an instance-remove names, or the one an
+ * instance-create made when that is undone. An undo finds nothing to do if
+ * the instance is already gone.
+ */
+static int mk_overlay_destroy_instance(struct mk_overlay_tx *tx,
+				       const char *instance_name, bool undo)
+{
+	const char *verb = undo ? "Rollback" : "Overlay";
+	struct mk_instance *instance;
+	int ret;
+
+	guard(mutex)(&mk_instance_mutex);
+
+	instance = mk_instance_find_by_name(instance_name);
+	if (!instance) {
+		if (undo) {
+			pr_warn("Rollback tx%d: instance '%s' is already gone\n",
+				tx->id, instance_name);
+			return 0;
+		}
+		pr_err("Overlay tx%d: instance '%s' not found\n", tx->id,
+		       instance_name);
+		return -ENOENT;
+	}
+
+	pr_info("%s tx%d: Removing instance '%s' (ID: %d)\n", verb, tx->id,
+		instance_name, instance->id);
+
+	ret = mk_instance_destroy(instance);
+	if (ret < 0)
+		pr_err("%s tx%d: Failed to remove instance '%s': %d\n", verb,
+		       tx->id, instance_name, ret);
+	return ret;
+}
+
 static int mk_overlay_op_instance_remove(struct mk_overlay_tx *tx,
 					 const void *fdt, int op_node,
 					 const struct mk_overlay_target *target,
 					 bool undo)
 {
 	const char *instance_name;
-	struct mk_instance *instance;
 	int ret;
 
 	ret = mk_overlay_check_namespace_target(tx, target, "instance-remove");
@@ -1125,30 +1124,7 @@ static int mk_overlay_op_instance_remove(struct mk_overlay_tx *tx,
 		return 0;
 	}
 
-	mutex_lock(&mk_instance_mutex);
-	instance = mk_instance_find_by_name(instance_name);
-	if (!instance) {
-		mutex_unlock(&mk_instance_mutex);
-		pr_err("Overlay tx%d: instance '%s' not found\n",
-		       tx->id, instance_name);
-		return -ENOENT;
-	}
-
-	pr_info("Overlay tx%d: Removing instance '%s' (ID: %d)\n",
-		tx->id, instance_name, instance->id);
-
-	ret = mk_instance_destroy(instance);
-	mutex_unlock(&mk_instance_mutex);
-
-	if (ret < 0) {
-		pr_err("Overlay tx%d: Failed to remove instance '%s': %d\n",
-		       tx->id, instance_name, ret);
-		return ret;
-	}
-
-	pr_info("Overlay tx%d: Instance '%s' removed successfully\n",
-		tx->id, instance_name);
-	return 0;
+	return mk_overlay_destroy_instance(tx, instance_name, false);
 }
 
 /* Undo of instance-create: destroy what the transaction created */
@@ -1157,7 +1133,6 @@ static int mk_overlay_undo_instance_create(struct mk_overlay_tx *tx,
 					   const struct mk_overlay_target *target)
 {
 	const char *instance_name;
-	struct mk_instance *instance;
 	int ret;
 
 	ret = mk_overlay_check_namespace_target(tx, target, "instance-create");
@@ -1169,25 +1144,7 @@ static int mk_overlay_undo_instance_create(struct mk_overlay_tx *tx,
 	if (!instance_name)
 		return -EINVAL;
 
-	mutex_lock(&mk_instance_mutex);
-	instance = mk_instance_find_by_name(instance_name);
-	if (!instance) {
-		mutex_unlock(&mk_instance_mutex);
-		pr_warn("Rollback tx%d: instance '%s' is already gone\n",
-			tx->id, instance_name);
-		return 0;
-	}
-
-	pr_info("Rollback tx%d: Removing instance '%s' (ID: %d)\n",
-		tx->id, instance_name, instance->id);
-	ret = mk_instance_destroy(instance);
-	mutex_unlock(&mk_instance_mutex);
-
-	if (ret < 0)
-		pr_err("Rollback tx%d: Failed to destroy instance '%s': %d\n",
-		       tx->id, instance_name, ret);
-
-	return ret;
+	return mk_overlay_destroy_instance(tx, instance_name, true);
 }
 
 static int mk_overlay_fragment_overlay_node(struct mk_overlay_tx *tx,
@@ -1277,10 +1234,11 @@ static int mk_overlay_run_op(struct mk_overlay_tx *tx, const void *fdt,
 							       target);
 		return mk_overlay_op_instance_create(tx, fdt, op_node, target);
 	case MK_OVERLAY_OP_MEMORY_REMOVE:
-		return mk_overlay_op_memory_remove(tx, fdt, op_node, target,
-						   undo);
+		return mk_overlay_op_memory(tx, fdt, op_node, target, false,
+					    undo);
 	case MK_OVERLAY_OP_MEMORY_ADD:
-		return mk_overlay_op_memory_add(tx, fdt, op_node, target, undo);
+		return mk_overlay_op_memory(tx, fdt, op_node, target, true,
+					    undo);
 	case MK_OVERLAY_OP_CPU_REMOVE:
 		return mk_overlay_op_cpu(tx, fdt, op_node, target, undo, undo);
 	case MK_OVERLAY_OP_CPU_ADD:
