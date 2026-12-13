@@ -33,6 +33,14 @@ struct mk_baseline_mem_req {
 	bool claim;
 };
 
+/* What a baseline asks for, parsed and checked before any of it is moved */
+struct mk_baseline {
+	struct mk_cpu_set *cpus;
+	struct mk_baseline_mem_req *mem;
+	int nr_mem;
+	struct list_head pci_devices;
+};
+
 /*
  * The pool this kernel manages. The baseline creates it, so it exists
  * exactly in a kernel acting as a parent; it stays NULL until a
@@ -47,7 +55,6 @@ static int mk_baseline_parse_cpus(const void *fdt, int resources_node,
 {
 	const fdt64_t *prop;
 	int len, i, cpu_count;
-	char buf[256];
 
 	/* None is a pool of memory, and of the CPUs this kernel never booted */
 	prop = fdt_getprop(fdt, resources_node, "cpus", &len);
@@ -69,9 +76,6 @@ static int mk_baseline_parse_cpus(const void *fdt, int resources_node,
 		if (ret)
 			return ret;
 	}
-
-	mk_cpu_set_format(buf, sizeof(buf), requested);
-	pr_info("Baseline CPU pool: %d CPUs requested: %s\n", cpu_count, buf);
 
 	return 0;
 }
@@ -157,28 +161,23 @@ static void mk_baseline_free_pci_list(struct list_head *pci_list)
 	}
 }
 
-static void mk_baseline_clear_resources(struct mk_instance *instance)
+/* What a baseline that failed part of the way may have left on this kernel */
+static void mk_baseline_clear_resources(void)
 {
-	struct mk_pci_device *pci_dev, *pci_tmp;
 	struct mk_platform_device *plat_dev, *plat_tmp;
 
-	if (!instance)
-		return;
+	mk_instance_free_memory(mk_self);
 
-	mk_instance_free_memory(instance);
-	list_for_each_entry_safe(pci_dev, pci_tmp, &instance->pci_devices, list) {
-		list_del(&pci_dev->list);
-		kfree(pci_dev);
-	}
-	instance->pci_device_count = 0;
-	instance->pci_devices_valid = false;
+	mk_baseline_free_pci_list(&mk_self->pci_devices);
+	mk_self->pci_device_count = 0;
+	mk_self->pci_devices_valid = false;
 
-	list_for_each_entry_safe(plat_dev, plat_tmp, &instance->platform_devices, list) {
+	list_for_each_entry_safe(plat_dev, plat_tmp, &mk_self->platform_devices, list) {
 		list_del(&plat_dev->list);
 		kfree(plat_dev);
 	}
-	instance->platform_device_count = 0;
-	instance->platform_devices_valid = false;
+	mk_self->platform_device_count = 0;
+	mk_self->platform_devices_valid = false;
 }
 
 /* CPUs this kernel gave up; the ones it never booted are always there */
@@ -202,7 +201,6 @@ static int mk_baseline_validate_cpus(const struct mk_cpu_set *requested)
 	mk_phys_cpu_t phys_cpu_id;
 	unsigned int i;
 	int logical_cpu;
-	int validated = 0;
 
 	mk_cpu_set_for_each(i, phys_cpu_id, requested) {
 		logical_cpu = arch_cpu_from_physical_id(phys_cpu_id);
@@ -223,142 +221,114 @@ static int mk_baseline_validate_cpus(const struct mk_cpu_set *requested)
 			       phys_cpu_id);
 			return -EINVAL;
 		}
-
-		validated++;
 	}
-
-	pr_info("Baseline CPUs validated: %d CPUs available for multikernel pool\n",
-		validated);
 
 	return 0;
 }
 
-static int mk_baseline_parse_devices(const void *fdt, int resources_node,
-				     struct mk_instance *instance,
-				     struct list_head *pci_list)
+static int mk_baseline_parse_pci_device(const void *fdt, int dev_node,
+					const char *dev_name,
+					struct list_head *pci_list)
 {
-	int devices_node, dev_node;
-	const char *dev_name, *device_type, *label;
-	int pci_count = 0;
-	int len;
+	const fdt32_t *vendor_prop, *device_prop;
+	struct mk_pci_device *pci_dev;
+	const char *label;
+	u16 domain;
+	u8 bus, devfn;
+	int len, ret;
 
-	devices_node = fdt_subnode_offset(fdt, resources_node, "devices");
-	if (devices_node < 0) {
-		pr_debug("No 'devices' node in baseline /resources - skipping device parsing\n");
-		return 0;
+	ret = mk_dt_parse_pci_id(fdt, dev_node, &domain, &bus, &devfn);
+	if (ret)
+		return ret;
+
+	vendor_prop = fdt_getprop(fdt, dev_node, "vendor-id", &len);
+	if (!vendor_prop || len != 4) {
+		pr_err("PCI device '%s' missing or invalid vendor-id\n", dev_name);
+		return -EINVAL;
 	}
 
-	fdt_for_each_subnode(dev_node, fdt, devices_node) {
-		dev_name = fdt_get_name(fdt, dev_node, NULL);
-		if (!dev_name) {
-			pr_warn("Unnamed device node in baseline, skipping\n");
-			continue;
-		}
+	device_prop = fdt_getprop(fdt, dev_node, "device-id", &len);
+	if (!device_prop || len != 4) {
+		pr_err("PCI device '%s' missing or invalid device-id\n", dev_name);
+		return -EINVAL;
+	}
 
-		device_type = fdt_getprop(fdt, dev_node, "device-type", &len);
+	label = fdt_getprop(fdt, dev_node, "label", &len);
+	if (label && strnlen(label, len) >= sizeof(pci_dev->label)) {
+		pr_err("PCI device '%s' label is longer than %zu characters\n",
+		       dev_name, sizeof(pci_dev->label) - 1);
+		return -EINVAL;
+	}
+
+	pci_dev = kzalloc_obj(*pci_dev, GFP_KERNEL);
+	if (!pci_dev)
+		return -ENOMEM;
+
+	if (label)
+		strscpy(pci_dev->label, label, sizeof(pci_dev->label));
+	pci_dev->vendor = (u16)fdt32_to_cpu(*vendor_prop);
+	pci_dev->device = (u16)fdt32_to_cpu(*device_prop);
+	pci_dev->domain = domain;
+	pci_dev->bus = bus;
+	pci_dev->slot = PCI_SLOT(devfn);
+	pci_dev->func = PCI_FUNC(devfn);
+
+	list_add_tail(&pci_dev->list, pci_list);
+	return 0;
+}
+
+static int mk_baseline_parse_platform_device(const void *fdt, int dev_node,
+					     const char *dev_name)
+{
+	struct mk_platform_device *plat_dev;
+	const char *device_name;
+
+	plat_dev = kzalloc_obj(*plat_dev, GFP_KERNEL);
+	if (!plat_dev)
+		return -ENOMEM;
+
+	device_name = fdt_getprop(fdt, dev_node, "device-name", NULL);
+	strscpy(plat_dev->name, device_name ?: dev_name, sizeof(plat_dev->name));
+
+	list_add_tail(&plat_dev->list, &mk_self->platform_devices);
+	mk_self->platform_device_count++;
+	mk_self->platform_devices_valid = true;
+	return 0;
+}
+
+static int mk_baseline_parse_devices(const void *fdt, int resources_node,
+				     struct list_head *pci_list)
+{
+	int devices_node, dev_node, ret;
+
+	devices_node = fdt_subnode_offset(fdt, resources_node, "devices");
+	if (devices_node < 0)
+		return 0;
+
+	fdt_for_each_subnode(dev_node, fdt, devices_node) {
+		const char *dev_name = fdt_get_name(fdt, dev_node, NULL);
+		const char *device_type;
+
+		device_type = fdt_getprop(fdt, dev_node, "device-type", NULL);
 		if (!device_type) {
 			pr_warn("Device '%s' has no device-type property, skipping\n",
 				dev_name);
 			continue;
 		}
 
-		if (strcmp(device_type, "pci") == 0) {
-			struct mk_pci_device *pci_dev;
-			const char *pci_id_str;
-			const fdt32_t *vendor_prop, *device_prop;
-			unsigned int domain, bus, slot, func;
-
-			pci_id_str = fdt_getprop(fdt, dev_node, "pci-id", &len);
-			if (!pci_id_str) {
-				pr_err("PCI device '%s' missing pci-id property\n",
-				       dev_name);
-				return -EINVAL;
-			}
-
-			if (sscanf(pci_id_str, "%x:%x:%x.%x", &domain, &bus, &slot, &func) != 4) {
-				pr_err("Invalid pci-id format '%s' for device '%s'\n",
-				       pci_id_str, dev_name);
-				return -EINVAL;
-			}
-
-			vendor_prop = fdt_getprop(fdt, dev_node, "vendor-id", &len);
-			if (!vendor_prop || len != 4) {
-				pr_err("PCI device '%s' missing or invalid vendor-id\n",
-				       dev_name);
-				return -EINVAL;
-			}
-
-			device_prop = fdt_getprop(fdt, dev_node, "device-id", &len);
-			if (!device_prop || len != 4) {
-				pr_err("PCI device '%s' missing or invalid device-id\n",
-				       dev_name);
-				return -EINVAL;
-			}
-
-			label = fdt_getprop(fdt, dev_node, "label", &len);
-			if (label && strnlen(label, len) >= sizeof(pci_dev->label)) {
-				pr_err("PCI device '%s' label is longer than %zu characters\n",
-				       dev_name, sizeof(pci_dev->label) - 1);
-				return -EINVAL;
-			}
-
-			pci_dev = kzalloc_obj(*pci_dev, GFP_KERNEL);
-			if (!pci_dev) {
-				pr_err("Failed to allocate memory for PCI device\n");
-				return -ENOMEM;
-			}
-
-			if (label)
-				strscpy(pci_dev->label, label, sizeof(pci_dev->label));
-			pci_dev->vendor = (u16)fdt32_to_cpu(*vendor_prop);
-			pci_dev->device = (u16)fdt32_to_cpu(*device_prop);
-			pci_dev->domain = (u16)domain;
-			pci_dev->bus = (u8)bus;
-			pci_dev->slot = (u8)slot;
-			pci_dev->func = (u8)func;
-
-			list_add_tail(&pci_dev->list, pci_list);
-			pci_count++;
-
-			pr_debug("Baseline device pool: requested PCI device '%s' %04x:%04x@%04x:%02x:%02x.%x\n",
-				 dev_name, pci_dev->vendor, pci_dev->device,
-				 pci_dev->domain, pci_dev->bus, pci_dev->slot,
-				 pci_dev->func);
-		} else if (strcmp(device_type, "platform") == 0) {
-			struct mk_platform_device *plat_dev;
-			const char *device_name_str;
-
-			plat_dev = kzalloc_obj(*plat_dev, GFP_KERNEL);
-			if (!plat_dev) {
-				pr_err("Failed to allocate memory for platform device\n");
-				return -ENOMEM;
-			}
-
-			strscpy(plat_dev->name, dev_name, sizeof(plat_dev->name));
-
-			device_name_str = fdt_getprop(fdt, dev_node, "device-name", &len);
-			if (device_name_str)
-				strscpy(plat_dev->name, device_name_str,
-					sizeof(plat_dev->name));
-
-			list_add_tail(&plat_dev->list, &instance->platform_devices);
-			instance->platform_device_count++;
-
-			pr_debug("Baseline device pool: added platform device '%s'\n",
-				 plat_dev->name);
+		if (!strcmp(device_type, "pci")) {
+			ret = mk_baseline_parse_pci_device(fdt, dev_node, dev_name,
+							   pci_list);
+		} else if (!strcmp(device_type, "platform")) {
+			ret = mk_baseline_parse_platform_device(fdt, dev_node,
+								dev_name);
 		} else {
 			pr_warn("Unknown device-type '%s' for device '%s', skipping\n",
 				device_type, dev_name);
+			continue;
 		}
-	}
-
-	if (pci_count > 0)
-		pr_info("Baseline device pool: %d PCI devices requested\n", pci_count);
-
-	if (instance->platform_device_count > 0) {
-		instance->platform_devices_valid = true;
-		pr_info("Baseline device pool: %d platform devices specified\n",
-			instance->platform_device_count);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -389,10 +359,7 @@ static int mk_baseline_initialize_cpus(const struct mk_cpu_set *requested)
 {
 	mk_phys_cpu_t phys_cpu_id;
 	unsigned int i;
-	int ret, failed = 0, moved = 0;
-
-	pr_info("Moving %u CPUs into the multikernel pool\n",
-		mk_cpu_set_count(requested));
+	int ret, failed = 0;
 
 	mk_cpu_set_for_each(i, phys_cpu_id, requested) {
 		ret = mk_pool_cpu_add(phys_cpu_id);
@@ -400,21 +367,10 @@ static int mk_baseline_initialize_cpus(const struct mk_cpu_set *requested)
 			pr_err("Failed to move CPU %llu into the pool: %d\n",
 			       phys_cpu_id, ret);
 			failed++;
-			continue;
 		}
-
-		moved++;
 	}
 
-	if (failed > 0) {
-		pr_err("Failed to move %d CPUs - baseline initialization incomplete\n",
-		       failed);
-		return -EBUSY;
-	}
-
-	pr_info("Moved %d CPUs into the multikernel pool\n", moved);
-
-	return 0;
+	return failed ? -EBUSY : 0;
 }
 
 /* In the pool's free set, or lent to an instance */
@@ -464,60 +420,133 @@ static void mk_baseline_discover_cpus(void)
 	mk_cpu_set_free(found);
 }
 
-static int mk_baseline_initialize_devices(struct list_head *pci_list)
+/* A device that stays behind does not fail the baseline */
+static void mk_baseline_initialize_devices(struct list_head *pci_list)
 {
 	struct mk_pci_device *pci_dev;
-	int ret, failed = 0, moved = 0;
-
-	if (list_empty(pci_list)) {
-		pr_debug("No PCI devices in baseline to move into the pool\n");
-		return 0;
-	}
+	int ret;
 
 	list_for_each_entry(pci_dev, pci_list, list) {
 		ret = mk_pool_device_add(pci_dev->domain, pci_dev->bus,
 					 PCI_DEVFN(pci_dev->slot, pci_dev->func),
 					 pci_dev->label);
-		if (ret) {
+		if (ret)
 			pr_warn("PCI device %04x:%04x@%04x:%02x:%02x.%x not moved into the pool: %d\n",
 				pci_dev->vendor, pci_dev->device, pci_dev->domain,
 				pci_dev->bus, pci_dev->slot, pci_dev->func, ret);
-			failed++;
-			continue;
-		}
-
-		moved++;
 	}
+}
 
-	if (failed > 0)
-		pr_warn("Failed to move %d PCI devices into the pool\n", failed);
+static int mk_baseline_alloc(struct mk_baseline *baseline)
+{
+	INIT_LIST_HEAD(&baseline->pci_devices);
+	baseline->nr_mem = 0;
+	baseline->mem = kcalloc(MK_BASELINE_MAX_MEM_REQS, sizeof(*baseline->mem),
+				GFP_KERNEL);
+	baseline->cpus = mk_cpu_set_alloc();
+	if (baseline->mem && baseline->cpus)
+		return 0;
 
-	pr_info("Moved %d PCI devices into the multikernel pool\n", moved);
+	mk_cpu_set_free(baseline->cpus);
+	kfree(baseline->mem);
+	return -ENOMEM;
+}
 
+static void mk_baseline_free(struct mk_baseline *baseline)
+{
+	mk_baseline_free_pci_list(&baseline->pci_devices);
+	mk_cpu_set_free(baseline->cpus);
+	kfree(baseline->mem);
+}
+
+/* Nothing of this kernel moves until the whole request has been read */
+static int mk_baseline_parse(const void *fdt, int resources_node,
+			     struct mk_baseline *baseline)
+{
+	int ret;
+
+	ret = mk_baseline_parse_cpus(fdt, resources_node, baseline->cpus);
+	if (ret)
+		return ret;
+
+	ret = mk_baseline_parse_memory(fdt, resources_node, baseline->mem,
+				       MK_BASELINE_MAX_MEM_REQS);
+	if (ret < 0)
+		return ret;
+	baseline->nr_mem = ret;
+
+	ret = mk_baseline_parse_devices(fdt, resources_node,
+					&baseline->pci_devices);
+	if (ret)
+		return ret;
+
+	return mk_baseline_validate_cpus(baseline->cpus);
+}
+
+/*
+ * The move primitives only track a resource in the pool once the pool
+ * exists, so it has to be there before the first move.
+ */
+static int mk_baseline_create_pool(void)
+{
+	struct mk_pool *pool;
+
+	if (mk_pool)
+		return 0;
+
+	pool = kzalloc_obj(*pool, GFP_KERNEL);
+	if (!pool)
+		return -ENOMEM;
+
+	pool->cpus = mk_cpu_set_alloc();
+	if (!pool->cpus) {
+		kfree(pool);
+		return -ENOMEM;
+	}
+	INIT_LIST_HEAD(&pool->chunks);
+	mutex_init(&pool->mem_lock);
+	mk_pool = pool;
 	return 0;
 }
 
-int mk_baseline_validate_and_initialize(const void *fdt, size_t fdt_size)
+/* Memory first: the CPUs that join the pool park in it */
+static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 {
-	struct mk_baseline_mem_req *reqs;
-	struct mk_cpu_set *requested;
-	LIST_HEAD(pci_list);
-	int resources_node, nr_reqs;
 	int ret;
 
-	if (!fdt || fdt_size == 0) {
-		pr_err("Invalid baseline DTB parameters\n");
-		return -EINVAL;
+	ret = mk_baseline_create_pool();
+	if (ret)
+		return ret;
+
+	ret = mk_baseline_grow_pool(baseline->mem, baseline->nr_mem);
+	if (ret)
+		return ret;
+
+	ret = mk_arch_pool_park_setup();
+	if (ret) {
+		pr_err("Baseline pool park setup failed: %d\n", ret);
+		return ret;
 	}
+
+	ret = mk_baseline_initialize_cpus(baseline->cpus);
+	if (ret)
+		return ret;
+
+	mk_baseline_discover_cpus();
+	mk_baseline_initialize_devices(&baseline->pci_devices);
+	return 0;
+}
+
+/* The caller has checked the header of @fdt against the size it was given */
+int mk_baseline_apply(const void *fdt)
+{
+	struct mk_baseline baseline;
+	int resources_node;
+	int ret;
 
 	if (!mk_self) {
 		pr_err("mk_self not initialized\n");
 		return -EINVAL;
-	}
-
-	if (!mk_self->cpus) {
-		pr_err("mk_self CPUs bitmap not allocated\n");
-		return -ENOMEM;
 	}
 
 	if (!mk_pool_empty() || mk_baseline_pool_has_cpus() ||
@@ -526,116 +555,22 @@ int mk_baseline_validate_and_initialize(const void *fdt, size_t fdt_size)
 		return -EBUSY;
 	}
 
-	ret = fdt_check_header(fdt);
-	if (ret) {
-		pr_err("Invalid baseline DTB header: %d\n", ret);
-		return -EINVAL;
-	}
-
-	if (fdt_totalsize(fdt) != fdt_size) {
-		pr_err("Baseline DTB size mismatch: header=%u, provided=%zu\n",
-		       fdt_totalsize(fdt), fdt_size);
-		return -EINVAL;
-	}
-
 	resources_node = fdt_path_offset(fdt, "/resources");
 	if (resources_node < 0) {
 		pr_err("No /resources node found in baseline DTB\n");
 		return -EINVAL;
 	}
 
-	reqs = kcalloc(MK_BASELINE_MAX_MEM_REQS, sizeof(*reqs), GFP_KERNEL);
-	if (!reqs)
-		return -ENOMEM;
+	ret = mk_baseline_alloc(&baseline);
+	if (ret)
+		return ret;
 
-	requested = mk_cpu_set_alloc();
-	if (!requested) {
-		kfree(reqs);
-		return -ENOMEM;
-	}
+	mk_baseline_clear_resources();
 
-	mk_baseline_clear_resources(mk_self);
+	ret = mk_baseline_parse(fdt, resources_node, &baseline);
+	if (!ret)
+		ret = mk_baseline_fill_pool(&baseline);
 
-	ret = mk_baseline_parse_cpus(fdt, resources_node, requested);
-	if (ret) {
-		pr_err("Failed to parse baseline CPUs: %d\n", ret);
-		goto out;
-	}
-
-	nr_reqs = mk_baseline_parse_memory(fdt, resources_node, reqs,
-					   MK_BASELINE_MAX_MEM_REQS);
-	if (nr_reqs < 0) {
-		ret = nr_reqs;
-		goto out;
-	}
-
-	ret = mk_baseline_parse_devices(fdt, resources_node, mk_self,
-					&pci_list);
-	if (ret) {
-		pr_err("Failed to parse baseline devices: %d\n", ret);
-		goto out;
-	}
-
-	ret = mk_baseline_validate_cpus(requested);
-	if (ret) {
-		pr_err("Baseline CPU validation failed: %d\n", ret);
-		goto out;
-	}
-
-	/*
-	 * The move primitives only track a resource in the pool once the
-	 * pool exists, so it has to be there before the first move.
-	 */
-	if (!mk_pool) {
-		struct mk_pool *pool;
-
-		pool = kzalloc_obj(*pool, GFP_KERNEL);
-		if (!pool) {
-			ret = -ENOMEM;
-			goto out;
-		}
-		pool->cpus = mk_cpu_set_alloc();
-		if (!pool->cpus) {
-			kfree(pool);
-			ret = -ENOMEM;
-			goto out;
-		}
-		INIT_LIST_HEAD(&pool->chunks);
-		mutex_init(&pool->mem_lock);
-		mk_pool = pool;
-	}
-
-	ret = mk_baseline_grow_pool(reqs, nr_reqs);
-	if (ret) {
-		pr_err("Baseline pool allocation failed: %d\n", ret);
-		goto out;
-	}
-
-	ret = mk_arch_pool_park_setup();
-	if (ret) {
-		pr_err("Baseline pool park setup failed: %d\n", ret);
-		goto out;
-	}
-
-	ret = mk_baseline_initialize_cpus(requested);
-	if (ret) {
-		pr_err("Baseline CPU initialization failed: %d\n", ret);
-		goto out;
-	}
-
-	mk_baseline_discover_cpus();
-
-	ret = mk_baseline_initialize_devices(&pci_list);
-	if (ret) {
-		pr_err("Baseline device initialization failed: %d\n", ret);
-		goto out;
-	}
-
-	pr_info("Multikernel baseline initialized successfully\n");
-	ret = 0;
-out:
-	mk_baseline_free_pci_list(&pci_list);
-	mk_cpu_set_free(requested);
-	kfree(reqs);
+	mk_baseline_free(&baseline);
 	return ret;
 }

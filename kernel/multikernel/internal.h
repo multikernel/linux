@@ -87,7 +87,7 @@ int mk_root_add_pci_device(u16 domain, u8 bus, u8 devfn, const char *label);
 int mk_root_del_pci_device(u16 domain, u8 bus, u8 devfn);
 
 /* baseline.c */
-int mk_baseline_validate_and_initialize(const void *fdt, size_t fdt_size);
+int mk_baseline_apply(const void *fdt);
 
 /* of_devices.c: a spawn's devices are the nodes of its tree */
 #ifdef CONFIG_OF

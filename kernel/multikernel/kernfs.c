@@ -196,7 +196,7 @@ static ssize_t root_device_tree_write(struct kernfs_open_file *of, char *buf, si
 
 	/* Baseline and overlays both drive the pool moves; one at a time */
 	mutex_lock(&mk_overlay_mutex);
-	ret = mk_baseline_validate_and_initialize(fdt, count);
+	ret = mk_baseline_apply(fdt);
 	mutex_unlock(&mk_overlay_mutex);
 	if (ret) {
 		pr_err("Baseline validation and initialization failed: %d\n", ret);
