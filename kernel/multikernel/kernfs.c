@@ -252,7 +252,7 @@ int mk_create_instance_from_dtb(const char *name, int id, const void *fdt,
 		return -ENOMEM;
 
 	mk_dt_config_init(&config);
-	ret = mk_dt_parse_resources(fdt, resources_node, name, &config);
+	ret = mk_dt_parse_resources(fdt, resources_node, &config);
 	if (ret)
 		goto err_free;
 

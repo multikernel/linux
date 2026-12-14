@@ -106,6 +106,20 @@ bool mk_cpu_set_del(struct mk_cpu_set *set, mk_phys_cpu_t id)
 	return true;
 }
 
+int mk_cpu_set_add_all(struct mk_cpu_set *dst, const struct mk_cpu_set *src)
+{
+	mk_phys_cpu_t id;
+	unsigned int i;
+	int ret;
+
+	mk_cpu_set_for_each(i, id, src) {
+		ret = mk_cpu_set_add(dst, id);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 int mk_cpu_set_copy(struct mk_cpu_set *dst, const struct mk_cpu_set *src)
 {
 	unsigned int nr = mk_cpu_set_count(src);

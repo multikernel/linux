@@ -2,15 +2,13 @@
 /*
  * Copyright (C) 2025 Multikernel Technologies, Inc. All rights reserved
  *
- * Multikernel device tree support
- *
- * Provides device tree parsing and validation for multikernel instances.
- * Designed to be extensible for future enhancements like CPU affinity,
- * I/O resource allocation, NUMA topology, etc.
+ * Multikernel device tree support: reading the resources of an instance
+ * from a tree, and writing the tree of an instance from its record.
  */
 
+#define pr_fmt(fmt) "multikernel: " fmt
+
 #include <linux/kernel.h>
-#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/libfdt.h>
@@ -27,30 +25,17 @@
 
 #include "internal.h"
 
-/**
- * Configuration initialization and cleanup
- */
 void mk_dt_config_init(struct mk_dt_config *config)
 {
 	memset(config, 0, sizeof(*config));
-	config->version = MK_DT_CONFIG_CURRENT;
-	config->memory_size = 0;
 	config->numa_node = NUMA_NO_NODE;
+	INIT_LIST_HEAD(&config->pci_devices);
+	INIT_LIST_HEAD(&config->platform_devices);
+	INIT_LIST_HEAD(&config->virtio_devices);
 
 	config->cpus = mk_cpu_set_alloc();
 	if (!config->cpus)
-		pr_warn("Failed to allocate CPU set, CPU assignment disabled\n");
-
-	INIT_LIST_HEAD(&config->pci_devices);
-	config->pci_device_count = 0;
-	config->pci_devices_valid = true;
-
-	INIT_LIST_HEAD(&config->platform_devices);
-	config->platform_device_count = 0;
-	config->platform_devices_valid = true;
-
-	INIT_LIST_HEAD(&config->virtio_devices);
-	config->virtio_device_count = 0;
+		pr_warn("No memory for a CPU set, CPU assignment disabled\n");
 }
 
 void mk_dt_config_free(struct mk_dt_config *config)
@@ -59,233 +44,140 @@ void mk_dt_config_free(struct mk_dt_config *config)
 	struct mk_platform_device *plat_dev, *tmp_plat;
 	struct mk_virtio_dev *vdev, *tmp_vdev;
 
-	if (!config)
-		return;
-
 	list_for_each_entry_safe(vdev, tmp_vdev, &config->virtio_devices, list) {
 		list_del(&vdev->list);
 		kfree(vdev);
 	}
-	config->virtio_device_count = 0;
+	list_for_each_entry_safe(pci_dev, tmp_pci, &config->pci_devices, list) {
+		list_del(&pci_dev->list);
+		kfree(pci_dev);
+	}
+	list_for_each_entry_safe(plat_dev, tmp_plat, &config->platform_devices, list) {
+		list_del(&plat_dev->list);
+		kfree(plat_dev);
+	}
 
 	mk_cpu_set_free(config->cpus);
 	config->cpus = NULL;
-
-	/* Free PCI device list */
-	if (config->pci_devices_valid) {
-		list_for_each_entry_safe(pci_dev, tmp_pci, &config->pci_devices, list) {
-			list_del(&pci_dev->list);
-			kfree(pci_dev);
-		}
-		config->pci_device_count = 0;
-		config->pci_devices_valid = false;
-	}
-
-	/* Free platform device list */
-	if (config->platform_devices_valid) {
-		list_for_each_entry_safe(plat_dev, tmp_plat, &config->platform_devices, list) {
-			list_del(&plat_dev->list);
-			kfree(plat_dev);
-		}
-		config->platform_device_count = 0;
-		config->platform_devices_valid = false;
-	}
-
-	config->memory_size = 0;
 }
 
-/**
- * Function prototypes
- */
-static int mk_dt_parse_memory(const void *fdt, int chosen_node,
-			      struct mk_dt_config *config);
-static int mk_dt_parse_cpus(const void *fdt, int chosen_node,
-			    struct mk_dt_config *config);
-static int mk_dt_parse_numa(const void *fdt, int chosen_node,
-			    struct mk_dt_config *config);
-static int mk_dt_parse_devices(const void *fdt, int chosen_node,
-			       struct mk_dt_config *config);
-
-/**
- * Memory region parsing
- */
-static int mk_dt_parse_memory(const void *fdt, int chosen_node,
+static int mk_dt_parse_memory(const void *fdt, int node,
 			      struct mk_dt_config *config)
 {
-	const fdt32_t *prop;
+	const fdt64_t *prop;
+	u64 size;
 	int len;
-	size_t total_size = 0;
 
-	/* Look for memory-bytes property */
-	prop = fdt_getprop(fdt, chosen_node, MK_DT_RESOURCE_MEMORY, &len);
-	if (!prop) {
-		pr_debug("No %s property found\n", MK_DT_RESOURCE_MEMORY);
-		return 0; /* Not an error - property is optional */
-	}
+	prop = fdt_getprop(fdt, node, MK_DT_RESOURCE_MEMORY, &len);
+	if (!prop)
+		return 0;
 
-	if (len != 8) {
-		pr_err("Invalid %s property length: %d (must be 8 bytes for u64 size)\n",
+	if (len != sizeof(*prop)) {
+		pr_err("%s is %d bytes, not a 64-bit size\n",
 		       MK_DT_RESOURCE_MEMORY, len);
 		return -EINVAL;
 	}
 
-	total_size = fdt64_to_cpu(*(const fdt64_t *)prop);
-	if (total_size == 0) {
-		pr_err("Invalid memory size 0 in %s\n", MK_DT_RESOURCE_MEMORY);
+	size = fdt64_to_cpu(*prop);
+	if (!size || !PAGE_ALIGNED(size)) {
+		pr_err("%s of 0x%llx is not a number of pages\n",
+		       MK_DT_RESOURCE_MEMORY, size);
 		return -EINVAL;
 	}
 
-	/* Validate size alignment */
-	if (total_size & (PAGE_SIZE - 1)) {
-		pr_err("Memory size 0x%zx not page-aligned\n", total_size);
-		return -EINVAL;
-	}
-
-	config->memory_size = total_size;
-	pr_info("Successfully parsed memory size: %zu bytes (%zu MB)\n",
-		total_size, total_size >> 20);
+	config->memory_size = size;
 	return 0;
 }
 
-/**
- * NUMA node parsing
- *
- * The instance grant comes from a single node pool, so of the nodes listed
- * only the first one selects where the memory is taken from.
- */
-static int mk_dt_parse_numa(const void *fdt, int chosen_node,
+static int mk_dt_parse_numa(const void *fdt, int node,
 			    struct mk_dt_config *config)
 {
 	const fdt32_t *prop;
-	u32 node;
+	u32 nid;
 	int len;
 
-	prop = fdt_getprop(fdt, chosen_node, MK_DT_RESOURCE_NUMA, &len);
-	if (!prop) {
-		pr_debug("No %s property found\n", MK_DT_RESOURCE_NUMA);
-		return 0; /* Not an error - property is optional */
-	}
+	prop = fdt_getprop(fdt, node, MK_DT_RESOURCE_NUMA, &len);
+	if (!prop)
+		return 0;
 
-	if (len < (int)sizeof(fdt32_t) || len % sizeof(fdt32_t) != 0) {
-		pr_err("Invalid %s property length: %d (must be an array of 32-bit node IDs)\n",
+	if (len < (int)sizeof(*prop) || len % sizeof(*prop)) {
+		pr_err("%s is %d bytes, not a list of 32-bit node IDs\n",
 		       MK_DT_RESOURCE_NUMA, len);
 		return -EINVAL;
 	}
 
-	node = fdt32_to_cpu(prop[0]);
-	if (node >= MAX_NUMNODES) {
-		pr_err("Invalid NUMA node %u in %s\n", node, MK_DT_RESOURCE_NUMA);
+	nid = fdt32_to_cpu(prop[0]);
+	if (nid >= MAX_NUMNODES) {
+		pr_err("NUMA node %u in %s is out of range\n", nid,
+		       MK_DT_RESOURCE_NUMA);
 		return -EINVAL;
 	}
 
-	config->numa_node = node;
-	pr_debug("Successfully parsed NUMA node: %d\n", config->numa_node);
+	config->numa_node = nid;
 	return 0;
 }
 
-/**
- * CPU resource parsing
- */
-static int mk_dt_parse_cpus(const void *fdt, int chosen_node,
+static int mk_dt_parse_cpus(const void *fdt, int node,
 			    struct mk_dt_config *config)
 {
 	const fdt64_t *prop;
-	int len, i, cpu_count;
-	char buf[256];
+	int len, i, ret;
 
-	if (!config->cpus) {
-		pr_debug("CPU set allocation failed, skipping CPU parsing\n");
+	if (!config->cpus)
 		return 0;
-	}
 
-	/* Look for cpus property */
-	prop = fdt_getprop(fdt, chosen_node, MK_DT_RESOURCE_CPUS, &len);
-	if (!prop) {
-		pr_debug("No %s property found\n", MK_DT_RESOURCE_CPUS);
-		return 0; /* Not an error - property is optional */
-	}
+	prop = fdt_getprop(fdt, node, MK_DT_RESOURCE_CPUS, &len);
+	if (!prop)
+		return 0;
 
-	if (len % sizeof(fdt64_t) != 0) {
-		pr_err("Invalid %s property length: %d (must be an array of 64-bit physical CPU IDs)\n",
+	if (!len || len % sizeof(*prop)) {
+		pr_err("%s is %d bytes, not a list of 64-bit physical CPU IDs\n",
 		       MK_DT_RESOURCE_CPUS, len);
 		return -EINVAL;
 	}
 
-	cpu_count = len / sizeof(fdt64_t);
-	if (cpu_count == 0) {
-		pr_err("Empty CPU list in %s\n", MK_DT_RESOURCE_CPUS);
-		return -EINVAL;
-	}
-
-	pr_debug("Parsing %d CPUs\n", cpu_count);
-
 	mk_cpu_set_clear(config->cpus);
-
-	for (i = 0; i < cpu_count; i++) {
-		mk_phys_cpu_t phys_cpu_id = fdt64_to_cpu(prop[i]);
-		int ret = mk_cpu_set_add(config->cpus, phys_cpu_id);
-
+	for (i = 0; i < len / sizeof(*prop); i++) {
+		ret = mk_cpu_set_add(config->cpus, fdt64_to_cpu(prop[i]));
 		if (ret)
 			return ret;
-		pr_debug("Added physical CPU ID: %llu\n", phys_cpu_id);
 	}
-
-	mk_cpu_set_format(buf, sizeof(buf), config->cpus);
-	pr_info("Successfully parsed %d physical CPUs: %s\n", cpu_count, buf);
 	return 0;
 }
 
-static int mk_dt_add_pci_device(const void *source_fdt, int dev_node,
-				struct mk_dt_config *config,
-				const char *device_name, unsigned int domain,
-				unsigned int bus, unsigned int slot,
-				unsigned int func)
+static int mk_dt_add_pci_device(const void *fdt, int node,
+				struct mk_dt_config *config, u16 domain, u8 bus,
+				u8 devfn)
 {
-	const fdt32_t *vendor_prop, *device_prop;
+	const fdt32_t *vendor, *device;
 	struct mk_pci_device *pci_dev;
-	const char *node_name;
-	int len;
+	int vendor_len, device_len;
 
-	node_name = fdt_get_name(source_fdt, dev_node, NULL);
-
-	vendor_prop = fdt_getprop(source_fdt, dev_node, "vendor-id", &len);
-	if (!vendor_prop || len != 4) {
-		pr_err("Missing or invalid vendor-id in device '%s' (node '%s')\n",
-		       device_name, node_name ? node_name : "<unnamed>");
+	vendor = fdt_getprop(fdt, node, "vendor-id", &vendor_len);
+	device = fdt_getprop(fdt, node, "device-id", &device_len);
+	if (!vendor || vendor_len != sizeof(*vendor) ||
+	    !device || device_len != sizeof(*device)) {
+		pr_err("PCI device '%s' has no valid vendor-id and device-id\n",
+		       fdt_get_name(fdt, node, NULL));
 		return -EINVAL;
 	}
 
-	device_prop = fdt_getprop(source_fdt, dev_node, "device-id", &len);
-	if (!device_prop || len != 4) {
-		pr_err("Missing or invalid device-id in device '%s' (node '%s')\n",
-		       device_name, node_name ? node_name : "<unnamed>");
-		return -EINVAL;
-	}
-
-	pci_dev = kzalloc(sizeof(*pci_dev), GFP_KERNEL);
-	if (!pci_dev) {
-		pr_err("Failed to allocate memory for PCI device\n");
+	pci_dev = kzalloc_obj(*pci_dev, GFP_KERNEL);
+	if (!pci_dev)
 		return -ENOMEM;
-	}
 
-	pci_dev->vendor = (u16)fdt32_to_cpu(*vendor_prop);
-	pci_dev->device = (u16)fdt32_to_cpu(*device_prop);
-	pci_dev->domain = (u16)domain;
-	pci_dev->bus = (u8)bus;
-	pci_dev->slot = (u8)slot;
-	pci_dev->func = (u8)func;
+	pci_dev->vendor = fdt32_to_cpu(*vendor);
+	pci_dev->device = fdt32_to_cpu(*device);
+	pci_dev->domain = domain;
+	pci_dev->bus = bus;
+	pci_dev->slot = PCI_SLOT(devfn);
+	pci_dev->func = PCI_FUNC(devfn);
 
 	list_add_tail(&pci_dev->list, &config->pci_devices);
 	config->pci_device_count++;
-
-	pr_info("Added PCI device '%s': %04x:%04x@%04x:%02x:%02x.%x\n",
-		device_name, pci_dev->vendor, pci_dev->device,
-		pci_dev->domain, pci_dev->bus, pci_dev->slot, pci_dev->func);
-
 	return 0;
 }
 
-/* pci-id = "DDDD:BB:SS.F" */
 int mk_dt_parse_pci_id(const void *fdt, int node, u16 *domain, u8 *bus,
 		       u8 *devfn)
 {
@@ -312,29 +204,21 @@ int mk_dt_parse_pci_id(const void *fdt, int node, u16 *domain, u8 *bus,
 	return 0;
 }
 
-static int mk_dt_parse_single_pci_device(const void *source_fdt, int dev_node,
-					 struct mk_dt_config *config,
-					 const char *device_name)
+static int mk_dt_parse_pci_device(const void *fdt, int node,
+				  struct mk_dt_config *config)
 {
 	u16 domain;
 	u8 bus, devfn;
 	int ret;
 
-	ret = mk_dt_parse_pci_id(source_fdt, dev_node, &domain, &bus, &devfn);
+	ret = mk_dt_parse_pci_id(fdt, node, &domain, &bus, &devfn);
 	if (ret)
 		return ret;
 
-	return mk_dt_add_pci_device(source_fdt, dev_node, config, device_name,
-				    domain, bus, PCI_SLOT(devfn),
-				    PCI_FUNC(devfn));
+	return mk_dt_add_pci_device(fdt, node, config, domain, bus, devfn);
 }
 
-/*
- * The devices below a PCI bus node in the tree this kernel was given:
- * a leaf carries vendor-id, a bridge is recursed into. The unit address
- * in reg names the bus, device and function.
- */
-static int mk_dt_parse_pci_bus(const void *fdt, int node, unsigned int domain,
+static int mk_dt_parse_pci_bus(const void *fdt, int node, u16 domain,
 			       struct mk_dt_config *config)
 {
 	int child, len, ret;
@@ -346,19 +230,13 @@ static int mk_dt_parse_pci_bus(const void *fdt, int node, unsigned int domain,
 		if (!reg || len < (int)sizeof(*reg))
 			continue;
 
-		if (!fdt_getprop(fdt, child, "vendor-id", NULL)) {
+		if (fdt_getprop(fdt, child, "vendor-id", NULL)) {
+			hi = fdt32_to_cpu(reg[0]);
+			ret = mk_dt_add_pci_device(fdt, child, config, domain,
+						   hi >> 16, hi >> 8);
+		} else {
 			ret = mk_dt_parse_pci_bus(fdt, child, domain, config);
-			if (ret)
-				return ret;
-			continue;
 		}
-
-		hi = fdt32_to_cpu(reg[0]);
-		ret = mk_dt_add_pci_device(fdt, child, config,
-					   fdt_get_name(fdt, child, NULL),
-					   domain, (hi >> 16) & 0xff,
-					   PCI_SLOT((hi >> 8) & 0xff),
-					   PCI_FUNC((hi >> 8) & 0xff));
 		if (ret)
 			return ret;
 	}
@@ -370,19 +248,15 @@ static int mk_dt_parse_pci_tree(const void *fdt, struct mk_dt_config *config)
 {
 	int node, len, ret;
 
-	if (!config->pci_devices_valid)
-		return 0;
-
 	fdt_for_each_subnode(node, fdt, 0) {
-		const char *compat = fdt_getprop(fdt, node, "compatible", NULL);
 		const fdt32_t *prop;
-		unsigned int domain = 0;
+		u32 domain = 0;
 
-		if (!compat || strcmp(compat, "multikernel,pci-host-bridge"))
+		if (fdt_node_check_compatible(fdt, node, MK_PCI_HOST_BRIDGE))
 			continue;
 
 		prop = fdt_getprop(fdt, node, "linux,pci-domain", &len);
-		if (prop && len == sizeof(fdt32_t))
+		if (prop && len == sizeof(*prop))
 			domain = fdt32_to_cpu(*prop);
 
 		ret = mk_dt_parse_pci_bus(fdt, node, domain, config);
@@ -393,95 +267,62 @@ static int mk_dt_parse_pci_tree(const void *fdt, struct mk_dt_config *config)
 	return 0;
 }
 
-static int mk_dt_parse_single_platform_device(const void *source_fdt, int dev_node,
-					      struct mk_dt_config *config,
-					      const char *device_name)
+static int mk_dt_parse_platform_device(const void *fdt, int node,
+				       struct mk_dt_config *config)
 {
-	const char *hid_str = NULL, *name_str = NULL;
 	struct mk_platform_device *plat_dev;
-	const char *node_name;
-	int len;
+	const char *hid, *name;
 
-	node_name = fdt_get_name(source_fdt, dev_node, NULL);
-
-	hid_str = fdt_getprop(source_fdt, dev_node, "acpi-hid", &len);
-
-	name_str = fdt_getprop(source_fdt, dev_node, "device-name", &len);
-
-	if (!hid_str && !name_str) {
-		pr_err("Platform device '%s' (node '%s') has neither acpi-hid nor device-name\n",
-		       device_name, node_name ? node_name : "<unnamed>");
+	hid = fdt_getprop(fdt, node, "acpi-hid", NULL);
+	name = fdt_getprop(fdt, node, "device-name", NULL);
+	if (!hid && !name) {
+		pr_err("Platform device '%s' has neither acpi-hid nor device-name\n",
+		       fdt_get_name(fdt, node, NULL));
 		return -EINVAL;
 	}
 
-	plat_dev = kzalloc(sizeof(*plat_dev), GFP_KERNEL);
-	if (!plat_dev) {
-		pr_err("Failed to allocate memory for platform device\n");
+	plat_dev = kzalloc_obj(*plat_dev, GFP_KERNEL);
+	if (!plat_dev)
 		return -ENOMEM;
-	}
 
-	if (hid_str) {
-		strncpy(plat_dev->hid, hid_str, MK_PLATFORM_DEVICE_ID_LEN - 1);
-		plat_dev->hid[MK_PLATFORM_DEVICE_ID_LEN - 1] = '\0';
-	}
-
-	if (name_str) {
-		strncpy(plat_dev->name, name_str, MK_PLATFORM_DEVICE_NAME_LEN - 1);
-		plat_dev->name[MK_PLATFORM_DEVICE_NAME_LEN - 1] = '\0';
-	}
+	if (hid)
+		strscpy(plat_dev->hid, hid);
+	if (name)
+		strscpy(plat_dev->name, name);
 
 	list_add_tail(&plat_dev->list, &config->platform_devices);
 	config->platform_device_count++;
-
-	pr_info("Added platform device '%s': name='%s' hid='%s'\n",
-		device_name,
-		plat_dev->name[0] ? plat_dev->name : "(none)",
-		plat_dev->hid[0] ? plat_dev->hid : "(none)");
-
 	return 0;
 }
 
-static int mk_dt_parse_embedded_devices(const void *fdt, int resources_node,
-					struct mk_dt_config *config)
+static int mk_dt_parse_devices(const void *fdt, int resources_node,
+			       struct mk_dt_config *config)
 {
-	int devices_node, dev_node, ret;
-	const char *device_name, *device_type;
-	int len;
+	int devices_node, node, ret;
+	const char *type;
 
-	devices_node = fdt_subnode_offset(fdt, resources_node, "devices");
-	if (devices_node < 0) {
-		pr_debug("No devices node found in resources\n");
-		return 0;
+	if (fdt_getprop(fdt, resources_node, "device-names", NULL)) {
+		pr_err("device-names is not supported; assign devices with device-add\n");
+		return -EINVAL;
 	}
 
-	fdt_for_each_subnode(dev_node, fdt, devices_node) {
-		device_name = fdt_get_name(fdt, dev_node, NULL);
-		if (!device_name)
+	devices_node = fdt_subnode_offset(fdt, resources_node, "devices");
+	if (devices_node < 0)
+		return 0;
+
+	fdt_for_each_subnode(node, fdt, devices_node) {
+		type = fdt_getprop(fdt, node, "device-type", NULL);
+		if (!type)
 			continue;
 
-		device_type = fdt_getprop(fdt, dev_node, "device-type", &len);
-		if (!device_type)
-			continue; /* Not a device node, skip */
-
-		if (strcmp(device_type, "pci") == 0) {
-			if (!config->pci_devices_valid)
-				continue;
-			ret = mk_dt_parse_single_pci_device(fdt, dev_node, config, device_name);
-			if (ret) {
-				pr_err("Failed to parse embedded PCI device '%s': %d\n",
-				       device_name, ret);
-				return ret;
-			}
-		} else if (strcmp(device_type, "platform") == 0) {
-			if (!config->platform_devices_valid)
-				continue;
-			ret = mk_dt_parse_single_platform_device(fdt, dev_node, config, device_name);
-			if (ret) {
-				pr_err("Failed to parse embedded platform device '%s': %d\n",
-				       device_name, ret);
-				return ret;
-			}
-		}
+		if (!strcmp(type, "pci"))
+			ret = mk_dt_parse_pci_device(fdt, node, config);
+		else if (!strcmp(type, "platform"))
+			ret = mk_dt_parse_platform_device(fdt, node, config);
+		else
+			continue;
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -523,167 +364,61 @@ static int mk_dt_parse_virtio(const void *fdt, int resources_node,
 	return 0;
 }
 
-/*
- * An instance's devices are the child nodes of resources/devices, each
- * described in full. A device-names string list naming nodes of the
- * baseline was resolved against a copy of that baseline taken at init,
- * which never learned of devices pooled later; an overlay hands devices
- * to an instance with device-add by PCI address instead.
- */
-static int mk_dt_parse_devices(const void *fdt, int resources_node,
-			       struct mk_dt_config *config)
+static int mk_dt_parse_common(const void *fdt, int resources_node,
+			      struct mk_dt_config *config)
 {
-	if (fdt_getprop(fdt, resources_node, "device-names", NULL)) {
-		pr_err("device-names is not supported; assign devices with device-add\n");
-		return -EINVAL;
-	}
+	int ret;
 
-	return mk_dt_parse_embedded_devices(fdt, resources_node, config);
+	ret = mk_dt_parse_memory(fdt, resources_node, config);
+	if (!ret)
+		ret = mk_dt_parse_cpus(fdt, resources_node, config);
+	if (!ret)
+		ret = mk_dt_parse_numa(fdt, resources_node, config);
+	if (!ret)
+		ret = mk_dt_parse_devices(fdt, resources_node, config);
+	return ret;
 }
 
 /**
- * Main device tree parsing function
+ * mk_dt_parse() - Read this kernel's own resources from its boot tree
+ * @fdt: The boot tree, whose root is the instance
+ * @config: Output configuration structure, freed by the caller
+ *
+ * Return: 0 on success, negative error code on failure.
  */
-int mk_dt_parse(const void *dtb_data, size_t dtb_size,
-		struct mk_dt_config *config)
+int mk_dt_parse(const void *fdt, struct mk_dt_config *config)
 {
-	const void *fdt = dtb_data;
-	int ret;
+	int resources_node, ret;
 
-	if (!dtb_data || !config) {
-		pr_err("Invalid parameters to mk_dt_parse\n");
-		return -EINVAL;
-	}
-
-	/* Validate FDT header */
-	ret = fdt_check_header(fdt);
-	if (ret) {
-		pr_err("Invalid device tree blob: %d\n", ret);
-		return -EINVAL;
-	}
-
-	/* Verify size matches */
-	if (fdt_totalsize(fdt) > dtb_size) {
-		pr_err("DTB size mismatch: header=%u, provided=%zu\n",
-		       fdt_totalsize(fdt), dtb_size);
-		return -EINVAL;
-	}
-
-	/* Flat format: root node is the instance, find resources subnode */
-	int instance_node = fdt_path_offset(fdt, "/");
-	if (instance_node < 0) {
-		pr_err("Failed to get root node from DTB\n");
-		return -EINVAL;
-	}
-
-	/* Find the resources subnode */
-	int resources_node = fdt_subnode_offset(fdt, instance_node, "resources");
+	resources_node = fdt_path_offset(fdt, "/resources");
 	if (resources_node < 0) {
-		pr_err("No resources node found in instance\n");
+		pr_err("No resources node in the boot tree\n");
 		return -ENOENT;
 	}
 
-	/* Parse memory regions */
-	ret = mk_dt_parse_memory(fdt, resources_node, config);
-	if (ret) {
-		pr_err("Failed to parse memory regions: %d\n", ret);
-		mk_dt_config_free(config);
-		return ret;
-	}
-
-	/* Parse CPU resources */
-	ret = mk_dt_parse_cpus(fdt, resources_node, config);
-	if (ret) {
-		pr_err("Failed to parse CPU resources: %d\n", ret);
-		mk_dt_config_free(config);
-		return ret;
-	}
-
-	ret = mk_dt_parse_numa(fdt, resources_node, config);
-	if (ret) {
-		pr_err("Failed to parse NUMA nodes: %d\n", ret);
-		mk_dt_config_free(config);
-		return ret;
-	}
-
-	ret = mk_dt_parse_devices(fdt, resources_node, config);
+	ret = mk_dt_parse_common(fdt, resources_node, config);
 	if (!ret)
 		ret = mk_dt_parse_pci_tree(fdt, config);
-	if (ret) {
-		pr_err("Failed to parse device resources: %d\n", ret);
-		mk_dt_config_free(config);
-		return ret;
-	}
-
-	pr_info("Successfully parsed multikernel device tree with %zu bytes memory, %u CPUs, %d PCI devices, and %d platform devices\n",
-		config->memory_size, mk_cpu_set_count(config->cpus),
-		config->pci_device_count, config->platform_device_count);
-	return 0;
+	return ret;
 }
 
 /**
- * mk_dt_parse_resources() - Parse resources from a resources node
+ * mk_dt_parse_resources() - Read the resources asked for a new instance
  * @fdt: Device tree blob
  * @resources_node: Offset of the resources node
- * @instance_name: Name of the instance (for logging)
- * @config: Output configuration structure
+ * @config: Output configuration structure, freed by the caller
  *
- * Parses all resources (memory, CPUs) from a resources node.
- * This is the core parsing logic used by both full DTB parsing and
- * overlay instance creation.
- *
- * Returns 0 on success, negative error code on failure.
+ * Return: 0 on success, negative error code on failure.
  */
 int mk_dt_parse_resources(const void *fdt, int resources_node,
-			  const char *instance_name, struct mk_dt_config *config)
+			  struct mk_dt_config *config)
 {
 	int ret;
 
-	if (!fdt || resources_node < 0 || !instance_name || !config) {
-		pr_err("Invalid parameters to mk_dt_parse_resources\n");
-		return -EINVAL;
-	}
-
-	ret = mk_dt_parse_memory(fdt, resources_node, config);
-	if (ret) {
-		pr_err("Failed to parse memory regions for '%s': %d\n", instance_name, ret);
-		mk_dt_config_free(config);
-		return ret;
-	}
-
-	ret = mk_dt_parse_cpus(fdt, resources_node, config);
-	if (ret) {
-		pr_err("Failed to parse CPU resources for '%s': %d\n", instance_name, ret);
-		mk_dt_config_free(config);
-		return ret;
-	}
-
-	ret = mk_dt_parse_numa(fdt, resources_node, config);
-	if (ret) {
-		pr_err("Failed to parse NUMA nodes for '%s': %d\n", instance_name, ret);
-		mk_dt_config_free(config);
-		return ret;
-	}
-
-	ret = mk_dt_parse_devices(fdt, resources_node, config);
-	if (ret) {
-		pr_err("Failed to parse device resources for '%s': %d\n", instance_name, ret);
-		mk_dt_config_free(config);
-		return ret;
-	}
-
-	ret = mk_dt_parse_virtio(fdt, resources_node, config);
-	if (ret) {
-		pr_err("Failed to parse virtio devices for '%s': %d\n", instance_name, ret);
-		mk_dt_config_free(config);
-		return ret;
-	}
-
-	pr_info("Successfully parsed instance '%s': %zu bytes memory, %u CPUs, %d PCI devices, %d platform devices\n",
-		instance_name, config->memory_size,
-		mk_cpu_set_count(config->cpus),
-		config->pci_device_count, config->platform_device_count);
-	return 0;
+	ret = mk_dt_parse_common(fdt, resources_node, config);
+	if (!ret)
+		ret = mk_dt_parse_virtio(fdt, resources_node, config);
+	return ret;
 }
 
 #define MK_DT_FDT_MIN_SIZE	SZ_4K
@@ -712,15 +447,9 @@ static int mk_dt_emit_cpu_prop(void *fdt, const char *name,
 	return ret;
 }
 
-/*
- * A CPU lent to an instance is still a pool member, so the pool's CPUs
- * are the free ones and the ones the instances hold.
- */
 static int mk_dt_pool_members(struct mk_cpu_set *members)
 {
 	struct mk_instance *instance;
-	mk_phys_cpu_t phys_cpu_id;
-	unsigned int i;
 	int ret;
 
 	/*
@@ -730,30 +459,17 @@ static int mk_dt_pool_members(struct mk_cpu_set *members)
 	 * mutated under no lock, so a concurrent move can still make this
 	 * snapshot stale.
 	 */
-	lockdep_assert_not_held(&mk_instance_mutex);
-
-	mutex_lock(&mk_instance_mutex);
+	guard(mutex)(&mk_instance_mutex);
 	ret = mk_cpu_set_copy(members, mk_pool->cpus);
 	list_for_each_entry(instance, &mk_instance_list, list) {
 		if (ret)
 			break;
-		if (instance == mk_self)
-			continue;
-		mk_cpu_set_for_each(i, phys_cpu_id, instance->cpus) {
-			ret = mk_cpu_set_add(members, phys_cpu_id);
-			if (ret)
-				break;
-		}
+		if (instance != mk_self)
+			ret = mk_cpu_set_add_all(members, instance->cpus);
 	}
-	mutex_unlock(&mk_instance_mutex);
 	return ret;
 }
 
-/*
- * "cpus" is every pool CPU, "cpus-unclaimed" those of them this kernel
- * never booted: they are in the pool without having been asked for, and
- * cannot be taken out of it.
- */
 static int mk_dt_emit_pool_members(void *fdt)
 {
 	struct mk_cpu_set *members = mk_cpu_set_alloc();
@@ -780,10 +496,6 @@ out:
 	return ret;
 }
 
-/*
- * /cpu-kinds, one node for each kind with the CPUs of that kind, this
- * kernel's and the pool's. Left out where every CPU is alike.
- */
 static int mk_dt_emit_cpu_kinds(void *fdt)
 {
 	struct mk_cpu_set *cpus = mk_cpu_set_alloc();
@@ -832,7 +544,6 @@ out:
 	return ret;
 }
 
-/* Runs under the pool mutex, so it only writes into the caller's buffer */
 static int mk_dt_emit_pool_chunk(struct mk_pool_chunk *chunk, void *data)
 {
 	u64 base = chunk->res.start;
@@ -863,22 +574,17 @@ static int mk_dt_emit_instance_memory(struct mk_instance *instance, void *fdt)
 {
 	struct mk_memory_region *region;
 	u64 total_size = 0;
-	u64 base_addr = 0;
-	bool first = true;
 	int ret;
 
-	list_for_each_entry(region, &instance->memory_regions, list) {
-		if (first) {
-			base_addr = region->res.start;
-			first = false;
-		}
-		total_size += resource_size(&region->res);
-	}
-
-	if (!total_size)
+	if (list_empty(&instance->memory_regions))
 		return 0;
 
-	ret = fdt_property_u64(fdt, "memory-base", base_addr);
+	list_for_each_entry(region, &instance->memory_regions, list)
+		total_size += resource_size(&region->res);
+
+	region = list_first_entry(&instance->memory_regions,
+				  struct mk_memory_region, list);
+	ret = fdt_property_u64(fdt, "memory-base", region->res.start);
 	if (ret)
 		return ret;
 
@@ -923,7 +629,6 @@ static u32 mk_dt_pci_phys_hi(u8 bus, u8 devfn)
 	return (u32)bus << 16 | (u32)devfn << 8;
 }
 
-/* The node of a bus in the tree this kernel generates: one per bus number */
 static int mk_dt_pci_bus_name(char *buf, size_t size, u16 domain, u8 bus)
 {
 	return scnprintf(buf, size, "pci@%x,%x", domain, bus);
@@ -936,7 +641,6 @@ static int mk_dt_emit_pci_reg(void *fdt, u8 bus, u8 devfn)
 	return fdt_property(fdt, "reg", reg, sizeof(reg));
 }
 
-/* The instance's devices on @bus, as leaves of its node */
 static int mk_dt_emit_pci_devices(struct mk_instance *instance,
 				  struct pci_bus *bus, void *fdt)
 {
@@ -1152,7 +856,7 @@ static int mk_dt_emit_bus_tree(struct pci_bus *bus, void *fdt,
  *                 reg = <...>; ranges = <...>; };
  *   };
  *
- * Returns: 0 or a libfdt error
+ * Return: 0 or a libfdt error.
  */
 int mk_dt_emit_pci_buses(void *fdt)
 {
@@ -1217,12 +921,6 @@ static int mk_dt_emit_of_node(void *fdt, struct device_node *np)
 	return fdt_end_node(fdt);
 }
 
-/*
- * A spawn's devices are the nodes of its boot tree, with a lent device
- * marked reserved there, so the tree it serves is a projection of that
- * tree: its host bridges with only the devices free to lend, as a host
- * serves its pool.
- */
 static int mk_dt_emit_own_devices(void *fdt)
 {
 	struct device_node *np;
@@ -1256,14 +954,14 @@ static int mk_dt_emit_own_devices(void *fdt)
  * The root device tree of a kernel that manages a pool describes the
  * pool itself: its CPU members, the free subset, and one standard
  * memory node per chunk. Sequential writes demand that every /resources
- * property precede its first child node.
+ * property precede its first child node. With @chosen, this is the tree
+ * a spawn of @instance boots from, as a bootloader would hand it over.
  *
- * Returns: 0 on success, a libfdt error (-FDT_ERR_NOSPACE for a buffer
+ * Return: 0 on success, a libfdt error (-FDT_ERR_NOSPACE for a buffer
  * that is too small) or a negative error code on failure.
  */
-static int mk_dt_emit_tree(struct mk_instance *instance, void *fdt,
-			   size_t size, int (*chosen)(void *fdt, void *data),
-			   void *data)
+int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
+		    int (*chosen)(void *fdt, void *data), void *data)
 {
 	bool pool = instance == mk_self && mk_pool;
 	int ret;
@@ -1274,7 +972,7 @@ static int mk_dt_emit_tree(struct mk_instance *instance, void *fdt,
 	if (!ret)
 		ret = fdt_begin_node(fdt, "");
 	if (!ret)
-		ret = fdt_property_string(fdt, "compatible", "multikernel-v1");
+		ret = fdt_property_string(fdt, "compatible", MK_FDT_COMPATIBLE);
 	if (!ret && instance->name[0])
 		ret = fdt_property_string(fdt, "model", instance->name);
 	if (!ret)
@@ -1317,7 +1015,7 @@ static int mk_dt_emit_tree(struct mk_instance *instance, void *fdt,
 	if (!ret && pool)
 		ret = mk_dt_emit_cpu_kinds(fdt);
 	if (!ret) {
-		if (instance == mk_self && mk_manifest_phys()) {
+		if (instance == mk_self && mk_spawned()) {
 			ret = mk_dt_emit_own_devices(fdt);
 		} else {
 			ret = mk_dt_emit_host_bridges(instance, fdt);
@@ -1340,7 +1038,6 @@ static int mk_dt_emit_tree(struct mk_instance *instance, void *fdt,
 	return ret;
 }
 
-/* Write @node of @src, properties then subnodes, into the tree open on @fdt. */
 static int mk_dt_copy_node(const void *src, int node, void *fdt)
 {
 	int prop, sub, ret;
@@ -1369,7 +1066,6 @@ static int mk_dt_copy_node(const void *src, int node, void *fdt)
 	return 0;
 }
 
-/* @node of @src as a tree of its own, rooted at the node's contents. */
 static void *mk_dt_keep_node(const void *src, int node)
 {
 	size_t size = SZ_1K;
@@ -1417,7 +1113,6 @@ static int mk_dt_store_host_tree(const void *src, int node,
 	return 0;
 }
 
-/* The screen the spawn draws its console on, as the loader sees it now */
 static int mk_dt_store_framebuffer(const void *src, int node,
 				   struct mk_instance *instance)
 {
@@ -1538,32 +1233,12 @@ static int mk_dt_emit_instance(struct mk_instance *instance, void *fdt,
 }
 
 /**
- * mk_dt_emit_boot_tree() - Write the tree a spawn of @instance boots from
- * @instance: Instance to describe
- * @fdt: Buffer to write into
- * @size: Size of @fdt
- * @chosen: Writes the boot-time handoff properties of /chosen
- * @data: Passed to @chosen
- *
- * The instance's device tree with a /chosen node, as a bootloader would
- * hand it to a kernel.
- *
- * Returns: 0 on success, a libfdt error (-FDT_ERR_NOSPACE for a buffer
- * that is too small) or a negative error code on failure.
- */
-int mk_dt_emit_boot_tree(struct mk_instance *instance, void *fdt, size_t size,
-			 int (*chosen)(void *fdt, void *data), void *data)
-{
-	return mk_dt_emit_tree(instance, fdt, size, chosen, data);
-}
-
-/**
  * mk_dt_generate_instance_dtb() - Generate instance DTB from kernel data structures
  * @instance: Instance with transferred resources (CPUs, memory, devices)
  * @out_dtb: Output pointer for generated DTB (caller must kfree)
  * @out_size: Output size of generated DTB
  *
- * Returns: 0 on success, negative error code on failure
+ * Return: 0 on success, negative error code on failure.
  */
 int mk_dt_generate_instance_dtb(struct mk_instance *instance,
 				 void **out_dtb, size_t *out_size)
@@ -1571,12 +1246,6 @@ int mk_dt_generate_instance_dtb(struct mk_instance *instance,
 	size_t fdt_size = MK_DT_FDT_MIN_SIZE;
 	void *fdt;
 	int ret;
-
-	if (!instance || !out_dtb || !out_size)
-		return -EINVAL;
-
-	if (!instance->name)
-		return -EINVAL;
 
 	for (;;) {
 		fdt = kmalloc(fdt_size, GFP_KERNEL);
@@ -1588,20 +1257,12 @@ int mk_dt_generate_instance_dtb(struct mk_instance *instance,
 			break;
 
 		kfree(fdt);
-
-		if (ret != -FDT_ERR_NOSPACE || fdt_size >= MK_DT_FDT_MAX_SIZE) {
-			pr_err("Failed to generate DTB for '%s': %d\n",
-			       instance->name, ret);
+		if (ret != -FDT_ERR_NOSPACE || fdt_size >= MK_DT_FDT_MAX_SIZE)
 			return ret;
-		}
-
 		fdt_size *= 2;
 	}
 
 	*out_dtb = fdt;
 	*out_size = fdt_totalsize(fdt);
-
-	pr_info("Generated instance DTB for '%s' (ID %d): %zu bytes\n",
-		instance->name, instance->id, *out_size);
 	return 0;
 }

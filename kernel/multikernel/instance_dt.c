@@ -181,9 +181,6 @@ static int __init mk_copy_platform_devices(const struct mk_dt_config *config,
 {
 	struct mk_platform_device *src_dev, *dst_dev;
 
-	if (!config->platform_devices_valid)
-		return 0;
-
 	list_for_each_entry(src_dev, &config->platform_devices, list) {
 		dst_dev = kmemdup(src_dev, sizeof(*src_dev), GFP_KERNEL);
 		if (!dst_dev)
@@ -368,7 +365,7 @@ static int __init mk_self_restore_spawn(void)
 		return ret;
 
 	mk_dt_config_init(&config);
-	ret = mk_dt_parse(fdt, fdt_totalsize(fdt), &config);
+	ret = mk_dt_parse(fdt, &config);
 	if (ret) {
 		pr_err("Failed to parse DTB from manifest: %d\n", ret);
 		goto out;

@@ -125,21 +125,6 @@ static int mk_phys_cpu_cmp(const void *a, const void *b)
 	return *x < *y ? -1 : *x > *y;
 }
 
-static int mk_cpu_set_add_all(struct mk_cpu_set *dst,
-			      const struct mk_cpu_set *src)
-{
-	mk_phys_cpu_t id;
-	unsigned int i;
-	int ret;
-
-	mk_cpu_set_for_each(i, id, src) {
-		ret = mk_cpu_set_add(dst, id);
-		if (ret)
-			return ret;
-	}
-	return 0;
-}
-
 static int mk_manifest_collect_cpus(struct mk_instance *target,
 				    struct mk_cpu_set *pool)
 {
@@ -501,9 +486,7 @@ int mk_manifest_finalize(struct kimage *image)
 	int ret;
 
 	mk_virtio_table_reset(instance);
-	ret = mk_dt_emit_boot_tree(instance,
-				   phys_to_virt(instance->manifest_phys),
-				   MK_MANIFEST_SIZE, mk_manifest_chosen,
-				   instance);
+	ret = mk_dt_emit_tree(instance, phys_to_virt(instance->manifest_phys),
+			      MK_MANIFEST_SIZE, mk_manifest_chosen, instance);
 	return ret == -FDT_ERR_NOSPACE ? -ENOSPC : ret;
 }

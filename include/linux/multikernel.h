@@ -54,6 +54,7 @@ int mk_cpu_set_add(struct mk_cpu_set *set, mk_phys_cpu_t id);
 bool mk_cpu_set_del(struct mk_cpu_set *set, mk_phys_cpu_t id);
 bool mk_cpu_set_contains(const struct mk_cpu_set *set, mk_phys_cpu_t id);
 int mk_cpu_set_copy(struct mk_cpu_set *dst, const struct mk_cpu_set *src);
+int mk_cpu_set_add_all(struct mk_cpu_set *dst, const struct mk_cpu_set *src);
 int mk_cpu_set_format(char *buf, size_t size, const struct mk_cpu_set *set);
 
 static inline unsigned int mk_cpu_set_count(const struct mk_cpu_set *set)
@@ -547,9 +548,6 @@ struct mk_virtio_dev {
  * parsed from device tree blobs.
  */
 struct mk_dt_config {
-	/* Version for compatibility checking */
-	u32 version;
-
 	/* Memory requirements */
 	size_t memory_size;              /* Total memory size required */
 
@@ -562,18 +560,13 @@ struct mk_dt_config {
 	/* PCI device resources */
 	struct list_head pci_devices;    /* List of struct mk_pci_device */
 	int pci_device_count;            /* Number of PCI devices */
-	bool pci_devices_valid;          /* Whether PCI device list is valid */
 
 	/* Platform device resources */
 	struct list_head platform_devices;   /* List of struct mk_platform_device */
 	int platform_device_count;           /* Number of platform devices */
-	bool platform_devices_valid;         /* Whether platform device list is valid */
 
 	struct list_head virtio_devices;     /* List of struct mk_virtio_dev */
 	int virtio_device_count;
-
-	/* Extensibility: Reserved fields for future use */
-	u32 reserved[6];                 /* Reduced due to added fields */
 };
 
 /**
@@ -704,24 +697,7 @@ struct mk_instance {
  * Device Tree Parsing Functions
  */
 
-/**
- * mk_dt_parse() - Parse multikernel device tree blob
- * @dtb_data: Device tree blob data
- * @dtb_size: Size of DTB data
- * @config: Output configuration structure
- *
- * Parses a device tree blob and extracts multikernel-specific
- * memory region properties. Supports multiple memory regions
- * specified as:
- * - linux,multikernel-memory = <start1 size1 start2 size2 ...>;
- *
- * Each memory region becomes a struct resource that will be
- * inserted as a child of the pool chunk that holds it.
- *
- * Returns 0 on success, negative error code on failure.
- */
-int mk_dt_parse(const void *dtb_data, size_t dtb_size,
-		struct mk_dt_config *config);
+int mk_dt_parse(const void *fdt, struct mk_dt_config *config);
 
 /**
  * mk_dt_config_init() - Initialize a device tree configuration
@@ -1019,8 +995,6 @@ static inline bool mk_spawned(void)
 /**
  * Version and Compatibility
  */
-#define MK_DT_CONFIG_VERSION_1  1
-#define MK_DT_CONFIG_CURRENT    MK_DT_CONFIG_VERSION_1
 #define MK_FDT_COMPATIBLE "multikernel-v1"
 
 /**
