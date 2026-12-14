@@ -42,43 +42,19 @@ EXPORT_SYMBOL_GPL(mk_self);
 struct mk_instance *host_instance;
 EXPORT_SYMBOL_GPL(host_instance);
 
-/**
- * mk_dt_extract_instance_info() - Extract instance ID and name from DTB
- * @dtb_data: Device tree blob data
- * @dtb_size: Size of DTB data
- * @instance_id: Output parameter for instance ID
- * @instance_name: Output parameter for instance name (caller must free)
- *
- * The root node is the instance, named by its model property:
- * / { compatible = "multikernel-v1"; model = "web"; id = <N>; resources {...}; }
- *
- * Returns: 0 on success, negative error code on failure
- */
-static int mk_dt_extract_instance_info(const void *dtb_data, size_t dtb_size,
-				       int *instance_id, const char **instance_name)
+static int __init mk_dt_instance_info(const void *fdt, int *instance_id,
+				      const char **instance_name)
 {
-	const void *fdt = dtb_data;
-	int root_node;
 	const fdt32_t *id_prop;
 	const char *name;
 
-	if (!dtb_data || !instance_id || !instance_name) {
-		return -EINVAL;
-	}
-
-	root_node = fdt_path_offset(fdt, "/");
-	if (root_node < 0) {
-		pr_err("Failed to get root node from DTB\n");
-		return -EINVAL;
-	}
-
-	name = fdt_getprop(fdt, root_node, "model", NULL);
+	name = fdt_getprop(fdt, 0, "model", NULL);
 	if (!name) {
 		pr_err("No 'model' property naming the instance in the DTB\n");
 		return -EINVAL;
 	}
 
-	id_prop = fdt_getprop(fdt, root_node, "id", NULL);
+	id_prop = fdt_getprop(fdt, 0, "id", NULL);
 	if (!id_prop) {
 		pr_err("No 'id' property found in instance '%s'\n", name);
 		return -ENOENT;
@@ -86,25 +62,7 @@ static int mk_dt_extract_instance_info(const void *dtb_data, size_t dtb_size,
 
 	*instance_id = fdt32_to_cpu(*id_prop);
 	*instance_name = name;
-
 	return 0;
-}
-
-static void __init mk_register_cpus_from(struct device_node *np,
-					 const char *prop);
-
-/* The host tree is the multikernel,host-tree node of /chosen; cpus names every machine CPU. */
-static void __init mk_register_cpus_from_host_tree(void)
-{
-	struct device_node *np;
-
-	np = of_get_child_by_name(of_chosen, "multikernel,host-tree");
-	if (!np)
-		return;
-	pr_info("multikernel: host tree names %d CPUs\n",
-		of_property_count_u64_elems(np, "cpus"));
-	mk_register_cpus_from(np, "cpus");
-	of_node_put(np);
 }
 
 static void __init mk_register_cpus_from(struct device_node *np,
@@ -119,6 +77,17 @@ static void __init mk_register_cpus_from(struct device_node *np,
 			break;
 		mk_arch_register_cpu(phys_id);
 	}
+}
+
+static void __init mk_register_cpus_from_host_tree(void)
+{
+	struct device_node *np;
+
+	np = of_get_child_by_name(of_chosen, "multikernel,host-tree");
+	if (!np)
+		return;
+	mk_register_cpus_from(np, "cpus");
+	of_node_put(np);
 }
 
 /*
@@ -151,57 +120,36 @@ void __init mk_register_cpus_from_manifest(void)
 		mk_register_cpus_from_host_tree();
 }
 
-/*
- * Restrict CPU masks to only include CPUs assigned to this instance.
- * CPUs are already registered during multikernel_parse_smp_config() via
- * topology_register_apic(), so we just need to restrict the present mask.
- */
 static int __init mk_restore_instance_cpus(struct mk_dt_config *config)
 {
 	mk_phys_cpu_t phys_cpu_id;
 	unsigned int i;
 	cpumask_var_t new_present;
 
-	if (mk_cpu_set_empty(config->cpus)) {
-		pr_debug("No CPU configuration in DTB\n");
+	if (mk_cpu_set_empty(config->cpus))
 		return 0;
-	}
 
-	pr_info("Before restriction: cpu_possible=%*pbl, cpu_present=%*pbl\n",
-		cpumask_pr_args(cpu_possible_mask),
-		cpumask_pr_args(cpu_present_mask));
-
-	if (!alloc_cpumask_var(&new_present, GFP_KERNEL)) {
-		pr_err("Failed to allocate CPU mask\n");
+	if (!alloc_cpumask_var(&new_present, GFP_KERNEL))
 		return -ENOMEM;
-	}
 
 	cpumask_clear(new_present);
 	mk_cpu_set_for_each(i, phys_cpu_id, config->cpus) {
 		int logical_cpu = arch_cpu_from_physical_id(phys_cpu_id);
 
-		if (logical_cpu >= 0) {
+		if (logical_cpu >= 0)
 			cpumask_set_cpu(logical_cpu, new_present);
-			pr_debug("Instance CPU: physical %llu -> logical %d\n",
-				 phys_cpu_id, logical_cpu);
-		} else {
+		else
 			pr_warn("Physical CPU %llu not found in topology\n",
 				phys_cpu_id);
-		}
 	}
 
 	/* Restrict present mask to only CPUs assigned to this instance */
 	cpumask_and(&__cpu_present_mask, &__cpu_present_mask, new_present);
 	free_cpumask_var(new_present);
 
-	pr_info("After restriction: cpu_possible=%*pbl, cpu_present=%*pbl\n",
-		cpumask_pr_args(cpu_possible_mask),
-		cpumask_pr_args(cpu_present_mask));
-
 	return 0;
 }
 
-/* Allocate this kernel's own IPI inbox and record where it lives */
 static int __init mk_instance_alloc_ipi(struct mk_instance *instance)
 {
 	size_t size = sizeof(struct mk_shared_data);
@@ -215,14 +163,9 @@ static int __init mk_instance_alloc_ipi(struct mk_instance *instance)
 	}
 	instance->ipi_phys = virt_to_phys(instance->ipi_data);
 	instance->ipi_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
-
-	pr_info("Allocated IPI buffer for instance %d: phys=0x%llx, pages=%u\n",
-		instance->id, (unsigned long long)instance->ipi_phys,
-		instance->ipi_pages);
 	return 0;
 }
 
-/* Let go of a ring another kernel allocated, before the record is freed */
 static void __init mk_instance_unmap_ipi(struct mk_instance *instance)
 {
 	if (!instance->ipi_data)
@@ -234,43 +177,26 @@ static void __init mk_instance_unmap_ipi(struct mk_instance *instance)
 }
 
 static int __init mk_copy_platform_devices(const struct mk_dt_config *config,
-					       struct mk_instance *instance)
+					   struct mk_instance *instance)
 {
 	struct mk_platform_device *src_dev, *dst_dev;
 
-	if (!config->platform_devices_valid || config->platform_device_count == 0) {
-		INIT_LIST_HEAD(&instance->platform_devices);
-		instance->platform_device_count = 0;
-		instance->platform_devices_valid = false;
-		pr_debug("No platform devices in DTB\n");
+	if (!config->platform_devices_valid)
 		return 0;
-	}
-
-	INIT_LIST_HEAD(&instance->platform_devices);
-	instance->platform_device_count = 0;
-	instance->platform_devices_valid = true;
 
 	list_for_each_entry(src_dev, &config->platform_devices, list) {
-		dst_dev = kzalloc(sizeof(*dst_dev), GFP_KERNEL);
-		if (!dst_dev) {
-			pr_err("Failed to allocate platform device entry\n");
+		dst_dev = kmemdup(src_dev, sizeof(*src_dev), GFP_KERNEL);
+		if (!dst_dev)
 			return -ENOMEM;
-		}
-
-		strncpy(dst_dev->hid, src_dev->hid, MK_PLATFORM_DEVICE_ID_LEN - 1);
-		dst_dev->hid[MK_PLATFORM_DEVICE_ID_LEN - 1] = '\0';
-		strncpy(dst_dev->name, src_dev->name, MK_PLATFORM_DEVICE_NAME_LEN - 1);
-		dst_dev->name[MK_PLATFORM_DEVICE_NAME_LEN - 1] = '\0';
 
 		list_add_tail(&dst_dev->list, &instance->platform_devices);
 		instance->platform_device_count++;
 	}
 
-	pr_info("Copied %d platform devices to self\n", instance->platform_device_count);
+	instance->platform_devices_valid = instance->platform_device_count > 0;
 	return 0;
 }
 
-/* A message ring the host describes in /chosen: its address and size */
 static bool __init mk_chosen_ring(const char *what, phys_addr_t *phys,
 				  u32 *pages)
 {
@@ -291,225 +217,200 @@ static bool __init mk_chosen_ring(const char *what, phys_addr_t *phys,
 	return *phys && *pages;
 }
 
-static int __init mk_restore_instance_ipi(struct mk_instance *instance)
+static int __init mk_instance_map_ipi(struct mk_instance *instance,
+				      const char *what)
 {
-	phys_addr_t ipi_phys;
-	u32 ipi_pages;
-	size_t ipi_size;
+	phys_addr_t phys;
+	size_t size;
+	u32 pages;
 
-	if (!mk_chosen_ring("ipi", &ipi_phys, &ipi_pages)) {
-		instance->ipi_data = NULL;
-		pr_debug("No IPI buffer in the boot tree\n");
-		return 0;
-	}
-	ipi_size = (size_t)ipi_pages << PAGE_SHIFT;
-	if (ipi_size < sizeof(struct mk_shared_data)) {
-		pr_err("IPI buffer is too small: %zu < %zu\n", ipi_size,
+	if (!mk_chosen_ring(what, &phys, &pages))
+		return -ENOENT;
+
+	size = (size_t)pages << PAGE_SHIFT;
+	if (size < sizeof(struct mk_shared_data)) {
+		pr_err("The %s buffer is too small: %zu < %zu\n", what, size,
 		       sizeof(struct mk_shared_data));
 		return -EINVAL;
 	}
 
-	instance->ipi_data = memremap(ipi_phys, ipi_size, MEMREMAP_WB);
+	instance->ipi_data = memremap(phys, size, MEMREMAP_WB);
 	if (!instance->ipi_data) {
-		pr_err("Failed to map IPI buffer at 0x%llx (pages: %u, size: %zu)\n",
-		       (unsigned long long)ipi_phys, ipi_pages, ipi_size);
+		pr_err("Failed to map the %s buffer at %pa (%u pages)\n", what,
+		       &phys, pages);
 		return -ENOMEM;
 	}
 
-	instance->ipi_phys = ipi_phys;
-	instance->ipi_pages = ipi_pages;
-	pr_info("Restored IPI buffer for the self instance: phys=0x%llx, pages=%u, size=%zu\n",
-		(unsigned long long)ipi_phys, ipi_pages, ipi_size);
-
+	instance->ipi_phys = phys;
+	instance->ipi_pages = pages;
 	return 0;
 }
 
 static int __init mk_restore_host_instance(void)
 {
 	struct mk_instance *hi;
-	phys_addr_t host_ipi_phys;
-	u32 host_ipi_pages;
-	size_t host_ipi_size;
-
-	if (!mk_chosen_ring("host-ipi", &host_ipi_phys, &host_ipi_pages)) {
-		pr_warn("No host IPI buffer in the boot tree (spawn won't be able to send to host)\n");
-		return -ENOENT;
-	}
-	host_ipi_size = (size_t)host_ipi_pages << PAGE_SHIFT;
+	int ret;
 
 	hi = mk_instance_alloc(0, "host");
 	if (!hi)
 		return -ENOMEM;
 
-	hi->ipi_data = memremap(host_ipi_phys, host_ipi_size, MEMREMAP_WB);
-	if (!hi->ipi_data) {
-		pr_err("Failed to map host IPI buffer at 0x%llx\n",
-		       (unsigned long long)host_ipi_phys);
+	ret = mk_instance_map_ipi(hi, "host-ipi");
+	if (ret)
 		goto err_free;
-	}
-	hi->ipi_phys = host_ipi_phys;
-	hi->ipi_pages = host_ipi_pages;
 
-	if (mk_instance_publish(hi)) {
+	ret = mk_instance_publish(hi);
+	if (ret) {
 		mk_instance_unmap_ipi(hi);
 		goto err_free;
 	}
-	/* The host is running, or this kernel would not be */
 	mk_instance_set_state(hi, MK_STATE_ACTIVE);
-
 	host_instance = hi;
-
-	pr_info("Restored host IPI buffer: phys=0x%llx, pages=%u\n",
-		(unsigned long long)host_ipi_phys, host_ipi_pages);
-	pr_info("Registered host instance (ID 0) for spawn→host communication\n");
-
 	return 0;
 
 err_free:
 	mk_instance_free(hi);
-	return -ENOMEM;
+	return ret;
 }
 
-/**
- * mk_instance_restore_from_manifest() - Restore this instance from the manifest
- *
- * Called during multikernel initialization in the spawned kernel to restore
- * the single DTB the host kernel placed in the manifest. The spawned
- * kernel receives exactly one DTB and parses the instance ID from it.
- *
- * Returns: 0 on success, negative error code on failure
- */
-int __init mk_instance_restore_from_manifest(void)
+static int __init mk_self_init_host(void)
 {
-	const void *dtb_virt;
-	int dtb_len;
-	int ret, cpu;
-	char cpus_buf[256];
 	struct mk_instance *instance;
-	struct mk_dt_config config;
-	int instance_id;
-	const char *instance_name;
+	int ret, cpu;
 
-	if (!mk_manifest_phys()) {
-		pr_info("No manifest available for multikernel DTB restoration\n");
+	instance = mk_instance_alloc(0, "");
+	if (!instance)
+		return -ENOMEM;
 
-		instance = mk_instance_alloc(0, "");
-		if (!instance) {
-			pr_err("Failed to allocate the self instance\n");
-			return -ENOMEM;
-		}
-		/* Initially, root owns all online CPUs (physical IDs) */
-		for_each_online_cpu(cpu) {
-			if (mk_cpu_set_add(instance->cpus,
-					   arch_cpu_physical_id(cpu)))
-				pr_warn("Failed to add CPU %d to the self instance\n",
-					cpu);
-		}
-		mk_cpu_set_format(cpus_buf, sizeof(cpus_buf), instance->cpus);
-		pr_info("Self instance initialized with CPUs (physical): %s\n",
-			cpus_buf);
-
-		ret = mk_instance_alloc_ipi(instance);
-		if (!ret)
-			ret = mk_instance_publish(instance);
-		if (ret) {
-			mk_instance_free(instance);
-			return ret;
-		}
-
-		mk_self = instance;
-
-		pr_info("Initialized self instance (id=0, name='/')\n");
-		return 0;
+	for_each_online_cpu(cpu) {
+		if (mk_cpu_set_add(instance->cpus, arch_cpu_physical_id(cpu)))
+			pr_warn("Failed to add CPU %d to the self instance\n",
+				cpu);
 	}
 
-	/*
-	 * The manifest is this kernel's boot device tree; the OF core keeps
-	 * the flattened copy it unflattened, so parse that one.
-	 */
-	dtb_virt = initial_boot_params;
-	if (!dtb_virt || !of_have_populated_dt()) {
-		pr_err("Boot device tree from the manifest was not unflattened\n");
-		return -ENOENT;
-	}
-	dtb_len = fdt_totalsize(dtb_virt);
-
-	pr_info("Restoring instance from the boot device tree (%d bytes)\n", dtb_len);
-
-	ret = mk_dt_extract_instance_info(dtb_virt, dtb_len, &instance_id, &instance_name);
+	ret = mk_instance_alloc_ipi(instance);
+	if (!ret)
+		ret = mk_instance_publish(instance);
 	if (ret) {
-		pr_err("Failed to extract instance info from DTB: %d\n", ret);
+		mk_instance_free(instance);
 		return ret;
 	}
 
-	pr_info("DTB contains instance ID %d, name '%s'\n", instance_id, instance_name);
+	mk_self = instance;
+	return 0;
+}
 
-	/* Parse DTB configuration - skip validation since host already validated */
-	mk_dt_config_init(&config);
+/* What the boot tree says this spawn has, made into its own record */
+static struct mk_instance * __init mk_self_from_config(int id, const char *name,
+						       struct mk_dt_config *config)
+{
+	struct mk_instance *instance;
+	int ret;
 
-	/* In the new flat format, the root node IS the instance node */
-	ret = mk_dt_parse(dtb_virt, dtb_len, &config);
-	if (ret) {
-		pr_err("Failed to parse DTB from manifest: %d\n", ret);
-		goto config_free;
-	}
+	ret = mk_restore_instance_cpus(config);
+	if (ret)
+		return ERR_PTR(ret);
 
-	ret = mk_restore_instance_cpus(&config);
-	if (ret) {
-		pr_err("Failed to restore CPU restrictions: %d\n", ret);
-		goto config_free;
-	}
+	instance = mk_instance_alloc(id, name);
+	if (!instance)
+		return ERR_PTR(-ENOMEM);
 
-	/* Create a new instance for this DTB */
-	instance = mk_instance_alloc(instance_id, instance_name);
-	if (!instance) {
-		ret = -ENOMEM;
-		goto config_free;
-	}
-
-	if (config.cpus && mk_cpu_set_copy(instance->cpus, config.cpus)) {
-		ret = -ENOMEM;
-		goto cleanup_instance;
+	if (config->cpus) {
+		ret = mk_cpu_set_copy(instance->cpus, config->cpus);
+		if (ret)
+			goto err_free;
 	}
 
 	/* The tree is the record of this kernel's PCI devices; the list stays empty */
 	instance->pci_devices_valid = true;
 
-	ret = mk_copy_platform_devices(&config, instance);
-	if (ret) {
-		pr_err("Failed to copy platform devices: %d\n", ret);
-		goto cleanup_instance;
-	}
+	ret = mk_copy_platform_devices(config, instance);
+	if (ret)
+		goto err_free;
 
-	ret = mk_restore_instance_ipi(instance);
-	if (ret) {
-		pr_err("Failed to restore IPI buffer: %d\n", ret);
-		goto cleanup_instance;
-	}
+	/* Without a ring of its own this kernel runs, and hears from nobody */
+	ret = mk_instance_map_ipi(instance, "ipi");
+	if (ret && ret != -ENOENT)
+		goto err_free;
 
 	ret = mk_instance_publish(instance);
 	if (ret) {
 		mk_instance_unmap_ipi(instance);
-		goto cleanup_instance;
+		goto err_free;
 	}
 
+	return instance;
+
+err_free:
+	mk_instance_free(instance);
+	return ERR_PTR(ret);
+}
+
+/*
+ * A spawn: the manifest is its boot device tree. The OF core keeps the
+ * flattened copy it unflattened, so parse that one.
+ */
+static int __init mk_self_restore_spawn(void)
+{
+	const void *fdt = initial_boot_params;
+	struct mk_instance *instance;
+	struct mk_dt_config config;
+	const char *name;
+	int id, ret;
+
+	if (!fdt || !of_have_populated_dt()) {
+		pr_err("Boot device tree from the manifest was not unflattened\n");
+		return -ENOENT;
+	}
+
+	ret = mk_dt_instance_info(fdt, &id, &name);
+	if (ret)
+		return ret;
+
+	mk_dt_config_init(&config);
+	ret = mk_dt_parse(fdt, fdt_totalsize(fdt), &config);
+	if (ret) {
+		pr_err("Failed to parse DTB from manifest: %d\n", ret);
+		goto out;
+	}
+
+	instance = mk_self_from_config(id, name, &config);
+	if (IS_ERR(instance)) {
+		ret = PTR_ERR(instance);
+		goto out;
+	}
 	mk_self = instance;
 
-	if (mk_restore_host_instance())
-		pr_warn("Failed to restore host instance (spawn→host communication unavailable)\n");
+	ret = mk_restore_host_instance();
+	if (ret)
+		pr_warn("No host instance, nothing can be sent to the host: %d\n",
+			ret);
 	else if (mk_self->ipi_data && mk_ipi_request_irq(host_instance))
 		pr_err("No interrupt for messages from the host, none will be taken\n");
 
-	pr_info("Successfully restored multikernel self instance %d ('%s') from the boot tree (%d bytes)\n",
-		instance_id, instance_name, dtb_len);
-	mk_dt_config_free(&config);
-	return 0;
-
-cleanup_instance:
-	mk_instance_free(instance);
-config_free:
+	pr_info("Restored self instance %d ('%s') from the boot tree\n", id,
+		name);
+	ret = 0;
+out:
 	mk_dt_config_free(&config);
 	return ret;
+}
+
+/**
+ * mk_instance_restore_from_manifest() - Set up the record of this kernel
+ *
+ * A spawn restores it from the boot tree its host placed in the manifest;
+ * a kernel without a manifest is the host and starts from what it booted
+ * with.
+ *
+ * Returns: 0 on success, negative error code on failure
+ */
+int __init mk_instance_restore_from_manifest(void)
+{
+	if (!mk_manifest_phys())
+		return mk_self_init_host();
+
+	return mk_self_restore_spawn();
 }
 
 /* Run at early_initcall to enforce CPU restrictions before per-CPU allocations */
@@ -627,8 +528,6 @@ bool mk_platform_device_allowed(const char *name, const char *hid)
 		    !strcmp(want, name))
 			allowed = true;
 		if (allowed) {
-			pr_info("Platform device '%s' is described by %pOF\n",
-				name ? name : hid, np);
 			of_node_put(np);
 			break;
 		}
