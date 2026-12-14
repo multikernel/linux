@@ -155,8 +155,8 @@ int mk_park_table_create(void)
 		t->apic_id[i++] = arch_cpu_physical_id(cpu);
 	memcpy(__va(t->code_phys), mk_cell_park_start, code);
 
-	pgt = mk_build_arena_pgtable(__va(t->cells_phys + nr * PAGE_SIZE),
-				     MK_PARK_PGTABLE_PAGES);
+	pgt = mk_build_pgtable(NULL, __va(t->cells_phys + nr * PAGE_SIZE),
+			       MK_PARK_PGTABLE_PAGES);
 	if (IS_ERR(pgt)) {
 		rc = PTR_ERR(pgt);
 		goto err_unmap;
@@ -173,7 +173,7 @@ int mk_park_table_create(void)
 		rc = mk_park_code_exec(t->code_phys);
 	if (rc)
 		goto err_pgt;
-	t->park_cr3 = mk_get_identity_cr3(pgt);
+	t->park_cr3 = __pa(pgt->pgd);
 
 	mk_park = t;
 	mk_park_pgt = pgt;
@@ -182,7 +182,7 @@ int mk_park_table_create(void)
 	return 0;
 
 err_pgt:
-	mk_free_identity_pgtable(pgt);
+	kfree(pgt);
 err_unmap:
 	mk_pool_unmap(phys, size);
 err_free:
@@ -221,7 +221,7 @@ int mk_park_table_destroy(void)
 
 	code_va = (unsigned long)__va(mk_park->code_phys);
 	WARN_ON_ONCE(set_memory_nx(code_va, 1) || set_memory_rw(code_va, 1));
-	mk_free_identity_pgtable(mk_park_pgt);
+	kfree(mk_park_pgt);
 	mk_park_pgt = NULL;
 
 	phys = __pa(mk_park);

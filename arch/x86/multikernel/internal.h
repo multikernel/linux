@@ -2,13 +2,24 @@
 #ifndef _ARCH_X86_MULTIKERNEL_INTERNAL_H
 #define _ARCH_X86_MULTIKERNEL_INTERNAL_H
 
+#include <linux/pgtable.h>
 #include <linux/types.h>
 #include <asm/multikernel.h>
 
-struct boot_params;
-struct mk_ident_pgtable;
 struct mk_instance;
-struct mk_spawn_context;
+
+/*
+ * A page table of 2M pages that a CPU runs on between kernels. Its pages
+ * come from an instance's control block or from an arena, and go back
+ * with it as a whole.
+ */
+struct mk_ident_pgtable {
+	pgd_t *pgd;
+	struct mk_instance *instance;
+	void *arena;
+	int nr_pages;
+	int max_pages;
+};
 
 /* Cell park loop, copied once into the park table's code page */
 extern char mk_cell_park_start[];
@@ -29,25 +40,20 @@ void mk_park_mark_faulty(u32 apic_id);
 bool mk_park_faulty(u32 apic_id);
 
 /* spawn.c: page table helpers the park table shares with spawn */
-struct mk_ident_pgtable *mk_build_arena_pgtable(void *arena, int pages);
+struct mk_ident_pgtable *mk_build_pgtable(struct mk_instance *instance,
+					  void *arena, int max_pages);
 int mk_add_trampoline_mapping(struct mk_ident_pgtable *pgt,
 			      unsigned long virt, unsigned long phys);
 unsigned long mk_default_page_offset(void);
 int mk_ident_map_range(struct mk_ident_pgtable *pgt, unsigned long start,
 		       unsigned long end);
-void mk_free_identity_pgtable(struct mk_ident_pgtable *pgt);
-unsigned long mk_get_identity_cr3(struct mk_ident_pgtable *pgt);
 
-/* spawn.c: an instance's spawn context, identity page table and trampoline */
-struct mk_spawn_context *mk_alloc_spawn_context(struct mk_instance *instance);
-struct boot_params *mk_spawn_context_boot_params(struct mk_spawn_context *ctx);
-void mk_set_spawn_context(struct mk_spawn_context *ctx,
-			  unsigned long identity_cr3,
-			  unsigned long kernel_entry,
-			  unsigned long park_table);
-struct mk_ident_pgtable *mk_build_identity_pgtable(struct mk_instance *instance);
-void *mk_setup_trampoline(struct mk_instance *instance,
-			  struct mk_ident_pgtable *pgt,
-			  unsigned long *phys_out);
+/* direct_boot.S: the trampoline and its entry for a secondary CPU */
+extern char multikernel_relocate_kernel_start[];
+extern char multikernel_relocate_kernel_end[];
+extern char mk_secondary_trampoline[];
+
+/* head_64.S: where a secondary enters this kernel, on its page table already */
+void multikernel_secondary_startup(void);
 
 #endif /* _ARCH_X86_MULTIKERNEL_INTERNAL_H */
