@@ -1,33 +1,45 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * arch/x86/multikernel/direct_boot.S - Trampoline for 64-bit to 64-bit transition
+ * What a CPU runs between kernels: position-independent code that is copied
+ * to where it runs.
  *
- * Copyright (C) 2025 Multikernel Technologies, Inc.
+ *   multikernel_relocate_kernel	boots a spawn kernel on its first CPU
+ *   mk_secondary_trampoline	takes a CPU into a kernel that is running
+ *   mk_cell_park			waits in a park table cell
  *
- * Position-independent code copied to pool memory for:
- *   1. Initial spawn boot (multikernel_relocate_kernel)
- *   2. Secondary CPU wakeup (mk_secondary_trampoline)
- *   3. The park table's wait loop (mk_cell_park)
  */
 
-#include <linux/linkage.h>
 #include <linux/annotate.h>
+#include <linux/linkage.h>
+
 #include <asm/asm-offsets.h>
+#include <asm/msr.h>
 #include <asm/multikernel.h>
+#include <asm/nospec-branch.h>
 #include <asm/page_types.h>
 #include <asm/processor-flags.h>
-#include <asm/msr.h>
 #include <asm/segment.h>
-#include <asm/nospec-branch.h>
 #include <asm/unwind_hints.h>
 
-.section .text..multikernel_relocate,"ax"
-.code64
+/*
+ * Flat 64-bit code and data, at __KERNEL_CS and __KERNEL_DS. They come with
+ * Accessed set: setting it on first load is a locked write, a split lock
+ * (#AC) if a descriptor crosses a cache line and a fault if the table is
+ * read-only.
+ */
+#define MK_GDT_CS	0x00af9b000000ffff
+#define MK_GDT_DS	0x00cf93000000ffff
 
+#define COM1_DATA	0x3f8
+#define COM1_LSR	0x3fd
+#define COM1_LSR_THRE	0x20		/* transmit holding register empty */
 
-.globl multikernel_relocate_kernel_start
+	.section .text..multikernel_relocate, "ax"
+	.code64
 
+	.globl multikernel_relocate_kernel_start
 multikernel_relocate_kernel_start:
+
 /*
  * multikernel_relocate_kernel - Initial spawn boot trampoline
  *
@@ -46,17 +58,15 @@ SYM_CODE_START_NOALIGN(multikernel_relocate_kernel)
 	movq	%rsi, %r15
 	movq	%rdx, %r14
 
-	/* Temporary stack at top of this page */
+	/* A stack at the top of this page, with the GDT's descriptor on it */
 	movq	%rcx, %rsp
-	andq	$~(PAGE_SIZE-1), %rsp
-	addq	$PAGE_SIZE, %rsp
-	subq	$16, %rsp
+	andq	$~(PAGE_SIZE - 1), %rsp
+	addq	$(PAGE_SIZE - 16), %rsp
 
-	/* GDT base must be patched - code is position-independent */
-	leaq	mk_gdt_entries(%rip), %rbx
-	leaq	mk_gdt_64(%rip), %rax
-	movq	%rbx, 2(%rax)
-	lgdt	(%rax)
+	leaq	mk_gdt(%rip), %rax
+	movw	$(mk_gdt_end - mk_gdt - 1), (%rsp)
+	movq	%rax, 2(%rsp)
+	lgdt	(%rsp)
 
 	pushq	$__KERNEL_CS
 	leaq	.Lcs_reloaded(%rip), %rax
@@ -75,7 +85,6 @@ SYM_CODE_START_NOALIGN(multikernel_relocate_kernel)
 	movl	%eax, %fs
 	movl	%eax, %gs
 
-	xorl	%eax, %eax
 	xorl	%edx, %edx
 	movl	$MSR_GS_BASE, %ecx
 	wrmsr
@@ -124,7 +133,6 @@ SYM_CODE_END(multikernel_relocate_kernel)
  * Args: %rdi=identity_cr3, %rsi=entry, %rdx=gs_base, %rcx=stack,
  *       %r8=trampoline_phys, %r9=spawn_cr3
  */
-	.globl mk_secondary_trampoline
 SYM_CODE_START_NOALIGN(mk_secondary_trampoline)
 	UNWIND_HINT_END_OF_STACK
 	ENDBR
@@ -133,7 +141,7 @@ SYM_CODE_START_NOALIGN(mk_secondary_trampoline)
 	movq	%cr3, %rax
 	movq	%rax, %cr3
 
-	/* Stack now accessible (vmalloc mapped in spawn_cr3) */
+	/* The stack is mapped from here on */
 	movq	%rcx, %rsp
 	xorq	%rbp, %rbp
 
@@ -222,9 +230,9 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_cell_park_identity)
 	leaq	MK_CELL_gdt_entries(%r12), %rdi
 	movq	$0, (%rdi)
 	movq	$0, 8(%rdi)
-	movabsq	$0x00af9b000000ffff, %rax	/* __KERNEL_CS, accessed */
+	movabsq	$MK_GDT_CS, %rax
 	movq	%rax, 16(%rdi)
-	movabsq	$0x00cf93000000ffff, %rax	/* __KERNEL_DS, accessed */
+	movabsq	$MK_GDT_DS, %rax
 	movq	%rax, 24(%rdi)
 	leaq	MK_CELL_gdt(%r12), %rdx
 	movw	$(4 * 8 - 1), (%rdx)
@@ -348,11 +356,11 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_cell_park_fault)
 	testb	%al, %al
 	jz	3f
 	movb	%al, %ah
-	movw	$0x3fd, %dx		/* COM1 line status */
+	movw	$COM1_LSR, %dx
 2:	inb	%dx, %al
-	testb	$0x20, %al		/* transmit holding register empty */
+	testb	$COM1_LSR_THRE, %al
 	jz	2b
-	movw	$0x3f8, %dx
+	movw	$COM1_DATA, %dx
 	movb	%ah, %al
 	outb	%al, %dx
 	jmp	1b
@@ -368,27 +376,15 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_cell_park_nmi)
 	iretq
 SYM_CODE_END(mk_cell_park_nmi)
 
-
-
 	.section .data..multikernel_relocate, "a"
-	.balign 16
 
-mk_gdt_64:
-	.word	mk_gdt_entries_end - mk_gdt_entries - 1
-	.quad	mk_gdt_entries
-
-	/*
-	 * Descriptors come with Accessed set: setting it on first load is a
-	 * locked write, a split lock (#AC) if a descriptor crosses a cache
-	 * line and a fault if the table is read-only.
-	 */
 	.balign 16
-mk_gdt_entries:
-	.quad	0x0000000000000000
-	.quad	0x0000000000000000
-	.quad	0x00af9b000000ffff
-	.quad	0x00cf93000000ffff
-mk_gdt_entries_end:
+mk_gdt:
+	.quad	0
+	.quad	0
+	.quad	MK_GDT_CS
+	.quad	MK_GDT_DS
+mk_gdt_end:
 
 	/* The park code page copy reaches this at its link-time offset */
 mk_cell_park_msg:
