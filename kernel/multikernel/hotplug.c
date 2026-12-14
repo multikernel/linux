@@ -12,6 +12,8 @@
  * - Spawn kernel adds resources after receiving them from host kernel
  */
 
+#define pr_fmt(fmt) "Multikernel hotplug: " fmt
+
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/cpu.h>
@@ -40,7 +42,7 @@ static const char mk_mem_resource_name[] = "System RAM (multikernel)";
 static void mk_account_cpu_online(mk_phys_cpu_t cpu_id)
 {
 	if (mk_self->cpus && mk_cpu_set_add(mk_self->cpus, cpu_id))
-		pr_warn("Multikernel hotplug: Failed to track CPU %llu\n",
+		pr_warn("Failed to track CPU %llu\n",
 			cpu_id);
 }
 
@@ -71,9 +73,6 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 	int logical_cpu;
 	int ret;
 
-	pr_info("Multikernel hotplug: Adding CPU %llu (numa=%d, flags=0x%x)\n",
-		cpu_id, (int)numa_node, flags);
-
 	logical_cpu = mk_cpu_to_logical(cpu_id);
 	if (logical_cpu < 0) {
 		/*
@@ -84,7 +83,7 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 		 */
 		logical_cpu = arch_cpu_from_physical_id(cpu_id);
 		if (logical_cpu < 0) {
-			pr_err("Multikernel hotplug: CPU %llu is not in this kernel's pool\n",
+			pr_err("CPU %llu is not in this kernel's pool\n",
 			       cpu_id);
 			return -ENODEV;
 		}
@@ -92,7 +91,7 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 	}
 
 	if (cpu_online(logical_cpu)) {
-		pr_warn("Multikernel hotplug: CPU %d (phys %llu) already online\n",
+		pr_warn("CPU %d (phys %llu) already online\n",
 			logical_cpu, cpu_id);
 		mk_account_cpu_online(cpu_id);
 		return 0;
@@ -103,7 +102,7 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 		c->hotpluggable = true;
 		ret = register_cpu(c, logical_cpu);
 		if (ret) {
-			pr_err("Multikernel hotplug: Failed to register CPU %d: %d\n",
+			pr_err("Failed to register CPU %d: %d\n",
 			       logical_cpu, ret);
 			return ret;
 		}
@@ -111,16 +110,14 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 
 	ret = add_cpu(logical_cpu);
 	if (ret < 0) {
-		pr_err("Multikernel hotplug: Failed to add CPU %d (phys %llu): %d\n",
+		pr_err("Failed to add CPU %d (phys %llu): %d\n",
 		       logical_cpu, cpu_id, ret);
 		return ret;
 	}
 
 	mk_account_cpu_online(cpu_id);
 
-	pr_info("Multikernel hotplug: Successfully added CPU %d (phys %llu)\n",
-		logical_cpu, cpu_id);
-
+	pr_info("Successfully added CPU %d (phys %llu)\n", logical_cpu, cpu_id);
 	return 0;
 }
 
@@ -131,25 +128,25 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id)
 
 	logical_cpu = mk_cpu_to_logical(cpu_id);
 	if (logical_cpu < 0) {
-		pr_err("Multikernel hotplug: Physical CPU %llu not found\n", cpu_id);
+		pr_err("Physical CPU %llu not found\n", cpu_id);
 		return -ENODEV;
 	}
 
 	if (!cpu_online(logical_cpu)) {
-		pr_warn("Multikernel hotplug: CPU %d (phys %llu) already offline\n",
+		pr_warn("CPU %d (phys %llu) already offline\n",
 			logical_cpu, cpu_id);
 		mk_account_cpu_offline(cpu_id);
 		return 0;
 	}
 
 	if (!arch_cpu_is_hotpluggable(logical_cpu)) {
-		pr_err("Multikernel hotplug: CPU %llu cannot leave this kernel\n", cpu_id);
+		pr_err("CPU %llu cannot leave this kernel\n", cpu_id);
 		return -EINVAL;
 	}
 
 	ret = depart_cpu(logical_cpu);
 	if (ret < 0) {
-		pr_err("Multikernel hotplug: Failed to remove CPU %d (phys %llu): %d\n",
+		pr_err("Failed to remove CPU %d (phys %llu): %d\n",
 		       logical_cpu, cpu_id, ret);
 		return ret;
 	}
@@ -162,9 +159,7 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id)
 	 */
 	set_cpu_present(logical_cpu, false);
 
-	pr_info("Multikernel hotplug: Successfully removed CPU %d (phys %llu)\n",
-		logical_cpu, cpu_id);
-
+	pr_info("Successfully removed CPU %d (phys %llu)\n", logical_cpu, cpu_id);
 	return 0;
 }
 
@@ -265,13 +260,13 @@ static int mk_mem_node(u32 numa_node)
 
 	if (nid < 0 || nid >= MAX_NUMNODES) {
 		if (numa_node != (u32)NUMA_NO_NODE)
-			pr_warn("Multikernel hotplug: NUMA node %u out of range, using node 0\n",
+			pr_warn("NUMA node %u out of range, using node 0\n",
 				numa_node);
 		return 0;
 	}
 
 	if (!node_online(nid) && try_online_node(nid) < 0) {
-		pr_warn("Multikernel hotplug: Failed to online node %d, using node 0\n",
+		pr_warn("Failed to online node %d, using node 0\n",
 			nid);
 		return 0;
 	}
@@ -291,12 +286,9 @@ static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_typ
 	size = PFN_PHYS(nr_pages);
 
 	online_type = mem_type & MK_MEM_NORMAL ? MMOP_ONLINE_KERNEL : MMOP_ONLINE_MOVABLE;
-	pr_info("Multikernel hotplug: Adding memory 0x%llx-0x%llx (%llu MB) numa=%d type=0x%x\n",
-		phys_addr, phys_addr + size - 1, size >> 20,
-		(int)numa_node, mem_type);
 
 	if (!IS_ALIGNED(phys_addr | size, MHP_SUBSECTIONS_ALIGN)) {
-		pr_err("Multikernel hotplug: Memory 0x%llx+0x%llx not aligned to 0x%lx\n",
+		pr_err("Memory 0x%llx+0x%llx not aligned to 0x%lx\n",
 		       phys_addr, size, MHP_SUBSECTIONS_ALIGN);
 		return -EINVAL;
 	}
@@ -306,7 +298,7 @@ static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_typ
 	for (i = 0; i < n; i++) {
 		ret = mk_mem_piece_add(nid, &piece[i], online_type);
 		if (ret < 0) {
-			pr_err("Multikernel hotplug: Failed to add memory at 0x%llx: %d\n",
+			pr_err("Failed to add memory at 0x%llx: %d\n",
 			       piece[i].start, ret);
 			while (i--)
 				mk_mem_piece_remove(&piece[i]);
@@ -314,8 +306,6 @@ static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_typ
 		}
 	}
 
-	pr_info("Multikernel hotplug: Successfully added and onlined memory at 0x%llx\n",
-		phys_addr);
 	return 0;
 }
 
@@ -330,11 +320,8 @@ static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages)
 	phys_addr = PFN_PHYS(start_pfn);
 	size = PFN_PHYS(nr_pages);
 
-	pr_info("Multikernel hotplug: Removing memory 0x%llx-0x%llx (%llu MB)\n",
-		phys_addr, phys_addr + size - 1, size >> 20);
-
 	if (!IS_ALIGNED(phys_addr | size, MHP_SUBSECTIONS_ALIGN)) {
-		pr_err("Multikernel hotplug: Memory 0x%llx+0x%llx not aligned to 0x%lx\n",
+		pr_err("Memory 0x%llx+0x%llx not aligned to 0x%lx\n",
 		       phys_addr, size, MHP_SUBSECTIONS_ALIGN);
 		return -EINVAL;
 	}
@@ -349,7 +336,7 @@ static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages)
 	for (i = 0; i < n; i++) {
 		ret = mk_mem_piece_remove(&piece[i]);
 		if (ret < 0) {
-			pr_err("Multikernel hotplug: Failed to remove memory at 0x%llx: %d\n",
+			pr_err("Failed to remove memory at 0x%llx: %d\n",
 			       piece[i].start, ret);
 			while (i--)
 				mk_mem_piece_add(nid, &piece[i], online_type);
@@ -357,7 +344,6 @@ static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages)
 		}
 	}
 
-	pr_info("Multikernel hotplug: Successfully removed memory at 0x%llx\n", phys_addr);
 	return 0;
 }
 
@@ -382,7 +368,7 @@ static int mk_device_bind_to(struct pci_dev *pdev, const char *name)
 
 	drv = driver_find(name, &pci_bus_type);
 	if (!drv) {
-		pci_err(pdev, "Multikernel hotplug: Driver %s not found\n", name);
+		pci_err(pdev, "Driver %s not found\n", name);
 		return -ENOENT;
 	}
 
@@ -420,14 +406,14 @@ static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
 
 	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
 	if (!pdev) {
-		pr_err("Multikernel hotplug: PCI device %04x:%02x:%02x.%x not found\n",
+		pr_err("PCI device %04x:%02x:%02x.%x not found\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return -ENODEV;
 	}
 
 	ret = mk_lease_unbind(pdev);
 	if (ret) {
-		pci_err(pdev, "Multikernel hotplug: still in use by an instance: %d\n",
+		pci_err(pdev, "still in use by an instance: %d\n",
 			ret);
 		goto out;
 	}
@@ -437,7 +423,7 @@ static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
 	else
 		ret = mk_device_bind_default(pdev);
 	if (ret)
-		pci_err(pdev, "Multikernel hotplug: not bound in this kernel: %d\n",
+		pci_err(pdev, "not bound in this kernel: %d\n",
 			ret);
 out:
 	pci_dev_put(pdev);
@@ -451,14 +437,14 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 
 	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
 	if (!pdev) {
-		pr_err("Multikernel hotplug: PCI device %04x:%02x:%02x.%x not found\n",
+		pr_err("PCI device %04x:%02x:%02x.%x not found\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return -ENODEV;
 	}
 
 	/* Never lent, so its driver stays */
 	if (pci_is_bridge(pdev)) {
-		pci_err(pdev, "Multikernel hotplug: a bridge stays with this kernel\n");
+		pci_err(pdev, "a bridge stays with this kernel\n");
 		ret = -EINVAL;
 		goto out;
 	}
@@ -473,7 +459,7 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 	/* Held, so that no driver of this kernel takes it back by itself */
 	held = mk_lease_bind(pdev);
 	if (held)
-		pci_warn(pdev, "Multikernel hotplug: not held for instances: %d\n",
+		pci_warn(pdev, "not held for instances: %d\n",
 			 held);
 out:
 	pci_dev_put(pdev);
@@ -590,7 +576,7 @@ static void mk_hotplug_work_fn(struct work_struct *work)
 	ret = mk_send_message(hp->sender_instance_id, MK_MSG_RESOURCE, MK_RES_ACK,
 			      &ack, sizeof(ack));
 	if (ret < 0)
-		pr_warn("Multikernel hotplug: Failed to send ACK op=0x%x resource=%llu: %d\n",
+		pr_warn("Failed to send ACK op=0x%x resource=%llu: %d\n",
 			hp->operation, hp->resource_id, ret);
 
 	kfree(hp);
@@ -655,17 +641,17 @@ static void mk_resource_msg_handler(struct mk_instance *from, u32 msg_type, u32 
 	if (subtype != MK_RES_ACK) {
 		ret = mk_hotplug_queue(from, subtype, payload, payload_len);
 		if (ret < 0)
-			pr_err("Multikernel hotplug: Request 0x%x of instance %d not taken: %d\n",
+			pr_err("Request 0x%x of instance %d not taken: %d\n",
 			       subtype, from->id, ret);
 		return;
 	}
 
 	if (payload_len < sizeof(*ack)) {
-		pr_warn("Multikernel hotplug: Invalid ACK payload size: %u\n", payload_len);
+		pr_warn("Invalid ACK payload size: %u\n", payload_len);
 		return;
 	}
 
-	pr_info("Multikernel hotplug: ACK op=0x%x resource=%llu result=%d\n",
+	pr_info("ACK op=0x%x resource=%llu result=%d\n",
 		ack->operation, ack->resource_id, (int)ack->result);
 	mk_msg_pending_complete(MK_MSG_RESOURCE, ack->operation,
 				ack->resource_id, ack->result);
@@ -687,16 +673,13 @@ int __init mk_hotplug_init(void)
 {
 	int ret;
 
-	pr_info("Initializing multikernel hotplug subsystem\n");
-
 	/* Register handler for resource management messages */
 	ret = mk_register_msg_handler(MK_MSG_RESOURCE, mk_resource_msg_handler, NULL);
 	if (ret < 0) {
-		pr_err("Failed to register multikernel hotplug message handler: %d\n", ret);
+		pr_err("Failed to register the message handler: %d\n", ret);
 		return ret;
 	}
 
-	pr_info("Multikernel hotplug subsystem initialized\n");
 	return 0;
 }
 
@@ -731,7 +714,7 @@ int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
 	 */
 	logical_cpu = mk_cpu_to_logical(cpu_id);
 	if (logical_cpu < 0 || !cpu_online(logical_cpu)) {
-		pr_err("Multikernel hotplug: CPU %llu must be online to join the pool\n",
+		pr_err("CPU %llu must be online to join the pool\n",
 		       cpu_id);
 		return -EINVAL;
 	}
@@ -768,13 +751,13 @@ int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 	int ret;
 
 	if (!mk_cpu_set_contains(mk_pool->cpus, cpu_id)) {
-		pr_err("Multikernel hotplug: CPU %llu is not free in the pool\n",
+		pr_err("CPU %llu is not free in the pool\n",
 		       cpu_id);
 		return -EBUSY;
 	}
 
 	if (mk_arch_cpu_unclaimed(cpu_id)) {
-		pr_err("Multikernel hotplug: CPU %llu is not one this kernel can run on\n",
+		pr_err("CPU %llu is not one this kernel can run on\n",
 		       cpu_id);
 		return -EINVAL;
 	}
@@ -813,7 +796,7 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 	held = pdev && mk_lease_held(pdev);
 	pci_dev_put(pdev);
 	if (held) {
-		pr_err("Multikernel hotplug: %04x:%02x:%02x.%x is not this kernel's to give\n",
+		pr_err("%04x:%02x:%02x.%x is not this kernel's to give\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return -EBUSY;
 	}
@@ -825,10 +808,10 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 	ret = mk_root_add_pci_device(domain, bus, devfn, label);
 	if (ret && ret != -EEXIST) {
 		/* Untracked, the device would belong to neither side */
-		pr_err("Multikernel hotplug: device %04x:%02x:%02x.%x not tracked in pool: %d\n",
+		pr_err("device %04x:%02x:%02x.%x not tracked in pool: %d\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
 		if (mk_do_device_add(domain, bus, devfn, NULL, 0))
-			pr_err("Multikernel hotplug: device %04x:%02x:%02x.%x could not be rebound to this kernel\n",
+			pr_err("device %04x:%02x:%02x.%x could not be rebound to this kernel\n",
 			       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return ret;
 	}
@@ -852,7 +835,7 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 	int ret;
 
 	if (!mk_root_has_pci_device(domain, bus, devfn)) {
-		pr_err("Multikernel hotplug: device %04x:%02x:%02x.%x is not free in the pool\n",
+		pr_err("device %04x:%02x:%02x.%x is not free in the pool\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return -EBUSY;
 	}
@@ -863,7 +846,7 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 
 	ret = mk_root_del_pci_device(domain, bus, devfn);
 	if (ret)
-		pr_warn("Multikernel hotplug: device %04x:%02x:%02x.%x not dropped from pool: %d\n",
+		pr_warn("device %04x:%02x:%02x.%x not dropped from pool: %d\n",
 			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
 
 	return 0;
@@ -915,7 +898,7 @@ static int mk_stopped_cpu_remove(struct mk_instance *instance,
 	 */
 	ret = mk_repark_cpu_to_host(instance, cpu_id);
 	if (ret < 0) {
-		pr_err("Multikernel hotplug: CPU %llu not reparked to host: %d\n",
+		pr_err("CPU %llu not reparked to host: %d\n",
 		       cpu_id, ret);
 		return ret;
 	}
@@ -955,7 +938,7 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 	 */
 	ret = mk_repark_cpu_to_host(instance, cpu_id);
 	if (ret < 0) {
-		pr_err("Multikernel hotplug: CPU %llu offline in instance %d but not reparked to host: %d\n",
+		pr_err("CPU %llu offline in instance %d but not reparked to host: %d\n",
 		       cpu_id, instance->id, ret);
 		return ret;
 	}
@@ -1010,7 +993,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 	 * publishing a wakeup for any other CPU can only time out.
 	 */
 	if (!mk_cpu_set_contains(mk_pool->cpus, cpu_id)) {
-		pr_err("Multikernel hotplug: CPU %llu is not in this kernel's pool\n",
+		pr_err("CPU %llu is not in this kernel's pool\n",
 		       cpu_id);
 		return -EBUSY;
 	}
@@ -1018,7 +1001,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 	/* The instance's kernel has that CPU disabled, and cannot say why */
 	if (!mk_cpu_set_empty(instance->cpus) &&
 	    !mk_cpus_same_kind(cpu_id, mk_cpu_set_first(instance->cpus))) {
-		pr_err("Multikernel hotplug: CPU %llu is not of the same kind as the CPUs of instance %d\n",
+		pr_err("CPU %llu is not of the same kind as the CPUs of instance %d\n",
 		       cpu_id, instance->id);
 		return -EINVAL;
 	}
@@ -1035,7 +1018,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 	 */
 	ret = mk_repark_cpu_to_instance(instance, cpu_id);
 	if (ret < 0) {
-		pr_err("Multikernel hotplug: Failed to repark CPU %llu to instance %d: %d\n",
+		pr_err("Failed to repark CPU %llu to instance %d: %d\n",
 		       cpu_id, instance->id, ret);
 		goto forbid;
 	}
@@ -1054,7 +1037,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 	}
 
 	if (mk_cpu_set_add(instance->cpus, cpu_id))
-		pr_warn("Multikernel hotplug: Failed to track CPU %llu in instance %d\n",
+		pr_warn("Failed to track CPU %llu in instance %d\n",
 			cpu_id, instance->id);
 	mk_cpu_set_del(mk_pool->cpus, cpu_id);
 	return 0;
@@ -1333,7 +1316,7 @@ int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 
 	/* Not one kept with an instance that may still be running */
 	if (!mk_root_has_pci_device(domain, bus, devfn)) {
-		pr_err("Multikernel hotplug: Device %04x:%02x:%02x.%x is not free in the pool\n",
+		pr_err("Device %04x:%02x:%02x.%x is not free in the pool\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		ret = -EBUSY;
 		goto out;
@@ -1385,7 +1368,7 @@ static int mk_running_device_remove(struct mk_instance *instance, u16 domain,
 
 	ret = mk_instance_remove_pci_device(instance, domain, bus, devfn);
 	if (ret < 0)
-		pr_warn("Multikernel hotplug: Device %04x:%02x:%02x.%x removed from instance %d but still tracked there: %d\n",
+		pr_warn("Device %04x:%02x:%02x.%x removed from instance %d but still tracked there: %d\n",
 			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn),
 			instance->id, ret);
 	ret = 0;
