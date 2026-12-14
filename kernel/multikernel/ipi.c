@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (C) 2025 Multikernel Technologies, Inc. All rights reserved
+ * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved
  */
-#include <linux/module.h>
+#define pr_fmt(fmt) "multikernel: " fmt
+
+#include <linux/export.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -10,16 +12,25 @@
 #include <linux/smp.h>
 #include <linux/percpu.h>
 #include <linux/ratelimit.h>
-#include <linux/spinlock.h>
+#include <linux/rculist.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
 #include <linux/multikernel.h>
 #include <linux/kexec.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include "internal.h"
 
-/* Callback management */
-static struct mk_ipi_handler *mk_handlers;
-static raw_spinlock_t mk_handlers_lock = __RAW_SPIN_LOCK_UNLOCKED(mk_handlers_lock);
+struct mk_ipi_handler {
+	struct list_head list;
+	mk_ipi_callback_t callback;
+	void *context;
+	unsigned int ipi_type;
+};
+
+/* Walked under RCU by a drain, which runs with interrupts off */
+static LIST_HEAD(mk_handlers);
+static DEFINE_MUTEX(mk_handlers_lock);
 
 static DEFINE_PER_CPU(bool, mk_draining);
 static DEFINE_RATELIMIT_STATE(mk_ipi_full_rs, DEFAULT_RATELIMIT_INTERVAL, 1);
@@ -38,7 +49,7 @@ static inline unsigned int mk_ring_idx(unsigned int i)
  * mk_ipi_rx_add - Start draining a child's to_parent ring
  * @instance: Child about to run, with its rings freshly cleared
  *
- * Returns 0, or a negative error code if the message line of the link
+ * Return: 0, or a negative error code if the message line of the link
  * cannot be had.
  */
 int mk_ipi_rx_add(struct mk_instance *instance)
@@ -72,7 +83,7 @@ void mk_ipi_rx_del(struct mk_instance *instance)
  * re-spawns. Allocating it again is a no-op. It is pool memory: a spawn
  * that takes over keeps it as its own ring.
  *
- * Returns 0 on success, -ENOMEM on failure.
+ * Return: 0 on success, -ENOMEM on failure.
  */
 int mk_instance_alloc_ring(struct mk_instance *instance)
 {
@@ -111,22 +122,23 @@ void mk_instance_free_ring(struct mk_instance *instance)
 }
 
 /**
- * multikernel_register_handler - Register a callback for multikernel IPI
- * @callback: Function to call when IPI is received
+ * multikernel_register_handler - Register the handler of an IPI type
+ * @callback: Function to call for each message, with interrupts off
  * @ctx: Context pointer passed to the callback
  * @ipi_type: IPI type this handler should process
  *
- * Returns pointer to handler on success, NULL on failure
+ * Return: the handler, or NULL on failure.
  */
-struct mk_ipi_handler *multikernel_register_handler(mk_ipi_callback_t callback, void *ctx, unsigned int ipi_type)
+struct mk_ipi_handler *multikernel_register_handler(mk_ipi_callback_t callback,
+						    void *ctx,
+						    unsigned int ipi_type)
 {
 	struct mk_ipi_handler *handler;
-	unsigned long flags;
 
 	if (!callback)
 		return NULL;
 
-	handler = kzalloc(sizeof(*handler), GFP_KERNEL);
+	handler = kzalloc_obj(*handler, GFP_KERNEL);
 	if (!handler)
 		return NULL;
 
@@ -134,46 +146,30 @@ struct mk_ipi_handler *multikernel_register_handler(mk_ipi_callback_t callback, 
 	handler->context = ctx;
 	handler->ipi_type = ipi_type;
 
-	raw_spin_lock_irqsave(&mk_handlers_lock, flags);
-	handler->next = mk_handlers;
-	mk_handlers = handler;
-	raw_spin_unlock_irqrestore(&mk_handlers_lock, flags);
-
+	guard(mutex)(&mk_handlers_lock);
+	list_add_rcu(&handler->list, &mk_handlers);
 	return handler;
 }
-EXPORT_SYMBOL(multikernel_register_handler);
+EXPORT_SYMBOL_GPL(multikernel_register_handler);
 
 /**
- * multikernel_unregister_handler - Unregister a multikernel IPI callback
+ * multikernel_unregister_handler - Unregister the handler of an IPI type
  * @handler: Handler pointer returned from multikernel_register_handler
  *
- * Must not be called from a multikernel IPI callback.
+ * The callback is not running any more when this returns. Must not be
+ * called from a multikernel IPI callback.
  */
 void multikernel_unregister_handler(struct mk_ipi_handler *handler)
 {
-	struct mk_ipi_handler **pp, *p;
-	unsigned long flags;
-
 	if (!handler)
 		return;
 
-	raw_spin_lock_irqsave(&mk_handlers_lock, flags);
-	pp = &mk_handlers;
-	while ((p = *pp) != NULL) {
-		if (p == handler) {
-			*pp = p->next;
-			break;
-		}
-		pp = &p->next;
-	}
-	raw_spin_unlock_irqrestore(&mk_handlers_lock, flags);
-
-	/* A drain calls the handler unlocked, with interrupts off throughout */
+	scoped_guard(mutex, &mk_handlers_lock)
+		list_del_rcu(&handler->list);
 	synchronize_rcu();
-
-	kfree(p);
+	kfree(handler);
 }
-EXPORT_SYMBOL(multikernel_unregister_handler);
+EXPORT_SYMBOL_GPL(multikernel_unregister_handler);
 
 /**
  * mk_arm_force_halt - Post the force-halt marker for an instance
@@ -201,16 +197,16 @@ void mk_arm_force_halt(struct mk_instance *instance)
 }
 
 /**
- * mk_ipi_send_by_id - Send data to another instance via IPI
+ * mk_ipi_send_by_id - Send data to an instance known by its ID
  * @instance_id: Target multikernel instance ID
  * @data: Pointer to data to send
  * @data_size: Size of data
  * @type: User-defined type identifier
  *
- * This function enqueues data into the target instance's IPI ring buffer
- * and sends an IPI to notify the target CPU.
+ * Looking the ID up takes a mutex, so use mk_ipi_send() with interrupts
+ * off.
  *
- * Returns 0 on success, negative error code on failure
+ * Return: 0 on success, negative error code on failure.
  */
 int mk_ipi_send_by_id(int instance_id, void *data, size_t data_size, unsigned long type)
 {
@@ -225,53 +221,56 @@ int mk_ipi_send_by_id(int instance_id, void *data, size_t data_size, unsigned lo
 	return ret;
 }
 
-/*
- * The same for a caller that holds a reference to @instance. Looking an
- * instance up by ID takes a mutex; this does not sleep, so it is the one
- * to use with interrupts off.
+static struct mk_ipi_ring *mk_ipi_tx_ring(struct mk_instance *peer)
+{
+	struct mk_shared_data *ipi_data;
+
+	if (peer == host_instance) {
+		ipi_data = READ_ONCE(mk_self->ipi_data);
+		return ipi_data ? &ipi_data->to_parent : NULL;
+	}
+	ipi_data = READ_ONCE(peer->ipi_data);
+	return ipi_data ? &ipi_data->to_child : NULL;
+}
+
+/**
+ * mk_ipi_send - Queue data on the ring to an instance and ring its doorbell
+ * @instance: Target instance, a reference held by the caller
+ * @data: Pointer to data to send
+ * @data_size: Size of data
+ * @type: User-defined type identifier
+ *
+ * Does not sleep, so it can be called with interrupts off.
+ *
+ * Return: 0 on success, -EHOSTDOWN if @instance is not running, -ENOSPC
+ * if its ring is full, or another negative error code.
  */
 int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
 		unsigned long type)
 {
-	struct mk_shared_data *ipi_data;
 	struct mk_ipi_ring *ring;
 	struct mk_ipi_data *slot;
-	int instance_id = instance->id;
 	unsigned int head, next_head, tail;
 
-	/* Messages go only to a running kernel, as only a running one drains them */
 	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE || READ_ONCE(instance->silent))
 		return -EHOSTDOWN;
 	if (data_size > MK_MAX_DATA_SIZE)
 		return -EINVAL;
 
-	/* Our own to_child ring has our parent as its producer */
 	if (instance == mk_self)
 		return -EINVAL;
 
-	/*
-	 * The link to the parent lives in this kernel's own shared area,
-	 * the one to a child in that child's, which is pinned here.
-	 */
-	if (instance == host_instance) {
-		ipi_data = READ_ONCE(mk_self->ipi_data);
-		ring = ipi_data ? &ipi_data->to_parent : NULL;
-	} else {
-		ipi_data = READ_ONCE(instance->ipi_data);
-		ring = ipi_data ? &ipi_data->to_child : NULL;
-	}
+	ring = mk_ipi_tx_ring(instance);
 	if (!ring) {
-		pr_err("Multikernel IPI buffer not available for instance %d\n", instance_id);
+		pr_err("no IPI ring to instance %d\n", instance->id);
 		return -ENODEV;
 	}
 
-	/* Try to enqueue the message in the ring buffer */
 	do {
 		head = mk_ring_idx(atomic_read(&ring->head));
 		next_head = mk_ring_idx(head + 1);
 		tail = mk_ring_idx(atomic_read(&ring->tail));
 
-		/* Check if ring buffer is full */
 		if (next_head == tail) {
 			/*
 			 * Console output reaches this path, so a plain printk
@@ -284,19 +283,14 @@ int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
 				return -ENOSPC;
 			printk_deferred(KERN_WARNING
 					"multikernel: IPI ring full for instance %d (head=%u, tail=%u)\n",
-					instance_id, head, tail);
+					instance->id, head, tail);
 			return -ENOSPC;
 		}
-
-		/* Try to claim this slot atomically */
 	} while (atomic_cmpxchg(&ring->head, head, next_head) != head);
 
-	/* We've claimed slot 'head', now fill it */
 	slot = &ring->entries[head];
-
 	slot->sender_cpu = arch_cpu_physical_id(smp_processor_id());
 	slot->type = type;
-
 	if (data && data_size > 0)
 		memcpy(slot->buffer, data, data_size);
 
@@ -312,18 +306,31 @@ int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
 	return 0;
 }
 
+static void mk_ipi_dispatch(struct mk_ipi_data *slot, struct mk_instance *from)
+{
+	unsigned long type = READ_ONCE(slot->type);
+	struct mk_ipi_handler *handler;
+
+	guard(rcu)();
+	list_for_each_entry_rcu(handler, &mk_handlers, list) {
+		if (handler->ipi_type == type) {
+			handler->callback(slot, from, handler->context);
+			return;
+		}
+	}
+}
+
 static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from)
 {
 	struct mk_ipi_data *slot;
-	struct mk_ipi_handler *handler;
-	unsigned int head, tail, next_tail;
+	unsigned int head, tail;
 	size_t data_size;
-	int messages_processed = 0;
+	int i;
 
-	while (1) {
+	/* Bounded, so that a peer that keeps sending cannot hold this CPU */
+	for (i = 0; i < MK_IPI_RING_SIZE; i++) {
 		tail = mk_ring_idx(atomic_read(&ring->tail));
 		head = mk_ring_idx(atomic_read(&ring->head));
-
 		if (tail == head)
 			break;
 
@@ -345,42 +352,18 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 		if (data_size == 0)
 			break;
 
-		if (data_size > MK_MAX_DATA_SIZE) {
-			pr_warn_once("Multikernel IPI slot %u has bad size %zu\n",
-				     tail, data_size);
-			slot->data_size = 0;
-			next_tail = mk_ring_idx(tail + 1);
-			atomic_set(&ring->tail, next_tail);
-			continue;
-		}
+		if (data_size > MK_MAX_DATA_SIZE)
+			pr_warn_once("IPI slot %u has bad size %zu\n", tail,
+				     data_size);
+		else
+			mk_ipi_dispatch(slot, from);
 
-		/* Dispatch to registered handler */
-		raw_spin_lock(&mk_handlers_lock);
-		for (handler = mk_handlers; handler; handler = handler->next) {
-			if (handler->ipi_type == slot->type && handler->callback) {
-				mk_ipi_callback_t cb = handler->callback;
-				void *ctx = handler->context;
-
-				raw_spin_unlock(&mk_handlers_lock);
-				cb(slot, from, ctx);
-				goto advance_tail;
-			}
-		}
-		raw_spin_unlock(&mk_handlers_lock);
-
-advance_tail:
 		/* Mark consumed so the slot reads as unpublished again */
 		slot->data_size = 0;
-		next_tail = mk_ring_idx(tail + 1);
-		atomic_set(&ring->tail, next_tail);
-		messages_processed++;
-
-		if (messages_processed >= MK_IPI_RING_SIZE)
-			break;
+		atomic_set(&ring->tail, mk_ring_idx(tail + 1));
 	}
 }
 
-/* The ring @peer produces on, if this kernel takes messages from it now */
 static struct mk_ipi_ring *mk_ipi_rx_ring(struct mk_instance *peer)
 {
 	struct mk_shared_data *ipi_data;
@@ -393,11 +376,6 @@ static struct mk_ipi_ring *mk_ipi_rx_ring(struct mk_instance *peer)
 	return ipi_data && READ_ONCE(peer->ipi_rx) ? &ipi_data->to_parent : NULL;
 }
 
-/*
- * The message line of the link to @data. Messages are taken here, with
- * interrupts off, which every handler is fit for. A ring has one consumer
- * at a time because an interrupt has one handler running at a time.
- */
 static irqreturn_t mk_ipi_irq(int irq, void *data)
 {
 	struct mk_ipi_ring *ring = mk_ipi_rx_ring(data);
@@ -416,7 +394,7 @@ static irqreturn_t mk_ipi_irq(int irq, void *data)
  * Messages are announced on line MK_DOORBELL_LINE_MSG of the link. Until
  * this is called they wait in the ring with the line pending.
  *
- * Returns 0 or a negative error code.
+ * Return: 0 or a negative error code.
  */
 int mk_ipi_request_irq(struct mk_instance *peer)
 {
@@ -461,11 +439,6 @@ void mk_ipi_poll(struct mk_instance *peer)
 	mk_doorbell_poll(peer, MK_DOORBELL_LINE_MSG);
 }
 
-/**
- * Generic multikernel interrupt handler - called by the IPI vector
- *
- * The IPI says that a doorbell line of some link is pending for this CPU.
- */
 void generic_multikernel_interrupt(void)
 {
 	mk_doorbell_handle();
@@ -475,12 +448,10 @@ void generic_multikernel_interrupt(void)
  * mk_has_pending_shutdown - Check if the host demanded a forcible shutdown
  *
  * Tests the force-halt marker the host arms before NMIing this kernel's
- * CPUs. The marker used to be a message peeked in the IPI ring, but a
- * ring message is consumed by the doorbell interrupt: on a responsive
- * kernel the ordinary message path could eat it before the NMIs landed,
- * and every NMI then found nothing to act on. The marker is host-owned
- * and stays up until the host has confirmed all CPUs parked, so it
- * gives the same answer no matter when each NMI arrives.
+ * CPUs. The marker is host-owned and stays up until the host has
+ * confirmed all CPUs parked, so it gives the same answer no matter when
+ * each NMI arrives; a message in the ring would not, as the doorbell
+ * interrupt can consume it before the NMIs land.
  *
  * A spawn kernel that has no ring cannot be asked anything, so an NMI
  * no local source claims is the only voice the host has left; it is
@@ -489,7 +460,7 @@ void generic_multikernel_interrupt(void)
  *
  * Safe to call from NMI context (a single read of shared memory).
  *
- * Returns: true if shutdown requested, false otherwise
+ * Return: true if shutdown requested, false otherwise.
  */
 bool mk_has_pending_shutdown(void)
 {
@@ -497,7 +468,7 @@ bool mk_has_pending_shutdown(void)
 		return false;
 
 	if (!mk_self->ipi_data)
-		return mk_manifest_phys() != 0;
+		return mk_spawned();
 
 	return mk_force_halt_armed();
 }

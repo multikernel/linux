@@ -164,42 +164,14 @@ struct mk_instance;
 typedef void (*mk_ipi_callback_t)(struct mk_ipi_data *data, struct mk_instance *from,
 				  void *ctx);
 
-struct mk_ipi_handler {
-	mk_ipi_callback_t callback;
-	void *context;
-	unsigned int ipi_type;       /* IPI type this handler is registered for */
-	struct mk_ipi_handler *next;
-};
+struct mk_ipi_handler;
 
-/**
- * multikernel_register_handler - Register a callback for multikernel IPI
- * @callback: Function to call when IPI is received
- * @ctx: Context pointer passed to the callback
- * @ipi_type: IPI type this handler should process
- *
- * Returns pointer to handler on success, NULL on failure
- */
-struct mk_ipi_handler *multikernel_register_handler(mk_ipi_callback_t callback, void *ctx, unsigned int ipi_type);
-
-/**
- * multikernel_unregister_handler - Unregister a multikernel IPI callback
- * @handler: Handler pointer returned from multikernel_register_handler
- */
+struct mk_ipi_handler *multikernel_register_handler(mk_ipi_callback_t callback,
+						    void *ctx,
+						    unsigned int ipi_type);
 void multikernel_unregister_handler(struct mk_ipi_handler *handler);
 
-/**
- * mk_ipi_send_by_id - Send data to another instance via IPI
- * @instance_id: Target multikernel instance ID
- * @data: Pointer to data to send
- * @data_size: Size of data
- * @type: User-defined type identifier
- *
- * This function queues the data on the ring to the target instance and
- * sends an IPI to its doorbell CPU. Looking the ID up takes a mutex, so
- * use mk_ipi_send() with interrupts off.
- *
- * Returns 0 on success, negative error code on failure
- */
+/* Looking an instance up by ID takes a mutex; with a reference held, use mk_ipi_send() */
 int mk_ipi_send_by_id(int instance_id, void *data, size_t data_size, unsigned long type);
 
 void generic_multikernel_interrupt(void);
