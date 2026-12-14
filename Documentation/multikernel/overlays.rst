@@ -206,14 +206,13 @@ device, memory and join it in the order memory, CPU, device:
 5. ``cpu-add``
 6. ``device-add``
 
-The host park area that every pool CPU runs on is allocated from pool
-memory, and the kernel can only release it once those CPUs have come back.
-Taking the CPUs first lets a single fragment return every CPU and remove
-every chunk, which empties the pool and allows a new baseline to be
-applied. A ``memory-remove`` that would strand parked CPUs fails with
-``-EBUSY``. The area is built again in whatever memory the pool has left,
-or by whichever chunk next gives it some, so a pool that has memory can
-always park a CPU.
+A single fragment can return every CPU and remove every chunk, which
+empties the pool and allows a new baseline to be applied. Where the
+architecture parks pool CPUs in software, they wait in a park area that is
+not pool memory: the kernel takes it out of its own memory when the first
+baseline is applied and keeps it until the machine reboots, listed in
+``/proc/iomem`` beside the pool chunks. Removing pool memory never strands
+a parked CPU.
 
 Rollback (``rmdir`` on the transaction directory) walks both orders in
 reverse and sends the inverse of each operation.
@@ -228,8 +227,7 @@ failing the rollback:
 
 Rolling back ``/resources memory-remove`` regrows the pool by the same size.
 The new chunk has a different base, because the old range went back to the
-page allocator. A host park area released along the way is rebuilt inside
-the new chunk, so the restored pool can park CPUs again.
+page allocator.
 
 Root Device Tree Read-back
 ==========================

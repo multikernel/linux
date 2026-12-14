@@ -23,6 +23,8 @@
 
 #include "internal.h"
 
+#define MK_POOL_CHUNK_NAME	"Multikernel Memory Pool"
+
 static struct gen_pool *mk_node_pool_get(int node)
 {
 	if (!mk_pool->node_pools[node])
@@ -578,9 +580,10 @@ static DEFINE_MUTEX(mk_pool_map_lock);
  * @start: physical base, page aligned
  * @size: bytes, page aligned
  *
- * The pool is hot-removed from this kernel. What this kernel keeps in it
- * for itself, the park area and each instance's control block, it reads,
- * writes and executes through __va(), so exactly those pages come back.
+ * The pool is hot-removed from this kernel, and so is the chunk an
+ * architecture parks CPUs in. What this kernel keeps there for itself, the
+ * park area and each instance's control block, it reads, writes and
+ * executes through __va(), so exactly those pages come back.
  * The lock keeps two mappers from populating the same page table page,
  * and holding the online memory stable keeps memory hotplug out of it.
  */
@@ -636,24 +639,11 @@ void mk_pool_zfree(phys_addr_t phys, size_t size)
 	multikernel_free(phys, size);
 }
 
-static void mk_pool_chunk_return(struct mk_pool_chunk *chunk)
-{
-	int online_type = chunk->movable ? MMOP_ONLINE_MOVABLE : MMOP_ONLINE_KERNEL;
-	int ret = add_and_online_subsections(chunk->node, chunk->res.start,
-					     resource_size(&chunk->res),
-					     online_type, "System RAM");
-
-	if (ret)
-		pr_err("pool: %pa-%pa could not be given back to the kernel: %d\n",
-		       &chunk->res.start, &chunk->res.end, ret);
-	kfree(chunk);
-}
-
-static void mk_pool_chunk_init(struct mk_pool_chunk *chunk, phys_addr_t start,
-			       size_t size, int node)
+static void mk_pool_chunk_init(struct mk_pool_chunk *chunk, const char *name,
+			       phys_addr_t start, size_t size, int node)
 {
 	chunk->node = node;
-	chunk->res.name = "Multikernel Memory Pool";
+	chunk->res.name = name;
 	chunk->res.start = start;
 	chunk->res.end = start + size - 1;
 	chunk->res.flags = IORESOURCE_BUSY | IORESOURCE_MEM;
@@ -677,13 +667,67 @@ static int mk_pool_chunk_add(struct mk_pool_chunk *chunk)
 	return ret;
 }
 
-static int mk_pool_chunk_added(phys_addr_t start, size_t size)
+/**
+ * mk_chunk_take() - Take a contiguous chunk of memory out of this kernel
+ * @size: bytes, page aligned; rounded up to MHP_SUBSECTIONS_ALIGN
+ * @node: NUMA node to take it from, or NUMA_NO_NODE for any node
+ * @name: what /proc/iomem calls it
+ *
+ * The chunk is hot-removed, so that no stray pointer of this kernel reaches
+ * memory another kernel runs on, until mk_chunk_return() adds it again.
+ * It is the caller's: only mk_pool_mem_grow() puts one into the pool.
+ *
+ * Return: the chunk, or an ERR_PTR().
+ */
+struct mk_pool_chunk *mk_chunk_take(size_t size, int node, const char *name)
 {
-	int ret = mk_arch_pool_chunk_added(start, size);
+	struct mk_pool_chunk *chunk;
+	phys_addr_t start;
+	int nid, ret;
 
+	if (!size || !PAGE_ALIGNED(size))
+		return ERR_PTR(-EINVAL);
+	if (node != NUMA_NO_NODE && (node < 0 || node >= MAX_NUMNODES ||
+				     !node_online(node)))
+		return ERR_PTR(-EINVAL);
+
+	chunk = kzalloc_obj(*chunk, GFP_KERNEL);
+	if (!chunk)
+		return ERR_PTR(-ENOMEM);
+
+	size = ALIGN(size, MHP_SUBSECTIONS_ALIGN);
+	ret = mk_take_memory(size, node, &start, &nid, &chunk->movable);
+	if (ret) {
+		kfree(chunk);
+		return ERR_PTR(ret);
+	}
+
+	mk_pool_chunk_init(chunk, name, start, size, nid);
+	if (insert_resource(&iomem_resource, &chunk->res))
+		pr_warn("chunk %pa not registered in /proc/iomem\n",
+			&chunk->res.start);
+	return chunk;
+}
+
+/**
+ * mk_chunk_return() - Give a chunk back to this kernel
+ * @chunk: what mk_chunk_take() returned, freed here
+ */
+void mk_chunk_return(struct mk_pool_chunk *chunk)
+{
+	int online_type = chunk->movable ? MMOP_ONLINE_MOVABLE : MMOP_ONLINE_KERNEL;
+	int ret;
+
+	if (chunk->res.parent)
+		remove_resource(&chunk->res);
+
+	ret = add_and_online_subsections(chunk->node, chunk->res.start,
+					 resource_size(&chunk->res),
+					 online_type, "System RAM");
 	if (ret)
-		mk_pool_mem_shrink(start, size);
-	return ret;
+		pr_err("%pa-%pa could not be given back to the kernel: %d\n",
+		       &chunk->res.start, &chunk->res.end, ret);
+	kfree(chunk);
 }
 
 /**
@@ -701,43 +745,23 @@ static int mk_pool_chunk_added(phys_addr_t start, size_t size)
 int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base)
 {
 	struct mk_pool_chunk *chunk;
-	phys_addr_t start;
-	int nid, ret;
+	int ret;
 
-	if (!size || !PAGE_ALIGNED(size))
-		return -EINVAL;
 	if (!mk_pool)
 		return -ENODEV;
-	if (node != NUMA_NO_NODE && (node < 0 || node >= MAX_NUMNODES ||
-				     !node_online(node)))
-		return -EINVAL;
 
-	chunk = kzalloc_obj(*chunk, GFP_KERNEL);
-	if (!chunk)
-		return -ENOMEM;
-
-	size = ALIGN(size, MHP_SUBSECTIONS_ALIGN);
-	ret = mk_take_memory(size, node, &start, &nid, &chunk->movable);
-	if (ret) {
-		kfree(chunk);
-		return ret;
-	}
-	mk_pool_chunk_init(chunk, start, size, nid);
-	if (insert_resource(&iomem_resource, &chunk->res))
-		pr_warn("pool: chunk %pa not registered in /proc/iomem\n",
-			&chunk->res.start);
+	chunk = mk_chunk_take(size, node, MK_POOL_CHUNK_NAME);
+	if (IS_ERR(chunk))
+		return PTR_ERR(chunk);
 
 	ret = mk_pool_chunk_add(chunk);
 	if (ret) {
-		if (chunk->res.parent)
-			remove_resource(&chunk->res);
-		mk_pool_chunk_return(chunk);
+		mk_chunk_return(chunk);
 		return ret;
 	}
-	ret = mk_pool_chunk_added(start, size);
-	if (!ret && out_base)
-		*out_base = start;
-	return ret;
+	if (out_base)
+		*out_base = chunk->res.start;
+	return 0;
 }
 
 /**
@@ -771,18 +795,16 @@ int mk_pool_mem_claim(phys_addr_t start, size_t size, int node)
 	chunk = kzalloc_obj(*chunk, GFP_KERNEL);
 	if (!chunk)
 		return -ENOMEM;
-	mk_pool_chunk_init(chunk, start, size, node);
+	mk_pool_chunk_init(chunk, MK_POOL_CHUNK_NAME, start, size, node);
 	ret = request_resource(&iomem_resource, &chunk->res) ? -EBUSY : 0;
 	if (!ret) {
 		ret = mk_pool_chunk_add(chunk);
 		if (ret)
 			release_resource(&chunk->res);
 	}
-	if (ret) {
+	if (ret)
 		kfree(chunk);
-		return ret;
-	}
-	return mk_pool_chunk_added(start, size);
+	return ret;
 }
 
 /* Out of the pool, if it is a whole chunk with nothing allocated from it */
@@ -824,9 +846,6 @@ int mk_pool_mem_shrink(phys_addr_t start, size_t size)
 	if (IS_ERR(chunk))
 		return PTR_ERR(chunk);
 
-	if (chunk->res.parent)
-		remove_resource(&chunk->res);
-	/* The pool park table keeps the stale range mapped, but never dereferences it */
-	mk_pool_chunk_return(chunk);
+	mk_chunk_return(chunk);
 	return 0;
 }

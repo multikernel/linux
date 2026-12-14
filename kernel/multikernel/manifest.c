@@ -392,7 +392,7 @@ static int mk_manifest_add_reserved(void *fdt, struct mk_instance *instance)
 		goto out;
 	n_preserved = r.n - first_preserved;
 
-	ret = mk_arch_pool_park_regions(r.pair + 2 * r.n, r.cap - r.n);
+	ret = mk_arch_park_regions(r.pair + 2 * r.n, r.cap - r.n);
 	if (ret < 0)
 		goto out;
 	r.n += ret;

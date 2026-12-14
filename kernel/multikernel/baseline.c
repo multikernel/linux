@@ -509,7 +509,7 @@ static int mk_baseline_create_pool(void)
 	return 0;
 }
 
-/* Memory first: the CPUs that join the pool park in it */
+/* The CPUs come last: they need somewhere to park */
 static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 {
 	int ret;
@@ -522,9 +522,9 @@ static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 	if (ret)
 		return ret;
 
-	ret = mk_arch_pool_park_setup();
+	ret = mk_arch_park_setup();
 	if (ret) {
-		pr_err("Baseline pool park setup failed: %d\n", ret);
+		pr_err("Baseline park setup failed: %d\n", ret);
 		return ret;
 	}
 

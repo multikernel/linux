@@ -5,8 +5,8 @@
  * Once an instance's boot CPU runs, its kernel starts any other CPU it
  * owns without telling this one, so from then on every CPU it owns counts
  * as started until the architecture confirms it parked again. A started
- * CPU may be executing the instance's image: it pins the image, the
- * instance's memory and the park area it left from.
+ * CPU may be executing the instance's image: it pins the image and the
+ * instance's memory.
  *
  * How a CPU is started and how it is seen parked is the architecture's;
  * who counts as started is decided here, under mk_park_lock.

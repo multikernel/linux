@@ -26,7 +26,6 @@
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/multikernel.h>
-#include <linux/mutex.h>
 #include <linux/percpu.h>
 #include <linux/pgtable.h>
 #include <linux/printk.h>
@@ -48,124 +47,7 @@
 #include "internal.h"
 
 /* Set in spawn kernels: the context this kernel booted from */
-static struct mk_spawn_context *mk_boot_context;
-
-/* A NULL @pgt stands for a table of this kernel's own pages */
-static void *mk_pgtable_page(struct mk_ident_pgtable *pgt)
-{
-	void *page;
-
-	if (!pgt)
-		return (void *)get_zeroed_page(GFP_KERNEL);
-
-	if (pgt->nr_pages >= pgt->max_pages)
-		return NULL;
-
-	if (pgt->arena)
-		page = pgt->arena + pgt->nr_pages * PAGE_SIZE;
-	else
-		page = mk_instance_ctrl_alloc(pgt->instance, PAGE_SIZE,
-					      PAGE_SIZE);
-	if (!page)
-		return NULL;
-
-	pgt->nr_pages++;
-	return memset(page, 0, PAGE_SIZE);
-}
-
-/*
- * Entries are written directly: set_pgd() would mirror a lower-half
- * entry into the PTI user table, which none of these tables has.
- */
-static int mk_map_2m(pgd_t *pgd, struct mk_ident_pgtable *pgt,
-		     unsigned long virt, unsigned long phys, pteval_t prot)
-{
-	p4d_t *p4d;
-	pud_t *pud;
-	pmd_t *pmd;
-
-	pgd += pgd_index(virt);
-	if (pgd_none(*pgd)) {
-		p4d = mk_pgtable_page(pgt);
-		if (!p4d)
-			return -ENOMEM;
-		*pgd = __pgd(__pa(p4d) | _KERNPG_TABLE);
-	}
-
-	p4d = p4d_offset(pgd, virt);
-	if (p4d_none(*p4d)) {
-		pud = mk_pgtable_page(pgt);
-		if (!pud)
-			return -ENOMEM;
-		*p4d = __p4d(__pa(pud) | _KERNPG_TABLE);
-	}
-
-	pud = pud_offset(p4d, virt);
-	if (pud_none(*pud)) {
-		pmd = mk_pgtable_page(pgt);
-		if (!pmd)
-			return -ENOMEM;
-		*pud = __pud(__pa(pmd) | _KERNPG_TABLE);
-	}
-
-	pmd = pmd_offset(pud, virt);
-	*pmd = __pmd((phys & PMD_MASK) | prot);
-	return 0;
-}
-
-int mk_add_trampoline_mapping(struct mk_ident_pgtable *pgt,
-			      unsigned long virt, unsigned long phys)
-{
-	return mk_map_2m(pgt->pgd, pgt, virt, phys, __PAGE_KERNEL_LARGE_EXEC);
-}
-
-int mk_ident_map_range(struct mk_ident_pgtable *pgt, unsigned long start,
-		       unsigned long end)
-{
-	unsigned long addr;
-	int ret;
-
-	for (addr = round_down(start, PMD_SIZE); addr < end; addr += PMD_SIZE) {
-		ret = mk_add_trampoline_mapping(pgt, addr, addr);
-		if (ret)
-			return ret;
-	}
-	return 0;
-}
-
-/* The pages come from @arena if there is one, else from @instance */
-struct mk_ident_pgtable *mk_build_pgtable(struct mk_instance *instance,
-					  void *arena, int max_pages)
-{
-	struct mk_ident_pgtable *pgt;
-
-	pgt = kzalloc_obj(*pgt, GFP_KERNEL);
-	if (!pgt)
-		return ERR_PTR(-ENOMEM);
-
-	pgt->instance = instance;
-	pgt->arena = arena;
-	pgt->max_pages = max_pages;
-
-	pgt->pgd = mk_pgtable_page(pgt);
-	if (!pgt->pgd) {
-		kfree(pgt);
-		return ERR_PTR(-ENOMEM);
-	}
-	return pgt;
-}
-
-/*
- * Direct map base used by kernels that do not randomize memory layout.
- * Spawn kernels never receive KASLR_FLAG (the vmlinux boot path does not
- * set it), so this is where their direct map always sits, regardless of
- * their CONFIG_RANDOMIZE_MEMORY setting.
- */
-unsigned long mk_default_page_offset(void)
-{
-	return pgtable_l5_enabled() ? __PAGE_OFFSET_BASE_L5 :
-				      __PAGE_OFFSET_BASE_L4;
-}
+static struct mk_spawn_context *mk_boot_context __ro_after_init;
 
 static size_t mk_trampoline_size(void)
 {
@@ -173,8 +55,14 @@ static size_t mk_trampoline_size(void)
 	       multikernel_relocate_kernel_start;
 }
 
+/*
+ * The page table the boot CPU runs on from its park cell to the kernel: the
+ * instance's memory at its physical addresses, and the park code, which is
+ * where the CPU is when it switches to this table.
+ */
 static int mk_spawn_ident_pgtable(struct mk_instance *instance)
 {
+	phys_addr_t code_phys = mk_park_code_phys();
 	struct mk_memory_region *region;
 	struct mk_ident_pgtable *pgt;
 	int ret;
@@ -182,21 +70,27 @@ static int mk_spawn_ident_pgtable(struct mk_instance *instance)
 	if (instance->arch.ident_pgt)
 		return 0;
 
-	pgt = mk_build_pgtable(instance, NULL, MK_CTRL_PGTABLE_PAGES);
+	pgt = mk_pgtable_build(instance, NULL, MK_CTRL_PGTABLE_PAGES);
 	if (IS_ERR(pgt))
 		return PTR_ERR(pgt);
 
+	ret = mk_pgtable_map(pgt, code_phys, code_phys);
+	if (ret)
+		goto err_free;
+
 	list_for_each_entry(region, &instance->memory_regions, list) {
-		ret = mk_ident_map_range(pgt, region->res.start,
-					 region->res.end + 1);
-		if (ret) {
-			kfree(pgt);
-			return ret;
-		}
+		ret = mk_pgtable_map_ident(pgt, region->res.start,
+					   region->res.end + 1);
+		if (ret)
+			goto err_free;
 	}
 
 	instance->arch.ident_pgt = pgt;
 	return 0;
+
+err_free:
+	kfree(pgt);
+	return ret;
 }
 
 static int mk_spawn_trampoline(struct mk_instance *instance)
@@ -220,7 +114,7 @@ static int mk_spawn_trampoline(struct mk_instance *instance)
 	if (ret)
 		return ret;
 
-	ret = mk_add_trampoline_mapping(pgt, (unsigned long)va, phys);
+	ret = mk_pgtable_map(pgt, (unsigned long)va, phys);
 	if (ret)
 		return ret;
 
@@ -231,8 +125,7 @@ static int mk_spawn_trampoline(struct mk_instance *instance)
 	 * randomized (CONFIG_RANDOMIZE_MEMORY). Map the default-base address
 	 * too so those fetches survive the CR3 switch to this page table.
 	 */
-	ret = mk_add_trampoline_mapping(pgt, mk_default_page_offset() + phys,
-					phys);
+	ret = mk_pgtable_map(pgt, mk_default_page_offset() + phys, phys);
 	if (ret)
 		return ret;
 
@@ -332,12 +225,11 @@ int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance)
 {
 	u32 apic_id = mk_cpu_set_first(instance->cpus);
 	int cpu = arch_cpu_from_physical_id(apic_id);
-	phys_addr_t code_phys = mk_park_code_phys();
 	struct mk_spawn_context *ctx;
 	u64 args[4];
 	int ret;
 
-	if (!code_phys || cpu < 0)
+	if (!mk_park_code_phys() || cpu < 0)
 		return -ENODEV;
 
 	ret = mk_spawn_ident_pgtable(instance);
@@ -345,15 +237,6 @@ int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance)
 		goto err;
 
 	ret = mk_spawn_trampoline(instance);
-	if (ret)
-		goto err;
-
-	/*
-	 * The boot CPU leaves its park cell on this page table, so it must
-	 * map the park code. Every exec, as the table may have been rebuilt.
-	 */
-	ret = mk_add_trampoline_mapping(instance->arch.ident_pgt, code_phys,
-					code_phys);
 	if (ret)
 		goto err;
 
@@ -400,17 +283,6 @@ void mk_arch_release_instance(struct mk_instance *instance)
 	instance->arch.spawn_ctx = NULL;
 }
 
-/* 0 once @phys_cpu waits in its cell, whichever kernel parked it */
-int mk_arch_confirm_parked(mk_phys_cpu_t phys_cpu)
-{
-	return mk_park_wait((u32)phys_cpu);
-}
-
-bool mk_arch_cpu_faulty(mk_phys_cpu_t phys_cpu)
-{
-	return mk_park_faulty((u32)phys_cpu);
-}
-
 /**
  * mk_arch_register_cpu - Enumerate a pool CPU in this kernel's topology
  * @phys_id: Physical (APIC) ID of the CPU
@@ -432,7 +304,7 @@ void __init mk_arch_register_cpu(u64 phys_id)
  * Called early in a spawn kernel. The context is pool memory, which is
  * ordinary RAM to this kernel and in its direct map already.
  */
-void mk_init_boot_context(phys_addr_t ctx_phys)
+void __init mk_init_boot_context(phys_addr_t ctx_phys)
 {
 	struct mk_spawn_context *ctx;
 
@@ -487,14 +359,21 @@ void mk_init_boot_context(phys_addr_t ctx_phys)
  * instance's parent booted it through stays the parent's.
  *
  * A CPU leaving its cell switches to mk_wake_pgd, which maps the park
- * code page and the trampoline at their physical addresses. Both are
- * built once; a wake only maps the park code page, which moves when
- * the first kernel rebuilds the table.
+ * code page and the trampoline at their physical addresses.
  */
-static phys_addr_t mk_trampoline_phys __ro_after_init;
-static pgd_t *mk_wake_pgd __ro_after_init;
+static phys_addr_t mk_trampoline_phys;
+static pgd_t *mk_wake_pgd;
 
-static int __init mk_prepare_trampoline(void)
+/**
+ * mk_wake_prepare - Build the way out of a park cell into this kernel
+ * @code_phys: The park code page, which never moves
+ *
+ * Called once, when this kernel gets its park table. A kernel that has
+ * none starts no CPU from a cell.
+ *
+ * Return: 0 on success, a negative errno otherwise.
+ */
+int mk_wake_prepare(phys_addr_t code_phys)
 {
 	unsigned long page = __get_free_page(GFP_KERNEL);
 	pgd_t *pgd = (pgd_t *)get_zeroed_page(GFP_KERNEL);
@@ -512,7 +391,9 @@ static int __init mk_prepare_trampoline(void)
 		goto err_free;
 
 	phys = __pa(page);
-	ret = mk_map_2m(pgd, NULL, phys, phys, __PAGE_KERNEL_LARGE_EXEC);
+	ret = mk_map_2m(pgd, NULL, phys, phys, __PAGE_KERNEL_LARGE_EXEC) ?:
+	      mk_map_2m(pgd, NULL, code_phys, code_phys,
+			__PAGE_KERNEL_LARGE_EXEC);
 	if (ret)
 		return ret;
 
@@ -537,7 +418,6 @@ err_free:
 	free_page(page);
 	return ret;
 }
-early_initcall(mk_prepare_trampoline);
 
 /*
  * Whether cpuhp starts @apicid from its park cell. A spawn has no other
@@ -552,21 +432,12 @@ bool mk_starts_from_cell(u32 apicid)
 /* Start a CPU waiting in its park cell as a secondary of this kernel */
 int mk_start_from_cell(u32 apicid, unsigned int cpu)
 {
-	phys_addr_t code_phys = mk_park_code_phys();
 	u64 args[6];
-	int ret;
 
 	if (!mk_trampoline_phys) {
 		pr_err("No trampoline to start CPU %u with\n", cpu);
 		return -ENODEV;
 	}
-	if (!code_phys)
-		return -ENODEV;
-
-	ret = mk_map_2m(mk_wake_pgd, NULL, code_phys, code_phys,
-			__PAGE_KERNEL_LARGE_EXEC);
-	if (ret)
-		return ret;
 
 	args[0] = __pa(mk_wake_pgd);
 	args[1] = (unsigned long)multikernel_secondary_startup;
@@ -589,82 +460,6 @@ int mk_arch_pool_map(phys_addr_t start, size_t size)
 void mk_arch_pool_unmap(phys_addr_t start, size_t size)
 {
 	kernel_physical_mapping_remove(start, start + size);
-}
-
-int mk_arch_pool_chunk_added(phys_addr_t start, size_t size)
-{
-	if (!mk_pool)
-		return -ENODEV;
-
-	guard(mutex)(&mk_park_lock);
-
-	/*
-	 * A pool emptied of memory has no park table, so the chunk that
-	 * refills it has to bring one back: a CPU handed to a pool with
-	 * nowhere to park would halt permanently.
-	 */
-	return mk_park_table_create();
-}
-
-/**
- * mk_arch_pool_park_setup - Set up pool parking
- *
- * Called when the baseline is applied, once the memory pool exists.
- * Builds the park table in pool memory, unless this kernel inherited
- * one from the kernel that spawned it.
- *
- * Return: 0 on success, a negative errno otherwise.
- */
-int mk_arch_pool_park_setup(void)
-{
-	if (!mk_pool)
-		return -ENODEV;
-
-	guard(mutex)(&mk_park_lock);
-
-	if (!mk_park_table_phys() && mk_pool_empty())
-		return -ENODEV;
-
-	return mk_park_table_create();
-}
-
-/* The park table, which no later kernel may hand out, as base,size pairs */
-int mk_arch_pool_park_regions(u64 *pairs, int max)
-{
-	guard(mutex)(&mk_park_lock);
-
-	return mk_park_table_regions(pairs, max);
-}
-
-/* Does the park table live in this range? */
-bool mk_arch_pool_park_uses(phys_addr_t start, size_t size)
-{
-	guard(mutex)(&mk_park_lock);
-
-	return mk_park_table_uses(start, size);
-}
-
-/**
- * mk_arch_pool_park_teardown - Return the park table to the pool
- *
- * The table is pool memory, so the chunk holding it cannot be removed
- * while it exists, and it may only go while no CPU waits in it. The
- * next baseline builds it again, possibly elsewhere.
- *
- * Return: 0 if the table is gone or there was none, -EBUSY if a CPU may
- * still be parked.
- */
-int mk_arch_pool_park_teardown(void)
-{
-	if (!mk_pool)
-		return 0;
-
-	guard(mutex)(&mk_park_lock);
-
-	if (!mk_pool_cpus_returned())
-		return -EBUSY;
-
-	return mk_park_table_destroy();
 }
 
 static struct machine_ops mk_native_ops __ro_after_init;

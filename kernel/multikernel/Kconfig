@@ -6,7 +6,7 @@
 config ARCH_SUPPORTS_MULTIKERNEL
 	bool
 
-# The arch parks pool CPUs in a host-owned area inside pool memory
+# The arch parks CPUs in software, in memory it takes out of the kernel for good
 config ARCH_HAS_MK_HOST_PARK
 	bool
 

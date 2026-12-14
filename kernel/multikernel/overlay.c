@@ -503,56 +503,6 @@ static u32 mk_overlay_parse_u32(const void *fdt, int item_node,
 	return fdt32_to_cpu(*prop);
 }
 
-/*
- * Take one chunk out of the pool. The pool park area is pool memory, so
- * the chunk holding it only comes out once every pool CPU is home, and
- * whatever memory the pool has left has to host the area again: nothing
- * else would rebuild it until the pool next grows.
- */
-static int mk_overlay_pool_take_chunk(struct mk_overlay_tx *tx, u64 base,
-				      u64 size)
-{
-	int ret;
-
-	/*
-	 * Only a chunk the park area is pinning gets a teardown, so a range
-	 * that matches no chunk at all never costs the pool its park area.
-	 */
-	ret = mk_pool_mem_shrink(base, size);
-	if (ret != -EBUSY || !mk_arch_pool_park_uses(base, size))
-		goto out;
-
-	ret = mk_arch_pool_park_teardown();
-	if (ret) {
-		pr_err("Overlay tx%d: chunk 0x%llx+0x%llx holds the pool park area; return every pool CPU first (%d)\n",
-		       tx->id, base, size, ret);
-		return ret;
-	}
-
-	ret = mk_pool_mem_shrink(base, size);
-	if (ret) {
-		/* The chunk stayed, so the pool must get its park area back */
-		if (mk_arch_pool_park_setup())
-			pr_err("Overlay tx%d: the pool park area could not be rebuilt; a memory-add will retry\n",
-			       tx->id);
-		goto out;
-	}
-
-	ret = mk_arch_pool_park_setup();
-	if (ret == -ENODEV)		/* nothing left to park in */
-		return 0;
-	if (ret)
-		pr_err("Overlay tx%d: chunk removed but the pool park area could not be rebuilt (%d); a memory-add will retry\n",
-		       tx->id, ret);
-	return ret;
-
-out:
-	if (ret)
-		pr_err("Overlay tx%d: cannot take 0x%llx+0x%llx out of the pool: %d\n",
-		       tx->id, base, size, ret);
-	return ret;
-}
-
 /* The pool picks the base of the memory it grows by, so an item gives a size */
 static int mk_overlay_pool_memory_add(struct mk_overlay_tx *tx, const void *fdt,
 				      int item_node, const char *name, int node,
@@ -599,14 +549,17 @@ static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
 	if (ret)
 		return ret;
 
-	if (!undo)
-		return mk_overlay_pool_take_chunk(tx, base, size);
+	if (!undo) {
+		ret = mk_pool_mem_shrink(base, size);
+		if (ret)
+			pr_err("Overlay tx%d: cannot take 0x%llx+0x%llx out of the pool: %d\n",
+			       tx->id, base, size, ret);
+		return ret;
+	}
 
 	/*
 	 * Only the capacity can be restored: the kernel has since handed
-	 * the old range back to the buddy allocator. A pool park area torn
-	 * down with the chunk is rebuilt inside the new one by the grow
-	 * itself.
+	 * the old range back to the buddy allocator.
 	 */
 	ret = mk_pool_mem_grow(size, node, NULL);
 	if (ret)
@@ -1065,11 +1018,7 @@ static const char * const mk_overlay_op_names[MK_OVERLAY_OP_COUNT] = {
 	[MK_OVERLAY_OP_INSTANCE_REMOVE]	= "instance-remove",
 };
 
-/*
- * The pool takes its memory back last: the pool park area every pool CPU
- * runs on is pool memory, and it can only be released once the CPUs have
- * come home, so one fragment can empty the pool completely.
- */
+/* The pool takes its memory back last, as a baseline gives it first */
 static const u8 mk_overlay_pool_order[MK_OVERLAY_OP_COUNT] = {
 	MK_OVERLAY_OP_INSTANCE_CREATE,
 	MK_OVERLAY_OP_CPU_REMOVE,

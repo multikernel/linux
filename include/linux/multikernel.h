@@ -401,10 +401,9 @@ struct mk_pool_chunk {
 
 /*
  * The resource pool a kernel manages: what it can assign to child
- * instances. Holds the assignable CPUs and the donated memory; the
- * park area joins it next. Managing a pool is a role, not an
- * identity: any kernel given a baseline becomes a parent, which is
- * what allows spawn kernels to spawn in turn.
+ * instances. Holds the assignable CPUs and the donated memory. Managing
+ * a pool is a role, not an identity: any kernel given a baseline becomes
+ * a parent, which is what allows spawn kernels to spawn in turn.
  */
 struct mk_pool {
 	struct mk_cpu_set *cpus;	/* Parked CPUs free to assign */
@@ -417,17 +416,16 @@ struct mk_pool {
 extern struct mk_pool *mk_pool;
 
 /*
- * The park world's one lock: arch setup, teardown and growth mapping,
- * and every CPU start and park confirmation. Spawn, hotplug repark,
- * parked-confirmation and pool reshaping run from different syscall
- * paths with no common lock, and a CPU start must never overlap the
- * teardown of the park area it starts from. This kernel's, not the
- * pool's: a backup confirms its host's CPUs parked before it has a
- * pool. Nests outside mk_pool->mem_lock: park setup allocates pool
- * memory while holding it.
+ * The park world's one lock: every CPU start and park confirmation.
+ * Spawn, hotplug repark and parked-confirmation run from different
+ * syscall paths with no common lock, and who counts as started must not
+ * change under any of them. This kernel's, not the pool's: a backup
+ * confirms its host's CPUs parked before it has a pool.
  */
 extern struct mutex mk_park_lock;
 
+struct mk_pool_chunk *mk_chunk_take(size_t size, int node, const char *name);
+void mk_chunk_return(struct mk_pool_chunk *chunk);
 int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base);
 int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_shrink(phys_addr_t start, size_t size);
@@ -440,7 +438,6 @@ void multikernel_free(phys_addr_t addr, size_t size);
 struct resource *mk_pool_chunk_resource(phys_addr_t addr);
 bool mk_pool_empty(void);
 int mk_pool_for_each_chunk(int (*fn)(struct mk_pool_chunk *, void *), void *data);
-bool mk_pool_cpus_returned(void);
 
 phys_addr_t multikernel_instance_alloc(struct gen_pool *pool, size_t size,
 				       size_t align, phys_addr_t min,
@@ -1276,42 +1273,26 @@ u64 mk_arch_pci_bus_ecam(struct pci_bus *bus);
 int mk_arch_pcifront_prepare(struct pci_host_bridge *bridge, int domain);
 
 /*
- * With ARCH_HAS_MK_HOST_PARK: the pool park area
+ * With ARCH_HAS_MK_HOST_PARK: the park area
  *
- * On architectures that park pool CPUs in software, the park loop and
- * its page tables live in pool memory and pin the chunks they occupy.
- * Architectures whose firmware holds parked CPUs have no such area and
- * use the stubs.
+ * An architecture that parks CPUs in software keeps the park loop, its
+ * page table and what each CPU waits on in memory of its own, which it
+ * takes out of this kernel when the first baseline is applied and never
+ * gives back: CPUs wait there across the life of any kernel, as they do
+ * in firmware on architectures that have it to park them, which use the
+ * stubs.
  */
 #ifdef CONFIG_ARCH_HAS_MK_HOST_PARK
-int mk_arch_pool_park_setup(void);
-int mk_arch_pool_chunk_added(phys_addr_t start, size_t size);
-bool mk_arch_pool_park_uses(phys_addr_t start, size_t size);
-int mk_arch_pool_park_teardown(void);
+int mk_arch_park_setup(void);
 /* The memory parked CPUs run on, as base,size pairs */
-int mk_arch_pool_park_regions(u64 *pairs, int max);
+int mk_arch_park_regions(u64 *pairs, int max);
 #else
-static inline int mk_arch_pool_park_setup(void)
+static inline int mk_arch_park_setup(void)
 {
 	return 0;
 }
 
-static inline int mk_arch_pool_chunk_added(phys_addr_t start, size_t size)
-{
-	return 0;
-}
-
-static inline bool mk_arch_pool_park_uses(phys_addr_t start, size_t size)
-{
-	return false;
-}
-
-static inline int mk_arch_pool_park_teardown(void)
-{
-	return 0;
-}
-
-static inline int mk_arch_pool_park_regions(u64 *pairs, int max)
+static inline int mk_arch_park_regions(u64 *pairs, int max)
 {
 	return 0;
 }
