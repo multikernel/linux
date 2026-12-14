@@ -27,44 +27,6 @@
 
 static const char mk_mem_resource_name[] = "System RAM (multikernel)";
 
-/* Resource operation tracking for rollback support */
-struct mk_hotplug_op {
-	enum {
-		MK_HOTPLUG_CPU_ADD,
-		MK_HOTPLUG_CPU_REMOVE,
-		MK_HOTPLUG_MEM_ADD,
-		MK_HOTPLUG_MEM_REMOVE,
-		MK_HOTPLUG_DEVICE_ADD,
-		MK_HOTPLUG_DEVICE_REMOVE
-	} type;
-
-	union {
-		struct {
-			u64 cpu_id;        /* Physical CPU ID */
-			u32 numa_node;
-		} cpu;
-
-		struct {
-			u64 start_pfn;
-			u64 nr_pages;
-			u32 numa_node;
-			u64 phys_addr;
-		} mem;
-
-		struct {
-			u16 domain;
-			u8 bus;
-			u8 devfn;
-			char prev_driver[64]; /* Previous driver name */
-		} device;
-	};
-
-	struct list_head list;
-};
-
-static DEFINE_MUTEX(mk_hotplug_mutex);
-static LIST_HEAD(mk_hotplug_ops);
-
 /*
  * CPU Hotplug Operations
  */
@@ -117,7 +79,6 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 {
 	int logical_cpu;
 	int ret;
-	struct mk_hotplug_op *op;
 
 	pr_info("Multikernel hotplug: Adding CPU %llu (numa=%d, flags=0x%x)\n",
 		cpu_id, (int)numa_node, flags);
@@ -166,18 +127,6 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 
 	mk_account_cpu_online(cpu_id);
 
-	/* Track the operation for potential rollback */
-	op = kzalloc(sizeof(*op), GFP_KERNEL);
-	if (op) {
-		op->type = MK_HOTPLUG_CPU_ADD;
-		op->cpu.cpu_id = cpu_id;
-		op->cpu.numa_node = numa_node;
-
-		mutex_lock(&mk_hotplug_mutex);
-		list_add_tail(&op->list, &mk_hotplug_ops);
-		mutex_unlock(&mk_hotplug_mutex);
-	}
-
 	pr_info("Multikernel hotplug: Successfully added CPU %d (phys %llu)\n",
 		logical_cpu, cpu_id);
 
@@ -188,7 +137,6 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id)
 {
 	int logical_cpu;
 	int ret;
-	struct mk_hotplug_op *op;
 
 	logical_cpu = mk_cpu_to_logical(cpu_id);
 	if (logical_cpu < 0) {
@@ -222,18 +170,6 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id)
 	 * to interact with it after spawn kernel takes over.
 	 */
 	set_cpu_present(logical_cpu, false);
-
-	/* Track the operation for potential rollback */
-	op = kzalloc(sizeof(*op), GFP_KERNEL);
-	if (op) {
-		op->type = MK_HOTPLUG_CPU_REMOVE;
-		op->cpu.cpu_id = cpu_id;
-		op->cpu.numa_node = 0;
-
-		mutex_lock(&mk_hotplug_mutex);
-		list_add_tail(&op->list, &mk_hotplug_ops);
-		mutex_unlock(&mk_hotplug_mutex);
-	}
 
 	pr_info("Multikernel hotplug: Successfully removed CPU %d (phys %llu)\n",
 		logical_cpu, cpu_id);
@@ -456,7 +392,6 @@ static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_typ
 	int nid, online_type;
 	u64 phys_addr;
 	u64 size;
-	struct mk_hotplug_op *op;
 
 	phys_addr = PFN_PHYS(start_pfn);
 	size = PFN_PHYS(nr_pages);
@@ -507,20 +442,6 @@ static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_typ
 		}
 	}
 
-	/* Track the operation for potential rollback */
-	op = kzalloc(sizeof(*op), GFP_KERNEL);
-	if (op) {
-		op->type = MK_HOTPLUG_MEM_ADD;
-		op->mem.start_pfn = start_pfn;
-		op->mem.nr_pages = nr_pages;
-		op->mem.numa_node = nid;
-		op->mem.phys_addr = phys_addr;
-
-		mutex_lock(&mk_hotplug_mutex);
-		list_add_tail(&op->list, &mk_hotplug_ops);
-		mutex_unlock(&mk_hotplug_mutex);
-	}
-
 	pr_info("Multikernel hotplug: Successfully added and onlined memory at 0x%llx\n",
 		phys_addr);
 	return 0;
@@ -533,7 +454,6 @@ static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages)
 	int ret, i, n, nid, online_type;
 	u64 phys_addr;
 	u64 size;
-	struct mk_hotplug_op *op;
 
 	phys_addr = PFN_PHYS(start_pfn);
 	size = PFN_PHYS(nr_pages);
@@ -563,20 +483,6 @@ static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages)
 				mk_mem_piece_add(nid, &piece[i], online_type);
 			return ret;
 		}
-	}
-
-	/* Track the operation for potential rollback */
-	op = kzalloc(sizeof(*op), GFP_KERNEL);
-	if (op) {
-		op->type = MK_HOTPLUG_MEM_REMOVE;
-		op->mem.start_pfn = start_pfn;
-		op->mem.nr_pages = nr_pages;
-		op->mem.numa_node = 0;
-		op->mem.phys_addr = phys_addr;
-
-		mutex_lock(&mk_hotplug_mutex);
-		list_add_tail(&op->list, &mk_hotplug_ops);
-		mutex_unlock(&mk_hotplug_mutex);
 	}
 
 	pr_info("Multikernel hotplug: Successfully removed memory at 0x%llx\n", phys_addr);
@@ -705,8 +611,6 @@ static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
 	struct pci_dev *pdev;
 	struct pci_bus *pci_bus;
 	struct device_driver *drv;
-	struct mk_hotplug_op *op;
-	char prev_driver[64] = {0};
 	int ret;
 
 	pr_info("Multikernel hotplug: Adding device %04x:%02x:%02x.%x driver=%s flags=0x%x\n",
@@ -741,9 +645,8 @@ static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
 	 */
 	if (driver_override && driver_override[0]) {
 		if (pdev->dev.driver) {
-			strscpy(prev_driver, pdev->dev.driver->name, sizeof(prev_driver));
 			pr_info("Multikernel hotplug: Device currently bound to %s, unbinding\n",
-				prev_driver);
+				pdev->dev.driver->name);
 			device_release_driver(&pdev->dev);
 		}
 
@@ -773,8 +676,8 @@ static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
 
 		pr_info("Multikernel hotplug: Successfully bound device to %s\n", driver_override);
 	} else if (pdev->dev.driver) {
-		strscpy(prev_driver, pdev->dev.driver->name, sizeof(prev_driver));
-		pr_info("Multikernel hotplug: Device already bound to %s\n", prev_driver);
+		pr_info("Multikernel hotplug: Device already bound to %s\n",
+			pdev->dev.driver->name);
 	} else {
 		/* An override left by an earlier move stops the default driver matching */
 		if (pdev->driver_override) {
@@ -804,19 +707,6 @@ static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
 
 	pci_dev_put(pdev);
 
-	op = kzalloc(sizeof(*op), GFP_KERNEL);
-	if (op) {
-		op->type = MK_HOTPLUG_DEVICE_ADD;
-		op->device.domain = domain;
-		op->device.bus = bus;
-		op->device.devfn = devfn;
-		strscpy(op->device.prev_driver, prev_driver, sizeof(op->device.prev_driver));
-
-		mutex_lock(&mk_hotplug_mutex);
-		list_add_tail(&op->list, &mk_hotplug_ops);
-		mutex_unlock(&mk_hotplug_mutex);
-	}
-
 	pr_info("Multikernel hotplug: Successfully configured device %04x:%02x:%02x.%x\n",
 		domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 
@@ -827,8 +717,6 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 {
 	struct pci_dev *pdev;
 	struct pci_bus *pci_bus;
-	struct mk_hotplug_op *op;
-	char prev_driver[64] = {0};
 	int ret;
 
 	pr_info("Multikernel hotplug: Removing device %04x:%02x:%02x.%x\n",
@@ -862,8 +750,8 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 	}
 
 	if (pdev->dev.driver) {
-		strscpy(prev_driver, pdev->dev.driver->name, sizeof(prev_driver));
-		pr_info("Multikernel hotplug: Unbinding device from %s\n", prev_driver);
+		pr_info("Multikernel hotplug: Unbinding device from %s\n",
+			pdev->dev.driver->name);
 		device_release_driver(&pdev->dev);
 	}
 
@@ -874,19 +762,6 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
 
 	pci_dev_put(pdev);
-
-	op = kzalloc(sizeof(*op), GFP_KERNEL);
-	if (op) {
-		op->type = MK_HOTPLUG_DEVICE_REMOVE;
-		op->device.domain = domain;
-		op->device.bus = bus;
-		op->device.devfn = devfn;
-		strscpy(op->device.prev_driver, prev_driver, sizeof(op->device.prev_driver));
-
-		mutex_lock(&mk_hotplug_mutex);
-		list_add_tail(&op->list, &mk_hotplug_ops);
-		mutex_unlock(&mk_hotplug_mutex);
-	}
 
 	pr_info("Multikernel hotplug: Successfully removed device %04x:%02x:%02x.%x\n",
 		domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
@@ -1154,27 +1029,10 @@ int __init mk_hotplug_init(void)
 
 /**
  * mk_hotplug_cleanup - Cleanup multikernel hotplug subsystem
- *
- * Unregisters message handlers and frees tracking structures.
  */
 void mk_hotplug_cleanup(void)
 {
-	struct mk_hotplug_op *op, *tmp;
-
-	pr_info("Cleaning up multikernel hotplug subsystem\n");
-
-	/* Unregister message handler */
 	mk_unregister_msg_handler(MK_MSG_RESOURCE, mk_resource_msg_handler);
-
-	/* Free operation tracking list */
-	mutex_lock(&mk_hotplug_mutex);
-	list_for_each_entry_safe(op, tmp, &mk_hotplug_ops, list) {
-		list_del(&op->list);
-		kfree(op);
-	}
-	mutex_unlock(&mk_hotplug_mutex);
-
-	pr_info("Multikernel hotplug subsystem cleaned up\n");
 }
 
 /**
