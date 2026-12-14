@@ -430,7 +430,6 @@ static int multikernel_kexec(struct mk_instance *instance, char *cmdline,
 		       mk_id, rc);
 		goto unlock;
 	}
-	pr_info("Manifest finalized for multikernel instance\n");
 
 	last_cmdline = instance->cmdline;
 	last_cmdline_len = instance->cmdline_len;

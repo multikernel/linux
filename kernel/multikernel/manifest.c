@@ -16,6 +16,8 @@
  * manifest with the architecture's boot nodes added, see boot_dtb.c.
  */
 
+#define pr_fmt(fmt) "multikernel: " fmt
+
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -54,8 +56,7 @@ static void __init mk_register_ram_from_host_tree(const void *fdt)
 {
 	int node, host_tree;
 
-	node = fdt_path_offset(fdt, "/chosen");
-	host_tree = node < 0 ? node : fdt_subnode_offset(fdt, node, "multikernel,host-tree");
+	host_tree = fdt_path_offset(fdt, "/chosen/multikernel,host-tree");
 	if (host_tree < 0)
 		return;
 
@@ -68,7 +69,7 @@ static void __init mk_register_ram_from_host_tree(const void *fdt)
 		reg = fdt_getprop(fdt, node, "reg", &len);
 		if (reg && len == 2 * sizeof(u64))
 			mk_register_ram(get_unaligned_be64(reg),
-					     get_unaligned_be64(reg + sizeof(u64)));
+					get_unaligned_be64(reg + sizeof(u64)));
 	}
 }
 
@@ -78,48 +79,33 @@ static void __init mk_register_ram_from_host_tree(const void *fdt)
  * @fdt_len: Size of the manifest FDT
  *
  * Called during early boot from the arch's boot data parsing (x86
- * setup_data) or with the boot tree itself. Validates the blob and
- * records its location for the instance restore path.
+ * setup_data) or with the boot tree itself. A blob that is not a
+ * manifest is ignored, and this kernel is then not a spawn.
  */
 void __init mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len)
 {
-	void *fdt = NULL;
-	int err = 0;
-
-	pr_info("multikernel: processing manifest at 0x%llx (size: %llu)\n",
-		fdt_phys, fdt_len);
+	void *fdt;
+	int err;
 
 	fdt = early_memremap(fdt_phys, fdt_len);
 	if (!fdt) {
-		pr_warn("multikernel: failed to memremap manifest (0x%llx)\n",
-			fdt_phys);
-		goto out;
+		pr_warn("manifest at %pa not mapped, ignoring it\n", &fdt_phys);
+		return;
 	}
 
 	err = fdt_check_header(fdt);
+	if (!err)
+		err = fdt_node_check_compatible(fdt, 0, MK_FDT_COMPATIBLE);
 	if (err) {
-		pr_warn("multikernel: manifest (0x%llx) is invalid: %d\n",
-			fdt_phys, err);
-		goto out;
+		pr_warn("manifest at %pa is not a '%s' tree (%d), ignoring it\n",
+			&fdt_phys, MK_FDT_COMPATIBLE, err);
+	} else {
+		mk_manifest_fdt_phys = fdt_phys;
+		mk_register_ram_from_host_tree(fdt);
+		pr_info("manifest accepted\n");
 	}
 
-	err = fdt_node_check_compatible(fdt, 0, MK_FDT_COMPATIBLE);
-	if (err) {
-		pr_warn("multikernel: manifest (0x%llx) is incompatible with '%s': %d\n",
-			fdt_phys, MK_FDT_COMPATIBLE, err);
-		goto out;
-	}
-
-	mk_manifest_fdt_phys = fdt_phys;
-	mk_register_ram_from_host_tree(fdt);
-
-	pr_info("multikernel: manifest accepted\n");
-
-out:
-	if (fdt)
-		early_memunmap(fdt, fdt_len);
-	if (err)
-		pr_warn("multikernel: ignoring invalid manifest\n");
+	early_memunmap(fdt, fdt_len);
 }
 
 /*
@@ -139,34 +125,41 @@ static int mk_phys_cpu_cmp(const void *a, const void *b)
 	return *x < *y ? -1 : *x > *y;
 }
 
+static int mk_cpu_set_add_all(struct mk_cpu_set *dst,
+			      const struct mk_cpu_set *src)
+{
+	mk_phys_cpu_t id;
+	unsigned int i;
+	int ret;
+
+	mk_cpu_set_for_each(i, id, src) {
+		ret = mk_cpu_set_add(dst, id);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int mk_manifest_collect_cpus(struct mk_instance *target,
 				    struct mk_cpu_set *pool)
 {
 	struct mk_instance *other;
-	mk_phys_cpu_t id;
-	unsigned int i;
-	int ret = 0;
+	int ret;
 
-	mutex_lock(&mk_instance_mutex);
-	list_for_each_entry(other, &mk_instance_list, list) {
-		if (other == target)
-			continue;
-		mk_cpu_set_for_each(i, id, other->cpus) {
-			ret = mk_cpu_set_add(pool, id);
+	scoped_guard(mutex, &mk_instance_mutex) {
+		list_for_each_entry(other, &mk_instance_list, list) {
+			if (other == target)
+				continue;
+			ret = mk_cpu_set_add_all(pool, other->cpus);
 			if (ret)
-				break;
+				return ret;
 		}
-		if (ret)
-			break;
-	}
-	if (!ret && mk_pool) {
-		mk_cpu_set_for_each(i, id, mk_pool->cpus) {
-			ret = mk_cpu_set_add(pool, id);
+		if (mk_pool) {
+			ret = mk_cpu_set_add_all(pool, mk_pool->cpus);
 			if (ret)
-				break;
+				return ret;
 		}
 	}
-	mutex_unlock(&mk_instance_mutex);
 
 	/*
 	 * The spawn assigns logical CPU ids in this list's order, and the
@@ -174,10 +167,9 @@ static int mk_manifest_collect_cpus(struct mk_instance *target,
 	 * delete and pool resize. Sort so a spawn's numbering does not
 	 * depend on the host's operation history.
 	 */
-	if (!ret)
-		sort(pool->ids, mk_cpu_set_count(pool), sizeof(*pool->ids),
-		     mk_phys_cpu_cmp, NULL);
-	return ret;
+	sort(pool->ids, mk_cpu_set_count(pool), sizeof(*pool->ids),
+	     mk_phys_cpu_cmp, NULL);
+	return 0;
 }
 
 static int mk_manifest_add_host_tree(void *fdt, struct mk_instance *target)
@@ -247,16 +239,16 @@ static int mk_preserved_count;
  */
 int mk_preserve_range(phys_addr_t base, u64 size)
 {
-	struct mk_preserved *p = kmalloc(sizeof(*p), GFP_ATOMIC);
+	struct mk_preserved *p = kmalloc_obj(*p, GFP_ATOMIC);
 
 	if (!p)
 		return -ENOMEM;
 	p->base = base;
 	p->size = size;
-	spin_lock(&mk_preserved_lock);
+
+	guard(spinlock)(&mk_preserved_lock);
 	list_add_tail(&p->list, &mk_preserved_list);
 	mk_preserved_count++;
-	spin_unlock(&mk_preserved_lock);
 	return 0;
 }
 
@@ -340,67 +332,87 @@ static int mk_reserved_add(struct mk_reserved_ranges *r, u64 base, u64 size)
 	return 0;
 }
 
-static int mk_manifest_add_reserved(void *fdt, struct kimage *image)
+static int mk_reserved_add_ring(struct mk_reserved_ranges *r,
+				struct mk_instance *instance)
 {
-	struct mk_reserved_ranges r;
+	return mk_reserved_add(r, instance->ipi_phys,
+			       (u64)instance->ipi_pages << PAGE_SHIFT);
+}
+
+/* Both ends' rings and each image's boot tree page */
+static int mk_reserved_add_instances(struct mk_reserved_ranges *r,
+				     struct mk_instance *instance)
+{
 	struct mk_instance *other;
+	int ret = 0;
+
+	if (mk_self->ipi_data)
+		ret = mk_reserved_add_ring(r, mk_self);
+	/* Its ring is not mapped before it runs */
+	if (!ret && instance->ipi_phys)
+		ret = mk_reserved_add_ring(r, instance);
+	if (!ret)
+		ret = mk_reserved_add(r, instance->manifest_phys,
+				      MK_MANIFEST_SIZE);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&mk_instance_mutex);
+	list_for_each_entry(other, &mk_instance_list, list) {
+		if (other == mk_self || other == instance)
+			continue;
+		if (other->ipi_data)
+			ret = mk_reserved_add_ring(r, other);
+		if (!ret && other->manifest_phys)
+			ret = mk_reserved_add(r, other->manifest_phys,
+					      MK_MANIFEST_SIZE);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int mk_reserved_add_preserved(struct mk_reserved_ranges *r)
+{
 	struct mk_preserved *p;
-	int ret = 0, i, first_preserved, n_preserved;
+	int ret;
+
+	guard(spinlock)(&mk_preserved_lock);
+	list_for_each_entry(p, &mk_preserved_list, list) {
+		ret = mk_reserved_add(r, p->base, p->size);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int mk_manifest_add_reserved(void *fdt, struct mk_instance *instance)
+{
+	struct mk_reserved_ranges r = {};
+	int ret, i, first_preserved, n_preserved;
 	fdt64_t *cells;
 
 	r.cap = MK_RESERVED_PAIRS + READ_ONCE(mk_preserved_count);
 	r.pair = kmalloc_array(2 * r.cap, sizeof(*r.pair), GFP_KERNEL);
 	if (!r.pair)
 		return -ENOMEM;
-	r.n = 0;
 
-	if (mk_self->ipi_data)
-		ret = mk_reserved_add(&r, mk_self->ipi_phys,
-				      (u64)mk_self->ipi_pages << PAGE_SHIFT);
-	/* This instance's own ring, if it has one, and boot tree */
-	if (!ret && image->mk_instance->ipi_phys)
-		ret = mk_reserved_add(&r, image->mk_instance->ipi_phys,
-				      (u64)image->mk_instance->ipi_pages << PAGE_SHIFT);
-	if (!ret)
-		ret = mk_reserved_add(&r, image->mk_instance->manifest_phys,
-				      MK_MANIFEST_SIZE);
-
-	mutex_lock(&mk_instance_mutex);
-	list_for_each_entry(other, &mk_instance_list, list) {
-		if (ret)
-			break;
-		if (other == mk_self)
-			continue;
-		if (other->ipi_data)
-			ret = mk_reserved_add(&r, other->ipi_phys,
-					      (u64)other->ipi_pages << PAGE_SHIFT);
-		if (!ret && other->manifest_phys)
-			ret = mk_reserved_add(&r, other->manifest_phys,
-					      MK_MANIFEST_SIZE);
-	}
-	mutex_unlock(&mk_instance_mutex);
-
-	first_preserved = r.n;
-	spin_lock(&mk_preserved_lock);
-	list_for_each_entry(p, &mk_preserved_list, list) {
-		if (ret)
-			break;
-		ret = mk_reserved_add(&r, p->base, p->size);
-	}
-	spin_unlock(&mk_preserved_lock);
-	n_preserved = r.n - first_preserved;
-
-	if (!ret) {
-		int pairs = mk_arch_pool_park_regions(r.pair + 2 * r.n, r.cap - r.n);
-
-		if (pairs < 0)
-			ret = pairs;
-		else
-			r.n += pairs;
-	}
+	ret = mk_reserved_add_instances(&r, instance);
 	if (ret)
 		goto out;
 
+	first_preserved = r.n;
+	ret = mk_reserved_add_preserved(&r);
+	if (ret)
+		goto out;
+	n_preserved = r.n - first_preserved;
+
+	ret = mk_arch_pool_park_regions(r.pair + 2 * r.n, r.cap - r.n);
+	if (ret < 0)
+		goto out;
+	r.n += ret;
+
+	/* Converted in place: the two arrays have cells of one size */
 	cells = (fdt64_t *)r.pair;
 	for (i = 0; i < 2 * r.n; i++)
 		cells[i] = cpu_to_fdt64(r.pair[i]);
@@ -415,18 +427,12 @@ out:
 	return ret;
 }
 
-struct mk_manifest_ctx {
-	struct kimage *image;
-	struct mk_instance *instance;
-};
-
 static int mk_manifest_chosen(void *fdt, void *data)
 {
-	struct mk_manifest_ctx *ctx = data;
-	struct kimage *image = ctx->image;
+	struct mk_instance *instance = data;
 	int ret;
 
-	ret = mk_manifest_add_reserved(fdt, image);
+	ret = mk_manifest_add_reserved(fdt, instance);
 	if (ret)
 		return ret;
 
@@ -440,18 +446,17 @@ static int mk_manifest_chosen(void *fdt, void *data)
 			return ret;
 	}
 
-	if (image->mk_instance->ipi_phys) {
-		ret = fdt_property_u64(fdt, MK_DT_IPI_BUFFER,
-				       (u64)image->mk_instance->ipi_phys);
+	if (instance->ipi_phys) {
+		ret = fdt_property_u64(fdt, MK_DT_IPI_BUFFER, instance->ipi_phys);
 		if (!ret)
 			ret = fdt_property_u32(fdt, "multikernel,ipi-pages",
-					       image->mk_instance->ipi_pages);
+					       instance->ipi_pages);
 		if (ret)
 			return ret;
 	}
 
 	/* Without these, the framebuffer's reg does not translate */
-	if (ctx->instance->framebuffer) {
+	if (instance->framebuffer) {
 		ret = fdt_property_u32(fdt, "#address-cells", 2);
 		if (!ret)
 			ret = fdt_property_u32(fdt, "#size-cells", 2);
@@ -461,22 +466,22 @@ static int mk_manifest_chosen(void *fdt, void *data)
 			return ret;
 	}
 
-	if (ctx->instance->may_fence) {
+	if (instance->may_fence) {
 		ret = fdt_property_u32(fdt, MK_DT_FLAGS, MK_BOOT_MAY_FENCE);
 		if (ret)
 			return ret;
 	}
 
-	ret = mk_arch_manifest_chosen(fdt, ctx->instance);
+	ret = mk_arch_manifest_chosen(fdt, instance);
 	if (ret)
 		return ret;
 
 	/* A node's properties precede its subnodes: those close /chosen */
-	ret = mk_dt_emit_framebuffer(fdt, ctx->instance);
+	ret = mk_dt_emit_framebuffer(fdt, instance);
 	if (!ret)
-		ret = mk_manifest_add_host_tree(fdt, ctx->instance);
+		ret = mk_manifest_add_host_tree(fdt, instance);
 	/* A backup, which user space arms with a host tree, takes over buses */
-	if (!ret && ctx->instance->host_tree)
+	if (!ret && instance->host_tree)
 		ret = mk_dt_emit_pci_buses(fdt);
 	return ret;
 }
@@ -488,41 +493,17 @@ static int mk_manifest_chosen(void *fdt, void *data)
  * Generates the instance's device tree into its manifest page, with
  * /chosen carrying the boot handoff.
  *
- * Returns: 0 on success, negative error code on failure
+ * Return: 0 on success, negative error code on failure.
  */
 int mk_manifest_finalize(struct kimage *image)
 {
-	struct mk_manifest_ctx ctx = { .image = image };
-	struct mk_instance *instance;
-	void *fdt;
+	struct mk_instance *instance = image->mk_instance;
 	int ret;
 
-	if (image->mk_id <= 0) {
-		pr_warn("%s: called without valid multikernel target\n", __func__);
-		return -EINVAL;
-	}
-
-
-	instance = mk_instance_find(image->mk_id);
-	if (!instance) {
-		pr_err("Target multikernel instance %d not found\n", image->mk_id);
-		return -ENOENT;
-	}
-
-	ctx.instance = instance;
 	mk_virtio_table_reset(instance);
-	fdt = phys_to_virt(instance->manifest_phys);
-	ret = mk_dt_emit_boot_tree(instance, fdt, MK_MANIFEST_SIZE, mk_manifest_chosen,
-				   &ctx);
-	if (ret) {
-		pr_err("Failed to write the boot tree for instance %d: %d\n",
-		       image->mk_id, ret);
-		mk_instance_put(instance);
-		return ret == -FDT_ERR_NOSPACE ? -ENOSPC : ret;
-	}
-
-	pr_info("multikernel: boot tree for instance %d written (%u bytes)\n",
-		image->mk_id, fdt_totalsize(fdt));
-	mk_instance_put(instance);
-	return 0;
+	ret = mk_dt_emit_boot_tree(instance,
+				   phys_to_virt(instance->manifest_phys),
+				   MK_MANIFEST_SIZE, mk_manifest_chosen,
+				   instance);
+	return ret == -FDT_ERR_NOSPACE ? -ENOSPC : ret;
 }
