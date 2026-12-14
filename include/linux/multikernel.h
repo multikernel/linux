@@ -369,29 +369,10 @@ typedef void (*mk_msg_handler_t)(struct mk_instance *from, u32 msg_type, u32 sub
 /* Opaque type for pending message tracking */
 struct mk_pending_msg;
 
-/**
- * Message API functions
- */
-
-/**
- * mk_send_message - Send a message to another CPU
- * @instance_id: Target multikernel instance ID
- * @msg_type: Message type identifier
- * @subtype: Message subtype
- * @payload: Pointer to payload data (can be NULL)
- * @payload_len: Length of payload data
- *
- * Returns 0 on success, negative error code on failure
- */
+/* Looking an instance up by ID may sleep; with a reference held, use _to() */
+struct mk_instance;
 int mk_send_message(int instance_id, u32 msg_type, u32 subtype,
 		    void *payload, u32 payload_len);
-
-/*
- * The same for a caller that holds a reference to @instance. Looking an
- * instance up by ID sleeps; this does not, so it is the one to use with
- * interrupts off.
- */
-struct mk_instance;
 int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
 		       void *payload, u32 payload_len);
 
@@ -406,26 +387,10 @@ int mk_request_sync(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
 		    void *payload, u32 payload_len, void *answer, u32 answer_len);
 void mk_request_answer(u64 seq, const void *answer, u32 answer_len);
 
-/**
- * mk_register_msg_handler - Register handler for specific message type
- * @msg_type: Message type to handle
- * @handler: Handler function
- * @ctx: Context pointer passed to handler
- *
- * Returns 0 on success, negative error code on failure
- */
 int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx);
+void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler);
 
-/**
- * mk_unregister_msg_handler - Unregister message handler
- * @msg_type: Message type to unregister
- * @handler: Handler function to remove
- *
- * Returns 0 on success, negative error code on failure
- */
-int mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler);
-
-/* Pending message tracking for request-response pattern */
+/* A request whose sender sleeps until its answer is in */
 struct mk_pending_msg *mk_msg_pending_add(u32 msg_type, u32 operation, u64 resource_id);
 bool mk_msg_pending_complete(u32 msg_type, u32 operation, u64 resource_id, int result);
 int mk_msg_pending_wait(struct mk_pending_msg *pending, unsigned long timeout_ms);
@@ -445,10 +410,6 @@ int mk_send_mem_remove(int instance_id, u64 start_pfn, u64 nr_pages);
 int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 		       const char *driver_override, u32 flags);
 int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn);
-
-/* Messaging system functions */
-int __init mk_messaging_init(void);
-void mk_messaging_cleanup(void);
 
 /**
  * struct mk_pool_chunk - one physically contiguous piece of the memory pool

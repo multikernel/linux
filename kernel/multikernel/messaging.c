@@ -3,177 +3,290 @@
  * Multikernel Messaging System
  * Copyright (C) 2025 Multikernel Technologies, Inc. All rights reserved
  *
- * The multikernel messaging layer on top of IPI infrastructure
+ * Typed messages between kernels, on top of the IPI ring
  */
+
+#define pr_fmt(fmt) "multikernel: " fmt
 
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/multikernel.h>
 
-/* Pending message tracking for request-response pattern */
-struct mk_pending_msg {
-	u32 msg_type;               /* Message type (e.g., MK_MSG_RESOURCE) */
-	u32 operation;              /* Operation subtype (e.g., MK_RES_CPU_ADD) */
-	u64 resource_id;            /* Resource identifier (physical CPU ID, PFN, etc.) */
-	int result;                 /* Operation result */
-	bool completed;             /* The answer arrived; under mk_pending_msgs_lock */
-	struct completion done;     /* Completion for waiting */
-	struct list_head list;      /* List linkage */
-};
-
-static LIST_HEAD(mk_pending_msgs);
-static DEFINE_RAW_SPINLOCK(mk_pending_msgs_lock);
-
-/* Per-type message handler registry */
 struct mk_msg_type_handler {
+	struct list_head list;
 	u32 msg_type;
-	struct mk_ipi_handler *ipi_handler;
 	mk_msg_handler_t msg_handler;
 	void *context;
-	struct mk_msg_type_handler *next;
+	struct mk_ipi_handler *ipi_handler;
 };
 
-static struct mk_msg_type_handler *mk_msg_type_handlers;
-static raw_spinlock_t mk_msg_type_handlers_lock = __RAW_SPIN_LOCK_UNLOCKED(mk_msg_type_handlers_lock);
+/* Only walked to register and unregister; a message finds its handler by ctx */
+static LIST_HEAD(mk_msg_type_handlers);
+static DEFINE_MUTEX(mk_msg_type_handlers_lock);
 
-/**
- * mk_message_type_ipi_callback - IPI callback to handle incoming messages for a specific type
- * @data: IPI data containing the message
- * @ctx: Context containing the message handler info
- */
-static void mk_message_type_ipi_callback(struct mk_ipi_data *data, struct mk_instance *from,
-					 void *ctx)
+static void mk_message_ipi_callback(struct mk_ipi_data *data,
+				    struct mk_instance *from, void *ctx)
 {
-	struct mk_msg_type_handler *type_handler = (struct mk_msg_type_handler *)ctx;
-	struct mk_message *msg;
-	u32 msg_type, msg_subtype;
-	void *payload;
-	u32 payload_len;
+	struct mk_msg_type_handler *type_handler = ctx;
+	struct mk_message *msg = (struct mk_message *)data->buffer;
 	size_t data_size;
-
-	if (!type_handler || !type_handler->msg_handler) {
-		pr_warn("Multikernel message received but no handler registered\n");
-		return;
-	}
-
-	/* Verify this matches our expected message type */
-	if (data->type != type_handler->msg_type) {
-		pr_warn("Multikernel message type mismatch: expected 0x%x, got 0x%x\n",
-			type_handler->msg_type, data->type);
-		return;
-	}
+	u32 payload_len;
 
 	/*
 	 * The slot is shared memory its sender can still write: check and
 	 * use one copy of each size, or the payload can run past the slot.
 	 */
 	data_size = READ_ONCE(data->data_size);
-
-	/* Ensure we have at least a message header */
-	if (data_size < sizeof(struct mk_message) || data_size > MK_MAX_DATA_SIZE) {
-		pr_warn("Multikernel message size invalid: %zu bytes\n", data_size);
+	if (data_size < sizeof(*msg) || data_size > MK_MAX_DATA_SIZE) {
+		pr_warn_ratelimited("message 0x%x of %zu bytes dropped\n",
+				    type_handler->msg_type, data_size);
 		return;
 	}
 
-	msg = (struct mk_message *)data->buffer;
 	payload_len = READ_ONCE(msg->payload_len);
-
-	/* Validate message structure */
-	if (payload_len > data_size - sizeof(struct mk_message)) {
-		pr_warn("Multikernel message payload length invalid: %u > %zu\n",
-			payload_len, data_size - sizeof(struct mk_message));
+	if (payload_len > data_size - sizeof(*msg)) {
+		pr_warn_ratelimited("message 0x%x with a payload of %u bytes in %zu dropped\n",
+				    type_handler->msg_type, payload_len,
+				    data_size - sizeof(*msg));
 		return;
 	}
 
-	msg_type = msg->msg_type;
-	msg_subtype = msg->msg_subtype;
-	payload = payload_len > 0 ? msg->payload : NULL;
-
-	pr_debug("Multikernel message received: type=0x%x, subtype=0x%x, len=%u from CPU %llu\n",
-		 msg_type, msg_subtype, payload_len, data->sender_cpu);
-
-	/* Call the registered handler for this message type */
-	type_handler->msg_handler(from, msg_type, msg_subtype, payload, payload_len,
+	type_handler->msg_handler(from, type_handler->msg_type,
+				  READ_ONCE(msg->msg_subtype),
+				  payload_len ? msg->payload : NULL, payload_len,
 				  type_handler->context);
 }
 
-/*
- * Pending message tracking for request-response pattern
+/**
+ * mk_register_msg_handler - Register the handler of a message type
+ * @msg_type: Message type to handle
+ * @handler: Handler function, called with interrupts off
+ * @ctx: Context pointer passed to @handler
+ *
+ * Return: 0 on success, -EEXIST if the type has a handler, or another
+ * negative error code.
  */
+int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx)
+{
+	struct mk_msg_type_handler *type_handler;
+
+	if (!handler)
+		return -EINVAL;
+
+	guard(mutex)(&mk_msg_type_handlers_lock);
+
+	list_for_each_entry(type_handler, &mk_msg_type_handlers, list) {
+		if (type_handler->msg_type == msg_type)
+			return -EEXIST;
+	}
+
+	type_handler = kzalloc_obj(*type_handler, GFP_KERNEL);
+	if (!type_handler)
+		return -ENOMEM;
+
+	type_handler->msg_type = msg_type;
+	type_handler->msg_handler = handler;
+	type_handler->context = ctx;
+	type_handler->ipi_handler =
+		multikernel_register_handler(mk_message_ipi_callback,
+					     type_handler, msg_type);
+	if (!type_handler->ipi_handler) {
+		kfree(type_handler);
+		return -ENOMEM;
+	}
+
+	list_add(&type_handler->list, &mk_msg_type_handlers);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mk_register_msg_handler);
 
 /**
- * mk_msg_pending_add - Register a pending operation awaiting response
+ * mk_unregister_msg_handler - Unregister the handler of a message type
+ * @msg_type: Message type
+ * @handler: The handler registered for it
+ *
+ * The handler is not running any more when this returns. Must not be
+ * called from a message handler.
+ */
+void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler)
+{
+	struct mk_msg_type_handler *type_handler;
+
+	guard(mutex)(&mk_msg_type_handlers_lock);
+
+	list_for_each_entry(type_handler, &mk_msg_type_handlers, list) {
+		if (type_handler->msg_type != msg_type ||
+		    type_handler->msg_handler != handler)
+			continue;
+
+		list_del(&type_handler->list);
+		multikernel_unregister_handler(type_handler->ipi_handler);
+		kfree(type_handler);
+		return;
+	}
+}
+EXPORT_SYMBOL_GPL(mk_unregister_msg_handler);
+
+/**
+ * mk_send_message_to - Send a message to an instance
+ * @instance: Target instance, a reference held by the caller
+ * @msg_type: Message type
+ * @subtype: Message subtype
+ * @payload: Payload, or NULL
+ * @payload_len: Length of @payload
+ *
+ * Does not sleep, so it can be called with interrupts off.
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
+		       void *payload, u32 payload_len)
+{
+	struct mk_message *msg;
+	size_t size;
+	int ret;
+
+	if (payload_len > MK_MAX_DATA_SIZE - sizeof(*msg))
+		return -EMSGSIZE;
+	size = struct_size(msg, payload, payload_len);
+
+	msg = kzalloc(size, GFP_ATOMIC);
+	if (!msg)
+		return -ENOMEM;
+
+	msg->msg_type = msg_type;
+	msg->msg_subtype = subtype;
+	msg->payload_len = payload_len;
+	if (payload && payload_len)
+		memcpy(msg->payload, payload, payload_len);
+
+	ret = mk_ipi_send(instance, msg, size, msg_type);
+	kfree(msg);
+
+	/* A stopped instance is no news to the caller that reports it */
+	if (ret < 0 && ret != -EHOSTDOWN)
+		pr_err("message 0x%x/0x%x not sent to instance %d: %d\n",
+		       msg_type, subtype, instance->id, ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mk_send_message_to);
+
+/**
+ * mk_send_message - Send a message to an instance known by its ID
+ * @instance_id: Target instance ID
+ * @msg_type: Message type
+ * @subtype: Message subtype
+ * @payload: Payload, or NULL
+ * @payload_len: Length of @payload
+ *
+ * Looking the instance up may sleep.
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+int mk_send_message(int instance_id, u32 msg_type, u32 subtype,
+		    void *payload, u32 payload_len)
+{
+	struct mk_instance *instance = mk_instance_find(instance_id);
+	int ret;
+
+	if (!instance)
+		return -EINVAL;
+
+	ret = mk_send_message_to(instance, msg_type, subtype, payload,
+				 payload_len);
+	mk_instance_put(instance);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mk_send_message);
+
+/*
+ * A request whose answer names it by message type, operation and
+ * resource, and whose sender sleeps until the answer is in.
+ */
+struct mk_pending_msg {
+	struct list_head list;
+	u32 msg_type;
+	u32 operation;
+	u64 resource_id;
+	int result;
+	/* Under mk_pending_msgs_lock */
+	bool completed;
+	struct completion done;
+};
+
+static LIST_HEAD(mk_pending_msgs);
+static DEFINE_RAW_SPINLOCK(mk_pending_msgs_lock);
+
+/**
+ * mk_msg_pending_add - Expect the answer to a request about to be sent
  * @msg_type: Message type
  * @operation: Operation subtype
  * @resource_id: Resource identifier
  *
- * Returns pointer to pending message structure, or NULL on failure
+ * Return: the entry to wait on, which the wait frees, or NULL.
  */
-struct mk_pending_msg *mk_msg_pending_add(u32 msg_type, u32 operation, u64 resource_id)
+struct mk_pending_msg *mk_msg_pending_add(u32 msg_type, u32 operation,
+					  u64 resource_id)
 {
 	struct mk_pending_msg *pending;
-	unsigned long flags;
 
-	pending = kzalloc(sizeof(*pending), GFP_KERNEL);
+	pending = kzalloc_obj(*pending, GFP_KERNEL);
 	if (!pending)
 		return NULL;
 
 	pending->msg_type = msg_type;
 	pending->operation = operation;
 	pending->resource_id = resource_id;
-	pending->result = -ETIMEDOUT;  /* Default to timeout */
 	init_completion(&pending->done);
 
-	raw_spin_lock_irqsave(&mk_pending_msgs_lock, flags);
+	guard(raw_spinlock_irqsave)(&mk_pending_msgs_lock);
 	list_add(&pending->list, &mk_pending_msgs);
-	raw_spin_unlock_irqrestore(&mk_pending_msgs_lock, flags);
-
 	return pending;
 }
 
 /**
- * mk_msg_pending_complete - Mark a pending operation as complete
+ * mk_msg_pending_complete - Hand an answer to the thread waiting for it
  * @msg_type: Message type
  * @operation: Operation subtype
  * @resource_id: Resource identifier
  * @result: Operation result (0 = success, negative = error)
  *
- * Called by response handlers to wake up waiting thread
+ * Called from the handler of the answer message.
  *
- * Returns true if a thread waits for this answer and will act on it.
+ * Return: true if a thread waits for this answer and will act on it.
  */
-bool mk_msg_pending_complete(u32 msg_type, u32 operation, u64 resource_id, int result)
+bool mk_msg_pending_complete(u32 msg_type, u32 operation, u64 resource_id,
+			     int result)
 {
 	struct mk_pending_msg *pending;
-	unsigned long flags;
-	bool found = false;
 
-	raw_spin_lock_irqsave(&mk_pending_msgs_lock, flags);
+	guard(raw_spinlock_irqsave)(&mk_pending_msgs_lock);
+
 	list_for_each_entry(pending, &mk_pending_msgs, list) {
-		if (pending->msg_type == msg_type &&
-		    pending->operation == operation &&
-		    pending->resource_id == resource_id) {
-			pending->result = result;
-			pending->completed = true;
-			complete(&pending->done);
-			found = true;
-			break;
-		}
-	}
-	raw_spin_unlock_irqrestore(&mk_pending_msgs_lock, flags);
+		if (pending->msg_type != msg_type ||
+		    pending->operation != operation ||
+		    pending->resource_id != resource_id)
+			continue;
 
-	return found;
+		pending->result = result;
+		pending->completed = true;
+		complete(&pending->done);
+		return true;
+	}
+
+	return false;
 }
 
 static int __mk_msg_pending_wait(struct mk_pending_msg *pending,
 				 unsigned long timeout_ms, bool interruptible)
 {
 	unsigned long timeout = msecs_to_jiffies(timeout_ms);
-	unsigned long flags;
 	long left = 0;
 	int result;
 
@@ -187,16 +300,17 @@ static int __mk_msg_pending_wait(struct mk_pending_msg *pending,
 	 * An answer that beats the removal was promised a waiter by
 	 * mk_msg_pending_complete(), so it counts even past the timeout.
 	 */
-	raw_spin_lock_irqsave(&mk_pending_msgs_lock, flags);
-	list_del(&pending->list);
-	if (pending->completed)
-		result = pending->result;
-	else
-		result = left < 0 ? -EINTR : -ETIMEDOUT;
-	raw_spin_unlock_irqrestore(&mk_pending_msgs_lock, flags);
+	scoped_guard(raw_spinlock_irqsave, &mk_pending_msgs_lock) {
+		list_del(&pending->list);
+		if (pending->completed)
+			result = pending->result;
+		else
+			result = left < 0 ? -EINTR : -ETIMEDOUT;
+	}
 
+	/* A wait of no time only takes back an entry whose request never left */
 	if (result == -ETIMEDOUT && timeout_ms)
-		pr_err("Timeout waiting for operation 0x%x on resource %llu\n",
+		pr_err("no answer to operation 0x%x on resource %llu\n",
 		       pending->operation, pending->resource_id);
 	kfree(pending);
 
@@ -204,11 +318,11 @@ static int __mk_msg_pending_wait(struct mk_pending_msg *pending,
 }
 
 /**
- * mk_msg_pending_wait - Wait for pending operation to complete
- * @pending: Pending message structure
+ * mk_msg_pending_wait - Wait for the answer to a request
+ * @pending: Entry from mk_msg_pending_add(), freed here
  * @timeout_ms: Timeout in milliseconds
  *
- * Returns operation result (0 = success, negative = error or timeout)
+ * Return: the result the answer carried, or -ETIMEDOUT.
  */
 int mk_msg_pending_wait(struct mk_pending_msg *pending, unsigned long timeout_ms)
 {
@@ -221,86 +335,6 @@ int mk_msg_pending_wait_interruptible(struct mk_pending_msg *pending,
 {
 	return __mk_msg_pending_wait(pending, timeout_ms, true);
 }
-
-/**
- * mk_send_message - Send a message to another multikernel instance
- * @instance_id: Target multikernel instance ID
- * @msg_type: Message type identifier
- * @subtype: Message subtype
- * @payload: Pointer to payload data (can be NULL)
- * @payload_len: Length of payload data
- *
- * Returns 0 on success, negative error code on failure
- */
-static int mk_build_and_send(int instance_id, struct mk_instance *instance,
-			     u32 msg_type, u32 subtype, void *payload,
-			     u32 payload_len)
-{
-	struct mk_message *msg;
-	size_t total_size;
-	int ret;
-
-	/* Calculate total message size */
-	total_size = sizeof(struct mk_message) + payload_len;
-
-	/* Check if message fits in IPI buffer */
-	if (total_size > MK_MAX_DATA_SIZE) {
-		pr_err("Multikernel message too large: %zu > %d bytes\n",
-		       total_size, MK_MAX_DATA_SIZE);
-		return -EMSGSIZE;
-	}
-
-	/* Allocate temporary buffer for message */
-	msg = kzalloc(total_size, GFP_ATOMIC);
-	if (!msg)
-		return -ENOMEM;
-
-	/* Fill in message header */
-	msg->msg_type = msg_type;
-	msg->msg_subtype = subtype;
-	msg->msg_id = 0; /* Could be enhanced with unique IDs later */
-	msg->payload_len = payload_len;
-
-	/* Copy payload if provided */
-	if (payload && payload_len > 0)
-		memcpy(msg->payload, payload, payload_len);
-
-	/* Send via IPI using the message type as IPI type */
-	if (instance)
-		ret = mk_ipi_send(instance, msg, total_size, msg_type);
-	else
-		ret = mk_ipi_send_by_id(instance_id, msg, total_size, msg_type);
-
-	/* Clean up temporary buffer */
-	kfree(msg);
-
-	if (ret < 0) {
-		if (ret != -EHOSTDOWN)
-			pr_err("Failed to send multikernel message: %d\n", ret);
-		return ret;
-	}
-
-	pr_debug("Multikernel message sent: type=0x%x, subtype=0x%x, len=%u to instance %d\n",
-		 msg_type, subtype, payload_len, instance_id);
-
-	return 0;
-}
-
-int mk_send_message(int instance_id, u32 msg_type, u32 subtype,
-		    void *payload, u32 payload_len)
-{
-	return mk_build_and_send(instance_id, NULL, msg_type, subtype, payload,
-				 payload_len);
-}
-EXPORT_SYMBOL(mk_send_message);
-
-int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
-		       void *payload, u32 payload_len)
-{
-	return mk_build_and_send(instance->id, instance, msg_type, subtype,
-				 payload, payload_len);
-}
-EXPORT_SYMBOL(mk_send_message_to);
 
 /* On the requester's stack until the answer is in, or given up on */
 struct mk_sync_request {
@@ -342,7 +376,7 @@ EXPORT_SYMBOL_GPL(mk_request_seq);
  * taken here, so the wait polls the line. Not from a message handler,
  * which is that interrupt.
  *
- * Returns 0 once the answer is in @answer, -EHOSTDOWN if @to is silent
+ * Return: 0 once the answer is in @answer, -EHOSTDOWN if @to is silent
  * or the answer did not come in time, which makes @to silent, or another
  * negative error code if the request could not be sent.
  */
@@ -415,145 +449,3 @@ void mk_request_answer(u64 seq, const void *answer, u32 answer_len)
 	}
 }
 EXPORT_SYMBOL_GPL(mk_request_answer);
-
-/**
- * mk_register_msg_handler - Register handler for specific message type
- * @msg_type: Message type to handle
- * @handler: Handler function
- * @ctx: Context pointer passed to handler
- *
- * Returns 0 on success, negative error code on failure
- */
-int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx)
-{
-	struct mk_msg_type_handler *type_handler;
-	unsigned long flags;
-
-	if (!handler)
-		return -EINVAL;
-
-	/* Check if handler for this type already exists */
-	raw_spin_lock_irqsave(&mk_msg_type_handlers_lock, flags);
-	for (type_handler = mk_msg_type_handlers; type_handler; type_handler = type_handler->next) {
-		if (type_handler->msg_type == msg_type) {
-			raw_spin_unlock_irqrestore(&mk_msg_type_handlers_lock, flags);
-			pr_warn("Handler for message type 0x%x already registered\n", msg_type);
-			return -EEXIST;
-		}
-	}
-	raw_spin_unlock_irqrestore(&mk_msg_type_handlers_lock, flags);
-
-	/* Allocate new type handler entry */
-	type_handler = kzalloc(sizeof(*type_handler), GFP_KERNEL);
-	if (!type_handler)
-		return -ENOMEM;
-
-	type_handler->msg_type = msg_type;
-	type_handler->msg_handler = handler;
-	type_handler->context = ctx;
-
-	/* Register IPI handler for this message type */
-	type_handler->ipi_handler = multikernel_register_handler(mk_message_type_ipi_callback,
-									 type_handler, msg_type);
-	if (!type_handler->ipi_handler) {
-		pr_err("Failed to register IPI handler for message type 0x%x\n", msg_type);
-		kfree(type_handler);
-		return -ENOMEM;
-	}
-
-	/* Add to type handler list */
-	raw_spin_lock_irqsave(&mk_msg_type_handlers_lock, flags);
-	type_handler->next = mk_msg_type_handlers;
-	mk_msg_type_handlers = type_handler;
-	raw_spin_unlock_irqrestore(&mk_msg_type_handlers_lock, flags);
-
-	pr_debug("Registered multikernel message handler for type 0x%x\n", msg_type);
-	return 0;
-}
-EXPORT_SYMBOL(mk_register_msg_handler);
-
-/**
- * mk_unregister_msg_handler - Unregister message handler
- * @msg_type: Message type to unregister
- * @handler: Handler function to remove
- *
- * Returns 0 on success, negative error code on failure
- */
-int mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler)
-{
-	struct mk_msg_type_handler **pp, *type_handler;
-	unsigned long flags;
-	int found = 0;
-
-	if (!handler)
-		return -EINVAL;
-
-	raw_spin_lock_irqsave(&mk_msg_type_handlers_lock, flags);
-	pp = &mk_msg_type_handlers;
-	while ((type_handler = *pp) != NULL) {
-		if (type_handler->msg_type == msg_type && type_handler->msg_handler == handler) {
-			*pp = type_handler->next;
-			found = 1;
-			break;
-		}
-		pp = &type_handler->next;
-	}
-	raw_spin_unlock_irqrestore(&mk_msg_type_handlers_lock, flags);
-
-	if (found) {
-		/* Unregister the IPI handler */
-		if (type_handler->ipi_handler) {
-			multikernel_unregister_handler(type_handler->ipi_handler);
-		}
-		kfree(type_handler);
-		pr_debug("Unregistered multikernel message handler for type 0x%x\n", msg_type);
-		return 0;
-	}
-
-	return -ENOENT;
-}
-EXPORT_SYMBOL(mk_unregister_msg_handler);
-
-/**
- * mk_messaging_init - Initialize the messaging system
- *
- * Called during multikernel initialization to set up message handling
- * Returns 0 on success, negative error code on failure
- */
-int __init mk_messaging_init(void)
-{
-	/* No global IPI handler needed anymore - handlers are registered per message type */
-	pr_info("Multikernel messaging system initialized\n");
-	return 0;
-}
-
-/**
- * mk_messaging_cleanup - Cleanup the messaging system
- *
- * Called during multikernel cleanup
- */
-void mk_messaging_cleanup(void)
-{
-	struct mk_msg_type_handler *type_handler, *next;
-	unsigned long flags;
-
-	/* Clean up all registered message type handlers */
-	raw_spin_lock_irqsave(&mk_msg_type_handlers_lock, flags);
-	type_handler = mk_msg_type_handlers;
-	mk_msg_type_handlers = NULL;
-	raw_spin_unlock_irqrestore(&mk_msg_type_handlers_lock, flags);
-
-	while (type_handler) {
-		next = type_handler->next;
-
-		/* Unregister IPI handler */
-		if (type_handler->ipi_handler) {
-			multikernel_unregister_handler(type_handler->ipi_handler);
-		}
-
-		kfree(type_handler);
-		type_handler = next;
-	}
-
-	pr_info("Multikernel messaging system cleaned up\n");
-}

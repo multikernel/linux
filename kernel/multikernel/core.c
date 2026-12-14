@@ -2015,16 +2015,9 @@ static int __init multikernel_init(void)
 {
 	int ret;
 
-	ret = mk_messaging_init();
-	if (ret < 0) {
-		pr_err("Failed to initialize multikernel messaging: %d\n", ret);
-		return ret;
-	}
-
 	ret = mk_register_msg_handler(MK_MSG_SYSTEM, mk_system_msg_handler, NULL);
 	if (ret < 0) {
 		pr_err("Failed to register system message handler: %d\n", ret);
-		mk_messaging_cleanup();
 		return ret;
 	}
 
@@ -2032,7 +2025,6 @@ static int __init multikernel_init(void)
 	if (ret < 0) {
 		pr_err("Failed to initialize multikernel hotplug: %d\n", ret);
 		mk_unregister_msg_handler(MK_MSG_SYSTEM, mk_system_msg_handler);
-		mk_messaging_cleanup();
 		return ret;
 	}
 
@@ -2041,7 +2033,6 @@ static int __init multikernel_init(void)
 		pr_err("Failed to initialize multikernel sysfs interface: %d\n", ret);
 		mk_hotplug_cleanup();
 		mk_unregister_msg_handler(MK_MSG_SYSTEM, mk_system_msg_handler);
-		mk_messaging_cleanup();
 		return ret;
 	}
 

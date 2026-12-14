@@ -871,8 +871,8 @@ static int mk_hotplug_request(struct mk_instance *instance, u32 operation,
 	if (!pending)
 		return -ENOMEM;
 
-	ret = mk_send_message(instance->id, MK_MSG_RESOURCE, operation, payload,
-			      payload_len);
+	ret = mk_send_message_to(instance, MK_MSG_RESOURCE, operation, payload,
+				 payload_len);
 	if (ret < 0) {
 		/* Nothing was sent, so only the pending entry goes */
 		mk_msg_pending_wait(pending, 0);
