@@ -13,9 +13,8 @@
  * onto itself, the MSI doorbells of the instance's CPUs where they have
  * their own, and once the instance maps an MSI, the doorbell of the ITS
  * behind the device. The device works untranslated, and cannot reach
- * anything else.
- * The domain follows the grant as memory and CPUs are added and removed,
- * and goes away with the lease.
+ * anything else. The domain follows the grant as memory and CPUs are
+ * added and removed, and goes away with the lease.
  *
  * The IOMMU cannot tell the functions of an IOMMU group apart, so they
  * share one domain and one instance. The first lease to be granted
@@ -38,8 +37,11 @@
 
 #define pr_fmt(fmt) "mk_iommu: " fmt
 
+#include <linux/cleanup.h>
+#include <linux/device.h>
 #include <linux/dma-map-ops.h>
 #include <linux/iommu.h>
+#include <linux/list.h>
 #include <linux/multikernel.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
@@ -79,7 +81,7 @@ static struct iommu_domain *mk_iommu_domain(struct pci_dev *pdev)
  * Leaves the function in the blocking domain until a lease attaches a
  * domain.
  *
- * Returns: 0 on success, or a negative error code
+ * Return: 0 on success, or a negative error code
  */
 int mk_iommu_claim(struct pci_dev *pdev, void *owner)
 {
@@ -170,17 +172,17 @@ void mk_iommu_reprobe_group(struct pci_dev *pdev)
 
 	iommu_group_for_each_dev(group, &members.max, mk_iommu_count);
 	members.devs = kzalloc_objs(*members.devs, members.max);
-	if (members.devs) {
+	if (members.devs)
 		iommu_group_for_each_dev(group, &members, mk_iommu_collect_unbound);
-		/* Probing takes the group's lock */
-		for (i = 0; i < members.nr; i++) {
-			if (device_attach(members.devs[i]) < 0)
-				dev_warn(members.devs[i], "no driver took it with its IOMMU group\n");
-			put_device(members.devs[i]);
-		}
-		kfree(members.devs);
-	}
 	iommu_group_put(group);
+
+	/* Probing takes the group's lock */
+	for (i = 0; i < members.nr; i++) {
+		if (device_attach(members.devs[i]) < 0)
+			dev_warn(members.devs[i], "no driver took it with its IOMMU group\n");
+		put_device(members.devs[i]);
+	}
+	kfree(members.devs);
 }
 
 struct mk_iommu_grant {
@@ -297,7 +299,7 @@ static void mk_iommu_unconfine(void *data)
  * Confined until the lease ends, or the lease of another function of its
  * IOMMU group does.
  *
- * Returns: 0, or a negative error code, in which case the instance must
+ * Return: 0, or a negative error code, in which case the instance must
  * not have the device: it would either fault or roam. -EXDEV if
  * mk_pciback holds a function of the device's IOMMU group that is not the
  * instance's.
@@ -347,7 +349,7 @@ int mk_iommu_confine(struct mk_instance *instance, struct pci_dev *pdev)
  *
  * Allowed until the lease ends, with the domain.
  *
- * Returns: 0 on success, or a negative error code, -ENODEV if the lease of
+ * Return: 0 on success, or a negative error code, -ENODEV if the lease of
  * another function of the IOMMU group ended and took the domain away
  */
 int mk_iommu_allow_msi(struct pci_dev *pdev, phys_addr_t doorbell)
@@ -377,7 +379,7 @@ int mk_iommu_allow_msi(struct pci_dev *pdev, phys_addr_t doorbell)
  * @start: Physical address of the range
  * @size: Size of the range
  *
- * Returns: 0 on success, or a negative error code, -ENODEV if the lease of
+ * Return: 0 on success, or a negative error code, -ENODEV if the lease of
  * another function of the IOMMU group ended and took the domain away
  */
 int mk_iommu_map(struct pci_dev *pdev, phys_addr_t start, size_t size)

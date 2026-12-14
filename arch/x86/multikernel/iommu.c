@@ -29,12 +29,41 @@
 #include <linux/init.h>
 #include <linux/libfdt.h>
 #include <linux/multikernel.h>
+#include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <asm/multikernel.h>
 
 #include "iommu.h"
+
+/* The unit of @compatible this kernel was told of after @prev, which is put */
+struct device_node *mk_iommu_next_told(struct device_node *prev,
+				       const char *compatible)
+{
+	struct device_node *units __free(device_node) =
+		of_find_node_by_path(MK_IOMMUS_PATH);
+	struct device_node *np = prev;
+
+	while ((np = of_get_next_child(units, np))) {
+		if (of_device_is_compatible(np, compatible))
+			break;
+	}
+	return np;
+}
+
+/* The one at @base, for the caller to put */
+struct device_node *mk_iommu_told_at(const char *compatible, u64 base)
+{
+	struct device_node *np;
+	u64 reg;
+
+	for_each_told_unit(np, compatible) {
+		if (!of_property_read_u64(np, "reg", &reg) && reg == base)
+			break;
+	}
+	return np;
+}
 
 /* A machine has units of one vendor */
 static bool mk_iommu_vtd(void)
@@ -82,7 +111,7 @@ int mk_arch_iommu_claim(u64 base)
 {
 	int ret = intel_iommu_claim(base);
 
-	return ret == -ENODEV ? mk_amd_vi_claim(base) : ret;
+	return ret == -ENODEV ? amd_iommu_claim(base) : ret;
 }
 
 /**

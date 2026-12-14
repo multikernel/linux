@@ -84,30 +84,40 @@ static bool mk_amd_vi_range_get(struct device_node *np, int i,
 	       !of_property_read_u32_index(np, MK_AMD_VI_MAP, 4 * i + 3, &range->count);
 }
 
-static int mk_amd_vi_emit(void *fdt, const struct amd_iommu_unit_desc *unit)
+/* The functions behind @unit and the device ID each is remapped under */
+static int mk_amd_vi_ranges(const struct amd_iommu_unit_desc *unit,
+			    struct mk_amd_vi_range **map, int *n)
 {
-	fdt64_t reg[2] = { cpu_to_fdt64(unit->base), cpu_to_fdt64(unit->size) };
-	struct mk_amd_vi_range *map = NULL;
 	struct pci_dev *pdev = NULL;
-	fdt32_t *cells;
-	char name[32];
-	int n = 0, i, ret = 0;
+	int ret = 0;
 	u16 devid;
 	u64 base;
 
 	for_each_pci_dev(pdev) {
 		if (amd_iommu_device_unit(pdev, &base, &devid) || base != unit->base)
 			continue;
-		ret = mk_amd_vi_range_add(&map, &n, pci_domain_nr(pdev->bus),
+		ret = mk_amd_vi_range_add(map, n, pci_domain_nr(pdev->bus),
 					  pci_dev_id(pdev), devid);
 		if (ret) {
 			pci_dev_put(pdev);
-			goto out;
+			break;
 		}
 	}
+	return ret;
+}
+
+static int mk_amd_vi_emit(void *fdt, const struct amd_iommu_unit_desc *unit)
+{
+	fdt64_t reg[2] = { cpu_to_fdt64(unit->base), cpu_to_fdt64(unit->size) };
+	struct mk_amd_vi_range *map = NULL;
+	fdt32_t *cells;
+	char name[32];
+	int n = 0, i, ret;
 
 	snprintf(name, sizeof(name), "iommu@%llx", unit->base);
-	ret = fdt_begin_node(fdt, name);
+	ret = mk_amd_vi_ranges(unit, &map, &n);
+	if (!ret)
+		ret = fdt_begin_node(fdt, name);
 	if (!ret)
 		ret = fdt_property_string(fdt, "compatible", MK_AMD_VI_COMPATIBLE);
 	if (!ret)
@@ -120,18 +130,15 @@ static int mk_amd_vi_emit(void *fdt, const struct amd_iommu_unit_desc *unit)
 		ret = fdt_property_u32(fdt, "multikernel,capability", unit->cap);
 	if (!ret && n)
 		ret = fdt_property_placeholder(fdt, MK_AMD_VI_MAP,
-					       n * sizeof(*map), (void **)&cells);
+					       4 * n * sizeof(*cells), (void **)&cells);
 	for (i = 0; !ret && i < n; i++) {
 		cells[4 * i] = cpu_to_fdt32(map[i].domain);
 		cells[4 * i + 1] = cpu_to_fdt32(map[i].rid);
 		cells[4 * i + 2] = cpu_to_fdt32(map[i].devid);
 		cells[4 * i + 3] = cpu_to_fdt32(map[i].count);
 	}
-	if (!ret)
-		ret = fdt_end_node(fdt);
-out:
 	kfree(map);
-	return ret;
+	return ret ? ret : fdt_end_node(fdt);
 }
 
 static int mk_amd_vi_copy(void *fdt, struct device_node *np)
@@ -151,21 +158,10 @@ static int mk_amd_vi_copy(void *fdt, struct device_node *np)
 	return ret ? ret : fdt_end_node(fdt);
 }
 
-/* The unit this kernel was told of after @prev, which is put */
 static struct device_node *mk_amd_vi_next_told(struct device_node *prev)
 {
-	struct device_node *units __free(device_node) =
-		of_find_node_by_path(MK_IOMMUS_PATH);
-	struct device_node *np = prev;
-
-	while ((np = of_get_next_child(units, np)))
-		if (of_device_is_compatible(np, MK_AMD_VI_COMPATIBLE))
-			break;
-	return np;
+	return mk_iommu_next_told(prev, MK_AMD_VI_COMPATIBLE);
 }
-
-#define for_each_told_unit(np) \
-	for (np = mk_amd_vi_next_told(NULL); np; np = mk_amd_vi_next_told(np))
 
 bool mk_amd_vi_units(void)
 {
@@ -201,9 +197,10 @@ static int mk_amd_vi_segment(u64 base)
 	struct amd_iommu_unit_desc unit;
 	int i;
 
-	for (i = 0; !amd_iommu_unit_get(i, &unit); i++)
+	for (i = 0; !amd_iommu_unit_get(i, &unit); i++) {
 		if (unit.base == base)
 			return unit.segment;
+	}
 	return -ENODEV;
 }
 
@@ -301,25 +298,13 @@ int mk_amd_vi_lease_grant(struct pci_dev *pdev)
  * Spawn side, for the AMD IOMMU driver
  */
 
-static struct device_node *mk_amd_vi_told(int i, u64 base)
-{
-	struct device_node *np;
-	u64 reg;
-
-	for_each_told_unit(np) {
-		if (of_property_read_u64(np, "reg", &reg))
-			continue;
-		if (i < 0 ? reg == base : !i--)
-			break;
-	}
-	return np;
-}
-
 static int mk_amd_vi_unit(int i, struct amd_iommu_unit_desc *unit)
 {
-	struct device_node *np __free(device_node) = mk_amd_vi_told(i, 0);
+	struct device_node *np __free(device_node) = mk_amd_vi_next_told(NULL);
 	u32 segment;
 
+	while (np && i--)
+		np = mk_amd_vi_next_told(np);
 	if (!np)
 		return -ENOENT;
 	*unit = (struct amd_iommu_unit_desc){};
@@ -336,7 +321,8 @@ static int mk_amd_vi_unit(int i, struct amd_iommu_unit_desc *unit)
 /* The ranges of the unit's own PCI domain */
 static int mk_amd_vi_map(u64 base, int i, struct amd_iommu_unit_map *map)
 {
-	struct device_node *np __free(device_node) = mk_amd_vi_told(-1, base);
+	struct device_node *np __free(device_node) =
+		mk_iommu_told_at(MK_AMD_VI_COMPATIBLE, base);
 	struct mk_amd_vi_range range;
 	u32 segment;
 	int n;
@@ -369,9 +355,4 @@ static const struct amd_iommu_foreign_ops mk_amd_vi_foreign_ops = {
 void __init mk_amd_vi_init(void)
 {
 	amd_iommu_set_foreign_ops(&mk_amd_vi_foreign_ops);
-}
-
-int mk_amd_vi_claim(u64 base)
-{
-	return amd_iommu_claim(base);
 }

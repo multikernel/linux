@@ -5,6 +5,7 @@
 #include <linux/errno.h>
 #include <linux/types.h>
 
+struct device_node;
 struct mk_instance;
 struct pci_dev;
 
@@ -30,6 +31,15 @@ struct mk_irte_payload {
 };
 
 int mk_irte_write(u64 unit, u32 index, u32 mask, u64 low, u64 high);
+
+/* The units this kernel was told of, those of one vendor */
+struct device_node *mk_iommu_next_told(struct device_node *prev,
+				       const char *compatible);
+struct device_node *mk_iommu_told_at(const char *compatible, u64 base);
+
+#define for_each_told_unit(np, compatible)				\
+	for (np = mk_iommu_next_told(NULL, compatible); np;		\
+	     np = mk_iommu_next_told(np, compatible))
 
 #ifdef CONFIG_DMAR_TABLE
 int mk_dmar_emit_units(void *fdt, struct mk_instance *instance);
@@ -63,7 +73,6 @@ int mk_amd_vi_emit_units(void *fdt);
 int mk_amd_vi_irte_apply(struct mk_instance *instance,
 			 const struct mk_irte_payload *req);
 int mk_amd_vi_lease_grant(struct pci_dev *pdev);
-int mk_amd_vi_claim(u64 base);
 #else
 static inline bool mk_amd_vi_units(void)
 {
@@ -81,10 +90,6 @@ static inline int mk_amd_vi_irte_apply(struct mk_instance *instance,
 static inline int mk_amd_vi_lease_grant(struct pci_dev *pdev)
 {
 	return 0;
-}
-static inline int mk_amd_vi_claim(u64 base)
-{
-	return -ENODEV;
 }
 #endif
 

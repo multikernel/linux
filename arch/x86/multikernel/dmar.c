@@ -55,36 +55,6 @@
 /* 256 entries per spawn and unit, in an aligned block */
 #define MK_IRTE_ORDER		8
 
-/* The unit this kernel was told of after @prev, which is put */
-static struct device_node *mk_dmar_next_told(struct device_node *prev)
-{
-	struct device_node *units __free(device_node) =
-		of_find_node_by_path(MK_IOMMUS_PATH);
-	struct device_node *np = prev;
-
-	while ((np = of_get_next_child(units, np))) {
-		if (of_device_is_compatible(np, MK_DMAR_COMPATIBLE))
-			break;
-	}
-	return np;
-}
-
-#define for_each_told_unit(np) \
-	for (np = mk_dmar_next_told(NULL); np; np = mk_dmar_next_told(np))
-
-/* The unit at @base that this kernel was told of, for the caller to put */
-static struct device_node *mk_dmar_told_at(u64 base)
-{
-	struct device_node *np;
-	u64 reg;
-
-	for_each_told_unit(np) {
-		if (!of_property_read_u64(np, "reg", &reg) && reg == base)
-			break;
-	}
-	return np;
-}
-
 /* Host side: the blocks of remapping entries lent to spawns */
 
 struct mk_irte_block {
@@ -209,7 +179,8 @@ static int mk_dmar_ranges(const struct dmar_unit_desc *unit,
 /* What this kernel was told itself it passes on; only the first kernel looks */
 static int mk_dmar_emit_functions(void *fdt, const struct dmar_unit_desc *unit)
 {
-	struct device_node *told __free(device_node) = mk_dmar_told_at(unit->base);
+	struct device_node *told __free(device_node) =
+		mk_iommu_told_at(MK_DMAR_COMPATIBLE, unit->base);
 	struct mk_dmar_range *map = NULL;
 	const void *cells;
 	fdt32_t *out;
@@ -368,7 +339,7 @@ static int mk_dmar_unit(int i, struct dmar_unit_desc *desc)
 	u32 segment = 0, node;
 	int ret;
 
-	for_each_told_unit(np) {
+	for_each_told_unit(np, MK_DMAR_COMPATIBLE) {
 		if (!i--)
 			break;
 	}
@@ -405,7 +376,7 @@ static int mk_dmar_device_unit(struct pci_dev *pdev, u64 *base)
 {
 	struct device_node *np;
 
-	for_each_told_unit(np) {
+	for_each_told_unit(np, MK_DMAR_COMPATIBLE) {
 		if (mk_dmar_unit_has(np, pdev) &&
 		    !of_property_read_u64(np, "reg", base)) {
 			of_node_put(np);
@@ -417,7 +388,8 @@ static int mk_dmar_device_unit(struct pci_dev *pdev, u64 *base)
 
 static int mk_irte_block(u64 unit, u32 *first, u32 *count)
 {
-	struct device_node *np __free(device_node) = mk_dmar_told_at(unit);
+	struct device_node *np __free(device_node) =
+		mk_iommu_told_at(MK_DMAR_COMPATIBLE, unit);
 
 	if (!np ||
 	    of_property_read_u32_index(np, MK_DMAR_IRTE_BLOCK, 0, first) ||
