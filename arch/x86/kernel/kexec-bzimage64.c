@@ -93,8 +93,6 @@ int setup_cmdline(struct kimage *image, struct boot_params *params,
 	cmdline_ptr[cmdline_len - 1] = '\0';
 
 	kexec_dprintk("Final command line is: %s\n", cmdline_ptr);
-	pr_info("setup_cmdline: cmdline=%s len=%lu offset=%lu\n",
-		cmdline_ptr, cmdline_len, cmdline_offset);
 	cmdline_ptr_phys = bootparams_load_addr + cmdline_offset;
 	cmdline_low_32 = cmdline_ptr_phys & 0xffffffffUL;
 	cmdline_ext_32 = cmdline_ptr_phys >> 32;
@@ -102,9 +100,6 @@ int setup_cmdline(struct kimage *image, struct boot_params *params,
 	params->hdr.cmd_line_ptr = cmdline_low_32;
 	if (cmdline_ext_32)
 		params->ext_cmd_line_ptr = cmdline_ext_32;
-
-	pr_info("setup_cmdline: cmd_line_ptr=0x%x ext=0x%x (phys=0x%lx)\n",
-		params->hdr.cmd_line_ptr, params->ext_cmd_line_ptr, cmdline_ptr_phys);
 
 	return 0;
 }
