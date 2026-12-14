@@ -254,6 +254,31 @@ static int mk_mem_piece_remove(const struct mk_mem_piece *piece)
 	return offline_and_remove_subsections(piece->start, piece->size);
 }
 
+/*
+ * The payload carries the node as u32, so an unspecified node arrives as
+ * (u32)NUMA_NO_NODE. Anything outside the node range would index the node
+ * mask out of bounds.
+ */
+static int mk_mem_node(u32 numa_node)
+{
+	int nid = (int)numa_node;
+
+	if (nid < 0 || nid >= MAX_NUMNODES) {
+		if (numa_node != (u32)NUMA_NO_NODE)
+			pr_warn("Multikernel hotplug: NUMA node %u out of range, using node 0\n",
+				numa_node);
+		return 0;
+	}
+
+	if (!node_online(nid) && try_online_node(nid) < 0) {
+		pr_warn("Multikernel hotplug: Failed to online node %d, using node 0\n",
+			nid);
+		return 0;
+	}
+
+	return nid;
+}
+
 static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_type)
 {
 	struct mk_mem_piece piece[3];
@@ -264,19 +289,6 @@ static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_typ
 
 	phys_addr = PFN_PHYS(start_pfn);
 	size = PFN_PHYS(nr_pages);
-
-	/*
-	 * The payload carries the node as u32, so an unspecified node
-	 * arrives as (u32)NUMA_NO_NODE. Anything outside the node range
-	 * would index the node mask out of bounds below.
-	 */
-	nid = (int)numa_node;
-	if (nid < 0 || nid >= MAX_NUMNODES) {
-		if (numa_node != (u32)NUMA_NO_NODE)
-			pr_warn("Multikernel hotplug: NUMA node %u out of range, using node 0\n",
-				numa_node);
-		nid = 0;
-	}
 
 	online_type = mem_type & MK_MEM_NORMAL ? MMOP_ONLINE_KERNEL : MMOP_ONLINE_MOVABLE;
 	pr_info("Multikernel hotplug: Adding memory 0x%llx-0x%llx (%llu MB) numa=%d type=0x%x\n",
@@ -289,16 +301,7 @@ static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_typ
 		return -EINVAL;
 	}
 
-	/* Ensure the NUMA node exists */
-	if (!node_online(nid)) {
-		ret = try_online_node(nid);
-		if (ret < 0) {
-			pr_warn("Multikernel hotplug: Failed to online node %d: %d, using node 0\n",
-				nid, ret);
-			nid = 0;
-		}
-	}
-
+	nid = mk_mem_node(numa_node);
 	n = mk_mem_pieces(phys_addr, size, piece);
 	for (i = 0; i < n; i++) {
 		ret = mk_mem_piece_add(nid, &piece[i], online_type);
@@ -363,25 +366,59 @@ static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages)
  */
 
 #ifdef CONFIG_PCI
+/* Only an explicit override displaces a driver this kernel is already using */
+static int mk_device_bind_to(struct pci_dev *pdev, const char *name)
+{
+	struct device_driver *drv;
+	int ret;
+
+	if (pdev->dev.driver)
+		device_release_driver(&pdev->dev);
+
+	ret = driver_set_override(&pdev->dev, &pdev->driver_override, name,
+				  strlen(name));
+	if (ret < 0)
+		return ret;
+
+	drv = driver_find(name, &pci_bus_type);
+	if (!drv) {
+		pci_err(pdev, "Multikernel hotplug: Driver %s not found\n", name);
+		return -ENOENT;
+	}
+
+	return device_driver_attach(drv, &pdev->dev);
+}
+
+/* A device coming back from the pool arrives driverless */
+static int mk_device_bind_default(struct pci_dev *pdev)
+{
+	int ret;
+
+	if (pdev->dev.driver)
+		return 0;
+
+	/* An override left by an earlier move stops the default driver matching */
+	if (pdev->driver_override) {
+		ret = driver_set_override(&pdev->dev, &pdev->driver_override, "", 0);
+		if (ret < 0)
+			return ret;
+	}
+
+	/*
+	 * Bind as the bus would, so that user space holding drivers off
+	 * with drivers_autoprobe can prepare the device first.
+	 */
+	device_initial_probe(&pdev->dev);
+	return 0;
+}
+
 static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
 			    const char *driver_override, u32 flags)
 {
 	struct pci_dev *pdev;
-	struct pci_bus *pci_bus;
-	struct device_driver *drv;
 	int ret;
 
-	pr_info("Multikernel hotplug: Adding device %04x:%02x:%02x.%x driver=%s flags=0x%x\n",
-		domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn),
-		driver_override ? driver_override : "none", flags);
-
-	pci_bus = pci_find_bus(domain, bus);
-	if (!pci_bus) {
-		pr_err("Multikernel hotplug: PCI bus %04x:%02x not found\n", domain, bus);
-		return -ENODEV;
-	}
-
-	pdev = pci_get_slot(pci_bus, devfn);
+	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
 	if (!pdev) {
 		pr_err("Multikernel hotplug: PCI device %04x:%02x:%02x.%x not found\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
@@ -390,103 +427,29 @@ static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
 
 	ret = mk_lease_unbind(pdev);
 	if (ret) {
-		pr_err("Multikernel hotplug: Device %04x:%02x:%02x.%x is still in use by an instance: %d\n",
-		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
-		pci_dev_put(pdev);
-		return ret;
+		pci_err(pdev, "Multikernel hotplug: still in use by an instance: %d\n",
+			ret);
+		goto out;
 	}
 
-	/*
-	 * A device coming back from the pool arrives driverless: adding it
-	 * has to bind the host driver, not unbind one. Only an explicit
-	 * override displaces a driver the host is already using.
-	 */
-	if (driver_override && driver_override[0]) {
-		if (pdev->dev.driver) {
-			pr_info("Multikernel hotplug: Device currently bound to %s, unbinding\n",
-				pdev->dev.driver->name);
-			device_release_driver(&pdev->dev);
-		}
-
-		ret = driver_set_override(&pdev->dev, &pdev->driver_override,
-					  driver_override, strlen(driver_override));
-		if (ret < 0) {
-			pr_err("Multikernel hotplug: Failed to set driver override to %s: %d\n",
-			       driver_override, ret);
-			pci_dev_put(pdev);
-			return ret;
-		}
-
-		drv = driver_find(driver_override, &pci_bus_type);
-		if (!drv) {
-			pr_err("Multikernel hotplug: Driver %s not found\n", driver_override);
-			pci_dev_put(pdev);
-			return -ENOENT;
-		}
-
-		ret = device_driver_attach(drv, &pdev->dev);
-		if (ret < 0) {
-			pr_err("Multikernel hotplug: Failed to bind device to %s: %d\n",
-			       driver_override, ret);
-			pci_dev_put(pdev);
-			return ret;
-		}
-
-		pr_info("Multikernel hotplug: Successfully bound device to %s\n", driver_override);
-	} else if (pdev->dev.driver) {
-		pr_info("Multikernel hotplug: Device already bound to %s\n",
-			pdev->dev.driver->name);
-	} else {
-		/* An override left by an earlier move stops the default driver matching */
-		if (pdev->driver_override) {
-			ret = driver_set_override(&pdev->dev, &pdev->driver_override,
-						  "", 0);
-			if (ret < 0) {
-				pr_err("Multikernel hotplug: Failed to clear driver override: %d\n",
-				       ret);
-				pci_dev_put(pdev);
-				return ret;
-			}
-		}
-
-		/*
-		 * Bind as the bus would, so that user space holding drivers
-		 * off with drivers_autoprobe can prepare the device first.
-		 */
-		device_initial_probe(&pdev->dev);
-
-		if (pdev->dev.driver)
-			pr_info("Multikernel hotplug: Bound device to %s\n",
-				pdev->dev.driver->name);
-		else
-			pr_info("Multikernel hotplug: No driver bound to device %04x:%02x:%02x.%x\n",
-				domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
-	}
-
+	if (driver_override && driver_override[0])
+		ret = mk_device_bind_to(pdev, driver_override);
+	else
+		ret = mk_device_bind_default(pdev);
+	if (ret)
+		pci_err(pdev, "Multikernel hotplug: not bound in this kernel: %d\n",
+			ret);
+out:
 	pci_dev_put(pdev);
-
-	pr_info("Multikernel hotplug: Successfully configured device %04x:%02x:%02x.%x\n",
-		domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
-
-	return 0;
+	return ret;
 }
 
 static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 {
 	struct pci_dev *pdev;
-	struct pci_bus *pci_bus;
-	int ret;
+	int ret = 0, held;
 
-	pr_info("Multikernel hotplug: Removing device %04x:%02x:%02x.%x\n",
-		domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
-
-	pci_bus = pci_find_bus(domain, bus);
-	if (!pci_bus) {
-		pr_err("Multikernel hotplug: PCI bus %04x:%02x not found\n", domain, bus);
-		return -ENODEV;
-	}
-
-	pdev = pci_get_slot(pci_bus, devfn);
+	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
 	if (!pdev) {
 		pr_err("Multikernel hotplug: PCI device %04x:%02x:%02x.%x not found\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
@@ -495,36 +458,26 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 
 	/* Never lent, so its driver stays */
 	if (pci_is_bridge(pdev)) {
-		pr_err("Multikernel hotplug: %04x:%02x:%02x.%x is a bridge\n",
-		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
-		pci_dev_put(pdev);
-		return -EINVAL;
+		pci_err(pdev, "Multikernel hotplug: a bridge stays with this kernel\n");
+		ret = -EINVAL;
+		goto out;
 	}
 
 	/* Already let go of: the stub's remove would end a lease under its instance */
-	if (mk_lease_held(pdev)) {
-		pci_dev_put(pdev);
-		return 0;
-	}
+	if (mk_lease_held(pdev))
+		goto out;
 
-	if (pdev->dev.driver) {
-		pr_info("Multikernel hotplug: Unbinding device from %s\n",
-			pdev->dev.driver->name);
+	if (pdev->dev.driver)
 		device_release_driver(&pdev->dev);
-	}
 
 	/* Held, so that no driver of this kernel takes it back by itself */
-	ret = mk_lease_bind(pdev);
-	if (ret)
-		pr_warn("Multikernel hotplug: Device %04x:%02x:%02x.%x not held for instances: %d\n",
-			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
-
+	held = mk_lease_bind(pdev);
+	if (held)
+		pci_warn(pdev, "Multikernel hotplug: not held for instances: %d\n",
+			 held);
+out:
 	pci_dev_put(pdev);
-
-	pr_info("Multikernel hotplug: Successfully removed device %04x:%02x:%02x.%x\n",
-		domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
-
-	return 0;
+	return ret;
 }
 #else
 static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
@@ -916,90 +869,81 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 	return 0;
 }
 
-/**
- * mk_send_cpu_remove - Remove CPU from instance and wait for completion
- * @instance_id: Target instance ID
- * @cpu_id: Physical CPU ID to remove
- *
- * For local instance, executes removal synchronously and returns after completion.
- * For remote instance, sends IPI and waits for ACK response.
- * For instances that are not yet running (MK_STATE_READY/LOADED), transfers
- * the CPU back to this kernel without sending IPIs.
- *
- * Returns: 0 on success, negative error code on failure or timeout
+/*
+ * Moves between this kernel, or the pool it manages, and an instance. An
+ * instance that is not running is only told apart from one that is by
+ * what has to happen: its record changes, and nobody is asked.
  */
-int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id)
+
+#define MK_HOTPLUG_TIMEOUT_MS	10000
+
+/* Ask a running instance and wait for its answer */
+static int mk_hotplug_request(struct mk_instance *instance, u32 operation,
+			      u64 resource_id, void *payload, u32 payload_len)
+{
+	struct mk_pending_msg *pending;
+	int ret;
+
+	pending = mk_msg_pending_add(MK_MSG_RESOURCE, operation, resource_id);
+	if (!pending)
+		return -ENOMEM;
+
+	ret = mk_send_message(instance->id, MK_MSG_RESOURCE, operation, payload,
+			      payload_len);
+	if (ret < 0) {
+		/* Nothing was sent, so only the pending entry goes */
+		mk_msg_pending_wait(pending, 0);
+		return ret;
+	}
+
+	return mk_msg_pending_wait(pending, MK_HOTPLUG_TIMEOUT_MS);
+}
+
+static int mk_stopped_cpu_remove(struct mk_instance *instance,
+				 mk_phys_cpu_t cpu_id)
+{
+	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
+	int ret;
+
+	/*
+	 * A CPU the instance has already run on is parked on that
+	 * instance's context. Bring it back to the host slot before
+	 * handing it to the pool, or a later spawn would try to wake
+	 * it through a context it no longer watches. No-op for a CPU
+	 * that never left the host slot; on failure the CPU stays
+	 * with the instance rather than entering the pool unreachable.
+	 */
+	ret = mk_repark_cpu_to_host(instance, cpu_id);
+	if (ret < 0) {
+		pr_err("Multikernel hotplug: CPU %llu not reparked to host: %d\n",
+		       cpu_id, ret);
+		return ret;
+	}
+
+	return mk_instance_return_cpus(instance, &cpus);
+}
+
+static int mk_running_cpu_remove(struct mk_instance *instance,
+				 mk_phys_cpu_t cpu_id)
 {
 	struct mk_cpu_resource_payload payload = {
 		.cpu_id = cpu_id,
-		.numa_node = 0,
-		.flags = 0,
-		.sender_instance_id = mk_self->id
+		.sender_instance_id = mk_self->id,
 	};
-	struct mk_pending_msg *pending;
-	struct mk_instance *target_instance;
 	int ret;
 
-	/* For self-removal, execute directly (we're in process context) */
-	if (instance_id == mk_self->id) {
-		if (mk_pool)
-			return mk_pool_cpu_add(cpu_id);
-		return mk_do_cpu_remove(cpu_id);
-	}
-
-	target_instance = mk_instance_find(instance_id);
-	if (!target_instance)
+	if (!mk_pool)
 		return -ENODEV;
 
-	/* For non-running instances, return CPU to root using existing API */
-	if (target_instance->state != MK_STATE_ACTIVE) {
-		struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
-
-		/*
-		 * A CPU the instance has already run on is parked on that
-		 * instance's context. Bring it back to the host slot before
-		 * handing it to the pool, or a later spawn would try to wake
-		 * it through a context it no longer watches. No-op for a CPU
-		 * that never left the host slot; on failure the CPU stays
-		 * with the instance rather than entering the pool unreachable.
-		 */
-		ret = mk_repark_cpu_to_host(target_instance, cpu_id);
-		if (ret < 0) {
-			pr_err("Multikernel hotplug: CPU %llu not reparked to host: %d\n",
-			       cpu_id, ret);
-			goto out;
-		}
-
-		ret = mk_instance_return_cpus(target_instance, &cpus);
-		goto out;
-	}
-
 	/* The pool set must be able to take the CPU once it parks */
-	if (!mk_pool) {
-		ret = -ENODEV;
-		goto out;
-	}
-
 	ret = mk_cpu_set_reserve(mk_pool->cpus, 1);
 	if (ret)
-		goto out;
+		return ret;
 
-	pending = mk_msg_pending_add(MK_MSG_RESOURCE, MK_RES_CPU_REMOVE, cpu_id);
-	if (!pending) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	ret = mk_send_message(instance_id, MK_MSG_RESOURCE, MK_RES_CPU_REMOVE,
-			      &payload, sizeof(payload));
-	if (ret < 0) {
-		mk_msg_pending_wait(pending, 0);  /* Immediate cleanup */
-		goto out;
-	}
-
-	ret = mk_msg_pending_wait(pending, 10000);
+	ret = mk_hotplug_request(instance, MK_RES_CPU_REMOVE, cpu_id, &payload,
+				 sizeof(payload));
 	if (ret < 0)
-		goto out;
+		return ret;
 
 	/*
 	 * The spawn kernel parked the CPU on its own context when it went
@@ -1009,70 +953,57 @@ int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id)
 	 * instance; released to the pool, a later spawn would target a CPU
 	 * that cannot hear the host slot.
 	 */
-	ret = mk_repark_cpu_to_host(target_instance, cpu_id);
+	ret = mk_repark_cpu_to_host(instance, cpu_id);
 	if (ret < 0) {
 		pr_err("Multikernel hotplug: CPU %llu offline in instance %d but not reparked to host: %d\n",
-		       cpu_id, instance_id, ret);
-		goto out;
+		       cpu_id, instance->id, ret);
+		return ret;
 	}
 
-	mk_instance_forbid_cpu_msi(target_instance, cpu_id);
-	mk_cpu_set_del(target_instance->cpus, cpu_id);
+	mk_instance_forbid_cpu_msi(instance, cpu_id);
+	mk_cpu_set_del(instance->cpus, cpu_id);
 	mk_cpu_set_add(mk_pool->cpus, cpu_id);
-
-	ret = 0;
-out:
-	mk_instance_put(target_instance);
-	return ret;
+	return 0;
 }
 
 /**
- * mk_send_cpu_add - Add CPU to instance and wait for completion
+ * mk_send_cpu_remove - Take a CPU from an instance
  * @instance_id: Target instance ID
- * @cpu_id: Physical CPU ID to add
- * @numa_node: NUMA node for the CPU
- * @flags: Additional flags
- *
- * For local instance, executes addition synchronously and returns after completion.
- * For remote instance, sends IPI and waits for ACK response.
- * For instances that are not yet running (MK_STATE_READY/LOADED), transfers
- * the CPU from this kernel without sending IPIs.
+ * @cpu_id: Physical CPU ID to remove
  *
  * Returns: 0 on success, negative error code on failure or timeout
  */
-int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
+int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id)
+{
+	struct mk_instance *instance;
+	int ret;
+
+	if (instance_id == mk_self->id)
+		return mk_pool ? mk_pool_cpu_add(cpu_id) : mk_do_cpu_remove(cpu_id);
+
+	instance = mk_instance_find(instance_id);
+	if (!instance)
+		return -ENODEV;
+
+	if (instance->state == MK_STATE_ACTIVE)
+		ret = mk_running_cpu_remove(instance, cpu_id);
+	else
+		ret = mk_stopped_cpu_remove(instance, cpu_id);
+
+	mk_instance_put(instance);
+	return ret;
+}
+
+static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id,
+			      u32 numa_node, u32 flags)
 {
 	struct mk_cpu_resource_payload payload = {
 		.cpu_id = cpu_id,
 		.numa_node = numa_node,
 		.flags = flags,
-		.sender_instance_id = mk_self->id
+		.sender_instance_id = mk_self->id,
 	};
-	struct mk_pending_msg *pending;
-	struct mk_instance *target_instance;
 	int ret;
-
-	/* For self-addition, execute directly (we're in process context) */
-	if (instance_id == mk_self->id) {
-		if (mk_pool)
-			return mk_pool_cpu_remove(cpu_id, numa_node, flags);
-		return mk_do_cpu_add(cpu_id, numa_node, flags);
-	}
-
-	target_instance = mk_instance_find(instance_id);
-	if (!target_instance) {
-		pr_err("Multikernel hotplug: instance %d not found for CPU add\n",
-		       instance_id);
-		return -ENODEV;
-	}
-
-	/* For non-running instances, transfer CPU from root using existing API */
-	if (target_instance->state != MK_STATE_ACTIVE) {
-		struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
-
-		ret = mk_instance_transfer_cpus(target_instance, &cpus);
-		goto out;
-	}
 
 	/*
 	 * Only a CPU from the assignable pool is parked on the host slot;
@@ -1081,52 +1012,36 @@ int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 fl
 	if (!mk_cpu_set_contains(mk_pool->cpus, cpu_id)) {
 		pr_err("Multikernel hotplug: CPU %llu is not in this kernel's pool\n",
 		       cpu_id);
-		ret = -EBUSY;
-		goto out;
+		return -EBUSY;
 	}
 
 	/* The instance's kernel has that CPU disabled, and cannot say why */
-	if (!mk_cpu_set_empty(target_instance->cpus) &&
-	    !mk_cpus_same_kind(cpu_id, mk_cpu_set_first(target_instance->cpus))) {
+	if (!mk_cpu_set_empty(instance->cpus) &&
+	    !mk_cpus_same_kind(cpu_id, mk_cpu_set_first(instance->cpus))) {
 		pr_err("Multikernel hotplug: CPU %llu is not of the same kind as the CPUs of instance %d\n",
-		       cpu_id, instance_id);
-		ret = -EINVAL;
-		goto out;
+		       cpu_id, instance->id);
+		return -EINVAL;
 	}
 
 	/* The instance may aim MSIs at the CPU as soon as it has it */
-	ret = mk_instance_allow_cpu_msi(target_instance, cpu_id);
+	ret = mk_instance_allow_cpu_msi(instance, cpu_id);
 	if (ret)
-		goto out;
+		return ret;
 
 	/*
 	 * The CPU is parked on the host slot, where the spawn kernel's
 	 * secondary wakeup cannot reach it. Point it at the instance's
 	 * context before asking the instance to online it.
 	 */
-	ret = mk_repark_cpu_to_instance(target_instance, cpu_id);
+	ret = mk_repark_cpu_to_instance(instance, cpu_id);
 	if (ret < 0) {
 		pr_err("Multikernel hotplug: Failed to repark CPU %llu to instance %d: %d\n",
-		       cpu_id, instance_id, ret);
+		       cpu_id, instance->id, ret);
 		goto forbid;
 	}
 
-	pending = mk_msg_pending_add(MK_MSG_RESOURCE, MK_RES_CPU_ADD, cpu_id);
-	if (!pending) {
-		mk_repark_cpu_to_host(target_instance, cpu_id);
-		ret = -ENOMEM;
-		goto forbid;
-	}
-
-	ret = mk_send_message(instance_id, MK_MSG_RESOURCE, MK_RES_CPU_ADD,
-			      &payload, sizeof(payload));
-	if (ret < 0) {
-		mk_msg_pending_wait(pending, 0);  /* Immediate cleanup */
-		mk_repark_cpu_to_host(target_instance, cpu_id);
-		goto forbid;
-	}
-
-	ret = mk_msg_pending_wait(pending, 10000);
+	ret = mk_hotplug_request(instance, MK_RES_CPU_ADD, cpu_id, &payload,
+				 sizeof(payload));
 	if (ret < 0) {
 		/*
 		 * Best effort: if the instance never picked the CPU up, it
@@ -1134,37 +1049,93 @@ int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 fl
 		 * if the instance onlined it despite the error, nothing is
 		 * watching the context and this times out harmlessly.
 		 */
-		mk_repark_cpu_to_host(target_instance, cpu_id);
+		mk_repark_cpu_to_host(instance, cpu_id);
 		goto forbid;
 	}
 
-	if (mk_cpu_set_add(target_instance->cpus, cpu_id))
+	if (mk_cpu_set_add(instance->cpus, cpu_id))
 		pr_warn("Multikernel hotplug: Failed to track CPU %llu in instance %d\n",
-			cpu_id, instance_id);
+			cpu_id, instance->id);
 	mk_cpu_set_del(mk_pool->cpus, cpu_id);
+	return 0;
 
-	ret = 0;
-	goto out;
 forbid:
-	mk_instance_forbid_cpu_msi(target_instance, cpu_id);
-out:
-	mk_instance_put(target_instance);
+	mk_instance_forbid_cpu_msi(instance, cpu_id);
 	return ret;
 }
 
 /**
- * mk_send_mem_add - Add memory to instance
+ * mk_send_cpu_add - Give a CPU to an instance
+ * @instance_id: Target instance ID
+ * @cpu_id: Physical CPU ID to add
+ * @numa_node: NUMA node for the CPU
+ * @flags: Additional flags
+ *
+ * Returns: 0 on success, negative error code on failure or timeout
+ */
+int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
+{
+	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
+	struct mk_instance *instance;
+	int ret;
+
+	if (instance_id == mk_self->id) {
+		if (mk_pool)
+			return mk_pool_cpu_remove(cpu_id, numa_node, flags);
+		return mk_do_cpu_add(cpu_id, numa_node, flags);
+	}
+
+	instance = mk_instance_find(instance_id);
+	if (!instance)
+		return -ENODEV;
+
+	if (instance->state == MK_STATE_ACTIVE)
+		ret = mk_running_cpu_add(instance, cpu_id, numa_node, flags);
+	else
+		ret = mk_instance_transfer_cpus(instance, &cpus);
+
+	mk_instance_put(instance);
+	return ret;
+}
+
+/* The range is already the instance's; on failure it is not any more */
+static int mk_running_mem_add(struct mk_instance *instance,
+			      struct mk_mem_resource_payload *payload)
+{
+	phys_addr_t start = PFN_PHYS(payload->start_pfn);
+	size_t size = PFN_PHYS(payload->nr_pages);
+	int ret;
+
+	/* Its devices must reach the memory by the time the instance uses it */
+	ret = mk_instance_map_devices(instance, start, size);
+	if (ret < 0)
+		goto remove;
+	mk_virtio_user_memory_added(instance, start, size);
+
+	ret = mk_hotplug_request(instance, MK_RES_MEM_ADD, payload->start_pfn,
+				 payload, sizeof(*payload));
+	/* Without an answer the kernel may still add it, so it stays its own */
+	if (!ret || ret == -ETIMEDOUT)
+		return ret;
+
+	mk_instance_unmap_devices(instance, start, size);
+	mk_virtio_user_memory_removing(instance, start, size);
+remove:
+	mk_instance_remove_memory_region(instance, start, size);
+	return ret;
+}
+
+/**
+ * mk_send_mem_add - Give a range of memory to an instance
  * @instance_id: Target instance ID
  * @start_pfn: Starting page frame number
  * @nr_pages: Number of pages
  * @numa_node: NUMA node ID
  * @mem_type: Memory type
  *
- * For local instance, executes addition synchronously.
- * For remote instance, sends IPI and waits for ACK response.
  * The range is taken from the pool for the instance first, so that it
- * must be free pool memory and no other instance can be given it; for
- * instances that are not yet running (MK_STATE_READY/LOADED), that is all.
+ * must be free pool memory and no other instance can be given it; for an
+ * instance that is not running, that is all.
  *
  * Returns: 0 on success, negative error code on failure
  */
@@ -1176,151 +1147,161 @@ int mk_send_mem_add(int instance_id, u64 start_pfn, u64 nr_pages,
 		.nr_pages = nr_pages,
 		.numa_node = numa_node,
 		.mem_type = mem_type,
-		.sender_instance_id = mk_self->id
+		.sender_instance_id = mk_self->id,
 	};
-	struct mk_pending_msg *pending;
-	struct mk_instance *target_instance;
+	struct mk_instance *instance;
 	int ret;
 
-	/* For self-addition, execute directly (we're in process context) */
 	if (instance_id == mk_self->id)
 		return mk_do_mem_add(start_pfn, nr_pages, numa_node, mem_type);
 
-	target_instance = mk_instance_find(instance_id);
-	if (!target_instance)
+	instance = mk_instance_find(instance_id);
+	if (!instance)
 		return -ENODEV;
 
 	/* Before the running kernel takes the memory on, not after */
-	ret = mk_instance_add_memory_region(target_instance, PFN_PHYS(start_pfn),
+	ret = mk_instance_add_memory_region(instance, PFN_PHYS(start_pfn),
 					    PFN_PHYS(nr_pages));
-	if (ret || target_instance->state != MK_STATE_ACTIVE)
-		goto out;
+	if (!ret && instance->state == MK_STATE_ACTIVE)
+		ret = mk_running_mem_add(instance, &payload);
 
-	pending = mk_msg_pending_add(MK_MSG_RESOURCE, MK_RES_MEM_ADD, start_pfn);
-	if (!pending) {
-		ret = -ENOMEM;
-		goto remove;
-	}
+	mk_instance_put(instance);
+	return ret;
+}
 
-	/* Its devices must reach the memory by the time the instance uses it */
-	ret = mk_instance_map_devices(target_instance, PFN_PHYS(start_pfn),
-				      PFN_PHYS(nr_pages));
+static int mk_running_mem_remove(struct mk_instance *instance, u64 start_pfn,
+				 u64 nr_pages)
+{
+	struct mk_mem_resource_payload payload = {
+		.start_pfn = start_pfn,
+		.nr_pages = nr_pages,
+		.sender_instance_id = mk_self->id,
+	};
+	phys_addr_t start = PFN_PHYS(start_pfn);
+	size_t size = PFN_PHYS(nr_pages);
+	int ret;
+
+	/* Before the running kernel gives the memory up, not after */
+	ret = mk_instance_begin_memory_removal(instance, start, size);
+	if (ret)
+		return ret;
+
+	ret = mk_hotplug_request(instance, MK_RES_MEM_REMOVE, start_pfn,
+				 &payload, sizeof(payload));
 	if (ret < 0) {
-		mk_msg_pending_wait(pending, 0);
-		goto remove;
-	}
-	mk_virtio_user_memory_added(target_instance, PFN_PHYS(start_pfn),
-				    PFN_PHYS(nr_pages));
-
-	ret = mk_send_message(instance_id, MK_MSG_RESOURCE, MK_RES_MEM_ADD,
-			      &payload, sizeof(payload));
-	if (ret < 0) {
-		mk_msg_pending_wait(pending, 0);  /* Immediate cleanup */
-		goto unmap;
+		mk_instance_abort_memory_removal(instance, start, size);
+		return ret;
 	}
 
-	ret = mk_msg_pending_wait(pending, 10000);
-	/* Without an answer the kernel may still add it, so it stays its own */
-	if (!ret || ret == -ETIMEDOUT)
-		goto out;
-unmap:
-	mk_instance_unmap_devices(target_instance, PFN_PHYS(start_pfn),
-				  PFN_PHYS(nr_pages));
-	mk_virtio_user_memory_removing(target_instance, PFN_PHYS(start_pfn),
-				       PFN_PHYS(nr_pages));
-remove:
-	mk_instance_remove_memory_region(target_instance, PFN_PHYS(start_pfn),
-					 PFN_PHYS(nr_pages));
-out:
-	mk_instance_put(target_instance);
+	mk_instance_unmap_devices(instance, start, size);
+	mk_virtio_user_memory_removing(instance, start, size);
+	mk_instance_finish_memory_removal(instance, start, size);
 	return ret;
 }
 
 /**
- * mk_send_mem_remove - Remove memory from instance
+ * mk_send_mem_remove - Take a range of memory from an instance
  * @instance_id: Target instance ID
  * @start_pfn: Starting page frame number
  * @nr_pages: Number of pages
- *
- * For local instance, executes removal synchronously.
- * For remote instance, sends IPI and waits for ACK response.
- * For instances that are not yet running (MK_STATE_READY/LOADED), removes
- * the memory region from instance's memory_regions list.
  *
  * Returns: 0 on success, negative error code on failure
  */
 int mk_send_mem_remove(int instance_id, u64 start_pfn, u64 nr_pages)
 {
-	struct mk_mem_resource_payload payload = {
-		.start_pfn = start_pfn,
-		.nr_pages = nr_pages,
-		.numa_node = 0,
-		.mem_type = 0,
-		.sender_instance_id = mk_self->id
-	};
-	struct mk_pending_msg *pending;
-	struct mk_instance *target_instance;
+	struct mk_instance *instance;
 	int ret;
 
-	/* For self-removal, execute directly (we're in process context) */
 	if (instance_id == mk_self->id)
 		return mk_do_mem_remove(start_pfn, nr_pages);
 
-	target_instance = mk_instance_find(instance_id);
-	if (!target_instance)
+	instance = mk_instance_find(instance_id);
+	if (!instance)
 		return -ENODEV;
 
-	/* For non-running instances, just remove the memory region from the instance */
-	if (target_instance->state != MK_STATE_ACTIVE) {
-		phys_addr_t phys_addr;
-		size_t size;
+	if (instance->state == MK_STATE_ACTIVE)
+		ret = mk_running_mem_remove(instance, start_pfn, nr_pages);
+	else
+		ret = mk_instance_remove_memory_region(instance,
+						       PFN_PHYS(start_pfn),
+						       PFN_PHYS(nr_pages));
 
-		phys_addr = PFN_PHYS(start_pfn);
-		size = PFN_PHYS(nr_pages);
-		ret = mk_instance_remove_memory_region(target_instance, phys_addr, size);
-		goto out;
-	}
-
-	/* Before the running kernel gives the memory up, not after */
-	ret = mk_instance_begin_memory_removal(target_instance, PFN_PHYS(start_pfn),
-					       PFN_PHYS(nr_pages));
-	if (ret)
-		goto out;
-
-	pending = mk_msg_pending_add(MK_MSG_RESOURCE, MK_RES_MEM_REMOVE, start_pfn);
-	if (!pending) {
-		ret = -ENOMEM;
-		goto abort;
-	}
-
-	ret = mk_send_message(instance_id, MK_MSG_RESOURCE, MK_RES_MEM_REMOVE,
-			      &payload, sizeof(payload));
-	if (ret < 0) {
-		mk_msg_pending_wait(pending, 0);  /* Immediate cleanup */
-		goto abort;
-	}
-
-	ret = mk_msg_pending_wait(pending, 10000);
-	if (ret < 0)
-		goto abort;
-
-	mk_instance_unmap_devices(target_instance, PFN_PHYS(start_pfn),
-				  PFN_PHYS(nr_pages));
-	mk_virtio_user_memory_removing(target_instance, PFN_PHYS(start_pfn),
-				       PFN_PHYS(nr_pages));
-	mk_instance_finish_memory_removal(target_instance, PFN_PHYS(start_pfn),
-					  PFN_PHYS(nr_pages));
-	goto out;
-abort:
-	mk_instance_abort_memory_removal(target_instance, PFN_PHYS(start_pfn),
-					 PFN_PHYS(nr_pages));
-out:
-	mk_instance_put(target_instance);
+	mk_instance_put(instance);
 	return ret;
 }
 
+static int mk_self_device_add(u16 domain, u8 bus, u8 devfn,
+			      const char *driver_override, u32 flags)
+{
+	int ret;
+
+	if (mk_pool)
+		return mk_pool_device_remove(domain, bus, devfn, driver_override,
+					     flags);
+
+	if (mk_manifest_phys()) {
+		ret = mk_pcifront_adopt_function(domain, bus, devfn);
+		if (ret)
+			return ret;
+	}
+
+	return mk_do_device_add(domain, bus, devfn, driver_override, flags);
+}
+
+static int mk_running_device_add(struct mk_instance *instance,
+				 struct pci_dev *pdev,
+				 const char *driver_override, u32 flags)
+{
+	struct mk_device_resource_payload payload = {
+		.domain = pci_domain_nr(pdev->bus),
+		.bus = pdev->bus->number,
+		.devfn = pdev->devfn,
+		.flags = flags,
+		.sender_instance_id = mk_self->id,
+		/* It may not have the function in its tree, nor even its bus */
+		.vendor = pdev->vendor,
+		.device = pdev->device,
+	};
+	int ret;
+
+	if (mk_iommu_group_shared(pdev)) {
+		pci_err(pdev, "shares an IOMMU group, which an instance has from its start or not at all\n");
+		return -EOPNOTSUPP;
+	}
+
+	if (driver_override)
+		strscpy(payload.driver_override, driver_override,
+			sizeof(payload.driver_override));
+	mk_pci_bus_describe(pdev->bus, &payload.bus_desc);
+	mk_root_pci_label(payload.domain, payload.bus, payload.devfn,
+			  payload.label, sizeof(payload.label));
+
+	/* The instance probes the function as soon as it hears of it */
+	ret = mk_lease_grant(instance, pdev);
+	if (ret) {
+		pci_err(pdev, "not lent to instance %d: %d\n", instance->id, ret);
+		return ret;
+	}
+
+	ret = mk_hotplug_request(instance, MK_RES_DEVICE_ADD,
+				 mk_pci_resource_id(payload.domain, payload.bus,
+						    payload.devfn),
+				 &payload, sizeof(payload));
+	if (ret < 0) {
+		mk_lease_fence(instance, pdev);
+		return ret;
+	}
+
+	ret = mk_instance_add_pci_device(instance, payload.domain, payload.bus,
+					 payload.devfn);
+	if (ret < 0)
+		pci_warn(pdev, "added to instance %d but not tracked there: %d\n",
+			 instance->id, ret);
+	return 0;
+}
+
 /**
- * mk_send_device_add - Add PCI device to instance and wait for completion
+ * mk_send_device_add - Give a PCI device to an instance
  * @instance_id: Target instance ID
  * @domain: PCI domain
  * @bus: PCI bus
@@ -1328,54 +1309,25 @@ out:
  * @driver_override: Target driver name for binding (can be NULL)
  * @flags: Additional flags
  *
- * For local instance, executes addition synchronously.
- * For remote instance, sends IPI and waits for ACK response.
- * For instances that are not yet running (MK_STATE_READY/LOADED),
- * adds device to instance's device list.
- *
  * Returns: 0 on success, negative error code on failure
  */
 int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 		       const char *driver_override, u32 flags)
 {
-	struct mk_device_resource_payload payload = {
-		.domain = domain,
-		.bus = bus,
-		.devfn = devfn,
-		.flags = flags,
-		.sender_instance_id = mk_self->id
-	};
-	struct mk_pending_msg *pending;
-	struct mk_instance *target_instance;
+	struct mk_instance *instance;
 	struct pci_dev *pdev;
 	int ret;
-	u32 resource_id;
 
-	if (driver_override)
-		strscpy(payload.driver_override, driver_override, sizeof(payload.driver_override));
-	else
-		payload.driver_override[0] = '\0';
+	if (instance_id == mk_self->id)
+		return mk_self_device_add(domain, bus, devfn, driver_override,
+					  flags);
 
-	resource_id = mk_pci_resource_id(domain, bus, devfn);
-
-	if (instance_id == mk_self->id) {
-		if (mk_pool)
-			return mk_pool_device_remove(domain, bus, devfn,
-						     driver_override, flags);
-		if (mk_manifest_phys()) {
-			ret = mk_pcifront_adopt_function(domain, bus, devfn);
-			if (ret)
-				return ret;
-		}
-		return mk_do_device_add(domain, bus, devfn, driver_override, flags);
-	}
-
-	target_instance = mk_instance_find(instance_id);
-	if (!target_instance)
+	instance = mk_instance_find(instance_id);
+	if (!instance)
 		return -ENODEV;
 
-	if (target_instance->state != MK_STATE_ACTIVE) {
-		ret = mk_instance_add_pci_device(target_instance, domain, bus, devfn);
+	if (instance->state != MK_STATE_ACTIVE) {
+		ret = mk_instance_add_pci_device(instance, domain, bus, devfn);
 		goto out;
 	}
 
@@ -1393,94 +1345,68 @@ int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 		goto out;
 	}
 
-	if (mk_iommu_group_shared(pdev)) {
-		pci_err(pdev, "shares an IOMMU group, which an instance has from its start or not at all\n");
-		ret = -EOPNOTSUPP;
-		goto put;
-	}
-
-	/* The instance probes the function as soon as it hears of it */
-	ret = mk_lease_grant(target_instance, pdev);
-	if (ret) {
-		pci_err(pdev, "not lent to instance %d: %d\n", instance_id, ret);
-		goto put;
-	}
-
-	/* It may not have the function in its tree, nor even its bus */
-	payload.vendor = pdev->vendor;
-	payload.device = pdev->device;
-	mk_pci_bus_describe(pdev->bus, &payload.bus_desc);
-	mk_root_pci_label(domain, bus, devfn, payload.label, sizeof(payload.label));
-
-	pending = mk_msg_pending_add(MK_MSG_RESOURCE, MK_RES_DEVICE_ADD, resource_id);
-	if (!pending) {
-		ret = -ENOMEM;
-		goto unlend;
-	}
-
-	ret = mk_send_message(instance_id, MK_MSG_RESOURCE, MK_RES_DEVICE_ADD,
-			      &payload, sizeof(payload));
-	if (ret < 0) {
-		mk_msg_pending_wait(pending, 0);
-		goto unlend;
-	}
-
-	ret = mk_msg_pending_wait(pending, 10000);
-	if (ret < 0)
-		goto unlend;
-
-	ret = mk_instance_add_pci_device(target_instance, domain, bus, devfn);
-	if (ret < 0) {
-		pr_warn("Device added to target but failed to update tracking: %d\n", ret);
-	}
-
-	pr_info("Multikernel hotplug: Device %04x:%02x:%02x.%x successfully added to instance %d\n",
-		domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), instance_id);
-
-	pci_dev_put(pdev);
-	mk_instance_put(target_instance);
-	return 0;
-
-unlend:
-	mk_lease_fence(target_instance, pdev);
-put:
+	ret = mk_running_device_add(instance, pdev, driver_override, flags);
 	pci_dev_put(pdev);
 out:
-	mk_instance_put(target_instance);
+	mk_instance_put(instance);
 	return ret;
 }
 
-/**
- * mk_send_device_remove - Remove PCI device from instance and wait for completion
- * @instance_id: Target instance ID
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function (combined)
- *
- * For local instance, executes removal synchronously.
- * For remote instance, sends IPI and waits for ACK response.
- * For instances that are not yet running (MK_STATE_READY/LOADED),
- * removes device from instance's device list.
- *
- * Returns: 0 on success, negative error code on failure
- */
-int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
+static int mk_running_device_remove(struct mk_instance *instance, u16 domain,
+				    u8 bus, u8 devfn)
 {
 	struct mk_device_resource_payload payload = {
 		.domain = domain,
 		.bus = bus,
 		.devfn = devfn,
-		.flags = 0,
-		.sender_instance_id = mk_self->id
+		.sender_instance_id = mk_self->id,
 	};
-	struct mk_pending_msg *pending;
-	struct mk_instance *target_instance;
 	struct pci_dev *pdev;
 	int ret;
-	u32 resource_id;
 
-	payload.driver_override[0] = '\0';
-	resource_id = mk_pci_resource_id(domain, bus, devfn);
+	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
+
+	/* Fencing it would block the rest of its IOMMU group under the instance */
+	if (pdev && mk_iommu_group_shared(pdev)) {
+		pci_err(pdev, "shares an IOMMU group, which stays with instance %d until it stops\n",
+			instance->id);
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	ret = mk_hotplug_request(instance, MK_RES_DEVICE_REMOVE,
+				 mk_pci_resource_id(domain, bus, devfn),
+				 &payload, sizeof(payload));
+	if (ret < 0)
+		goto out;
+
+	if (pdev)
+		mk_lease_fence(instance, pdev);
+
+	ret = mk_instance_remove_pci_device(instance, domain, bus, devfn);
+	if (ret < 0)
+		pr_warn("Multikernel hotplug: Device %04x:%02x:%02x.%x removed from instance %d but still tracked there: %d\n",
+			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn),
+			instance->id, ret);
+	ret = 0;
+out:
+	pci_dev_put(pdev);
+	return ret;
+}
+
+/**
+ * mk_send_device_remove - Take a PCI device from an instance
+ * @instance_id: Target instance ID
+ * @domain: PCI domain
+ * @bus: PCI bus
+ * @devfn: PCI device and function (combined)
+ *
+ * Returns: 0 on success, negative error code on failure
+ */
+int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
+{
+	struct mk_instance *instance;
+	int ret;
 
 	if (instance_id == mk_self->id) {
 		if (mk_pool)
@@ -1488,59 +1414,15 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
 		return mk_do_device_remove(domain, bus, devfn);
 	}
 
-	target_instance = mk_instance_find(instance_id);
-	if (!target_instance)
+	instance = mk_instance_find(instance_id);
+	if (!instance)
 		return -ENODEV;
 
-	if (target_instance->state != MK_STATE_ACTIVE) {
-		ret = mk_instance_remove_pci_device(target_instance, domain, bus, devfn);
-		goto out;
-	}
+	if (instance->state == MK_STATE_ACTIVE)
+		ret = mk_running_device_remove(instance, domain, bus, devfn);
+	else
+		ret = mk_instance_remove_pci_device(instance, domain, bus, devfn);
 
-	/* Fencing it would block the rest of its IOMMU group under the instance */
-	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
-	if (pdev && mk_iommu_group_shared(pdev)) {
-		pci_err(pdev, "shares an IOMMU group, which stays with instance %d until it stops\n",
-			instance_id);
-		pci_dev_put(pdev);
-		ret = -EOPNOTSUPP;
-		goto out;
-	}
-	pci_dev_put(pdev);
-
-	pending = mk_msg_pending_add(MK_MSG_RESOURCE, MK_RES_DEVICE_REMOVE, resource_id);
-	if (!pending) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	ret = mk_send_message(instance_id, MK_MSG_RESOURCE, MK_RES_DEVICE_REMOVE,
-			      &payload, sizeof(payload));
-	if (ret < 0) {
-		mk_msg_pending_wait(pending, 0);
-		goto out;
-	}
-
-	ret = mk_msg_pending_wait(pending, 10000);
-	if (ret < 0)
-		goto out;
-
-	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
-	if (pdev) {
-		mk_lease_fence(target_instance, pdev);
-		pci_dev_put(pdev);
-	}
-
-	ret = mk_instance_remove_pci_device(target_instance, domain, bus, devfn);
-	if (ret < 0) {
-		pr_warn("Device removed from target but failed to update tracking: %d\n", ret);
-	}
-
-	pr_info("Multikernel hotplug: Device %04x:%02x:%02x.%x successfully removed from instance %d\n",
-		domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), instance_id);
-
-	ret = 0;
-out:
-	mk_instance_put(target_instance);
+	mk_instance_put(instance);
 	return ret;
 }
