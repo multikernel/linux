@@ -1128,95 +1128,11 @@ int mk_root_del_pci_device(u16 domain, u8 bus, u8 devfn)
  * Memory management functions for instances
  */
 
-static int mk_instance_transfer_memory(struct mk_instance *instance, u64 size,
-				       int node)
-{
-	struct gen_pool *pool;
-	struct gen_pool_chunk *chunk;
-	struct mk_memory_region *region;
-	struct resource *parent;
-	size_t available;
-	int ret = 0;
-	int region_num = 0;
-
-	if (size == 0)
-		return 0;
-
-	if (!mk_self)
-		return -EINVAL;
-
-	available = mk_pool_avail_bytes();
-
-	if (size > available) {
-		pr_err("Requested memory (0x%llx) exceeds available pool (0x%zx)\n",
-		       size, available);
-		return -ENOMEM;
-	}
-
-	instance->instance_pool = multikernel_create_instance_pool(instance->id,
-								   size,
-								   PAGE_SHIFT,
-								   node);
-	if (!instance->instance_pool) {
-		pr_err("Failed to create instance pool for instance %d (%s)\n",
-		       instance->id, instance->name);
-		return -ENOMEM;
-	}
-
-	instance->pool_size = size;
-	pool = (struct gen_pool *)instance->instance_pool;
-
-	list_for_each_entry(chunk, &pool->chunks, next_chunk) {
-		region = kzalloc(sizeof(*region), GFP_KERNEL);
-		if (!region) {
-			ret = -ENOMEM;
-			goto cleanup;
-		}
-
-		region->res.name = kasprintf(GFP_KERNEL, "mk-instance-%d-%s-region-%d",
-					     instance->id, instance->name, region_num);
-		if (!region->res.name) {
-			kfree(region);
-			ret = -ENOMEM;
-			goto cleanup;
-		}
-
-		region->res.start = chunk->start_addr;
-		region->res.end = chunk->end_addr;
-		region->res.flags = IORESOURCE_MEM | IORESOURCE_BUSY;
-
-		parent = mk_pool_chunk_resource(chunk->start_addr);
-		ret = parent ? insert_resource(parent, &region->res) : -ENODEV;
-		if (ret) {
-			pr_err("Failed to insert resource for instance %d region %d: %d\n",
-			       instance->id, region_num, ret);
-			kfree(region->res.name);
-			kfree(region);
-			goto cleanup;
-		}
-
-		INIT_LIST_HEAD(&region->list);
-		list_add_tail(&region->list, &instance->memory_regions);
-		instance->region_count++;
-		region_num++;
-	}
-
-	return 0;
-
-cleanup:
-	/* The chunks no region took yet; the rest go back with their regions */
-	list_for_each_entry_from(chunk, &pool->chunks, next_chunk)
-		multikernel_free(chunk->start_addr,
-				 chunk->end_addr - chunk->start_addr + 1);
-	mk_instance_free_memory(instance);
-	return ret;
-}
-
 static int mk_instance_reserve_memory(struct mk_instance *instance,
 				      const struct mk_dt_config *config)
 {
-	return mk_instance_transfer_memory(instance, config->memory_size,
-					   config->numa_node);
+	return mk_instance_alloc_memory(instance, config->memory_size,
+					config->numa_node);
 }
 
 /**
@@ -1229,8 +1145,6 @@ static int mk_instance_reserve_memory(struct mk_instance *instance,
  */
 void mk_instance_free_memory(struct mk_instance *instance)
 {
-	struct mk_memory_region *region, *tmp;
-
 	if (!instance)
 		return;
 
@@ -1250,22 +1164,7 @@ void mk_instance_free_memory(struct mk_instance *instance)
 		instance->ctrl_used = 0;
 	}
 
-	list_for_each_entry_safe(region, tmp, &instance->memory_regions, list) {
-		u64 region_size = resource_size(&region->res);
-
-		list_del(&region->list);
-		if (region->res.parent)
-			remove_resource(&region->res);
-		multikernel_free(region->res.start, region_size);
-		kfree(region->res.name);
-		kfree(region);
-	}
-	instance->region_count = 0;
-
-	if (instance->instance_pool)
-		multikernel_destroy_instance_pool(instance->instance_pool);
-	instance->instance_pool = NULL;
-	instance->pool_size = 0;
+	mk_instance_free_regions(instance);
 }
 
 /**
@@ -1390,7 +1289,7 @@ static void *mk_instance_mem_alloc_range(struct mk_instance *instance, size_t si
 	virt_addr = phys_to_virt(phys_addr);
 	if (!virt_addr) {
 		pr_err("Failed to map instance memory at 0x%llx\n", (unsigned long long)phys_addr);
-		multikernel_instance_free(instance->instance_pool, phys_addr, size);
+		gen_pool_free(instance->instance_pool, phys_addr, size);
 		return NULL;
 	}
 
@@ -1426,7 +1325,7 @@ void mk_instance_mem_free(struct mk_instance *instance, void *virt_addr, size_t 
 		return;
 
 	phys_addr = virt_to_phys(virt_addr);
-	multikernel_instance_free(instance->instance_pool, phys_addr, size);
+	gen_pool_free(instance->instance_pool, phys_addr, size);
 }
 
 /**

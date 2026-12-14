@@ -462,22 +462,16 @@ int mk_pool_map(phys_addr_t start, size_t size);
 void mk_pool_unmap(phys_addr_t start, size_t size);
 phys_addr_t mk_pool_zalloc(size_t size);
 void mk_pool_zfree(phys_addr_t phys, size_t size);
-extern phys_addr_t multikernel_alloc(size_t size, int node);
-extern void multikernel_free(phys_addr_t addr, size_t size);
+phys_addr_t multikernel_alloc(size_t size, int node);
+void multikernel_free(phys_addr_t addr, size_t size);
 struct resource *mk_pool_chunk_resource(phys_addr_t addr);
-size_t mk_pool_total_bytes(void);
-size_t mk_pool_avail_bytes(void);
 bool mk_pool_empty(void);
 int mk_pool_for_each_chunk(int (*fn)(struct mk_pool_chunk *, void *), void *data);
 bool mk_pool_cpus_returned(void);
 
-/* Per-instance memory pool management */
-extern void *multikernel_create_instance_pool(int instance_id, size_t pool_size,
-					      int min_alloc_order, int node);
-extern void multikernel_destroy_instance_pool(void *pool_handle);
-extern phys_addr_t multikernel_instance_alloc(void *pool_handle, size_t size, size_t align,
-					      phys_addr_t min, phys_addr_t max);
-extern void multikernel_instance_free(void *pool_handle, phys_addr_t addr, size_t size);
+phys_addr_t multikernel_instance_alloc(struct gen_pool *pool, size_t size,
+				       size_t align, phys_addr_t min,
+				       phys_addr_t max);
 
 /**
  * Multikernel Instance States
@@ -625,7 +619,7 @@ struct mk_instance {
 	struct list_head memory_regions;  /* List of struct mk_memory_region */
 	int region_count;                  /* Number of memory regions */
 	/* Memory pool for this instance */
-	void *instance_pool;            /* Handle for instance-specific memory pool */
+	struct gen_pool *instance_pool; /* One chunk per memory region */
 	size_t pool_size;               /* Size of the instance pool */
 	/* Allocations from instance_pool against chunks leaving it */
 	struct mutex pool_lock;
@@ -840,6 +834,8 @@ int mk_instance_transfer_cpus(struct mk_instance *instance,
 			       const struct mk_cpu_set *cpus);
 int mk_instance_return_cpus(struct mk_instance *instance,
 			     const struct mk_cpu_set *cpus);
+int mk_instance_alloc_memory(struct mk_instance *instance, size_t size, int node);
+void mk_instance_free_regions(struct mk_instance *instance);
 int mk_instance_add_memory_region(struct mk_instance *instance,
 				  phys_addr_t phys_addr, size_t size);
 int mk_instance_remove_memory_region(struct mk_instance *instance,
