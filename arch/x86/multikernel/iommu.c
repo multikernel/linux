@@ -73,9 +73,14 @@ int mk_arch_lease_grant(struct mk_instance *instance, struct pci_dev *pdev)
 				mk_amd_vi_lease_grant(pdev);
 }
 
+void mk_arch_instance_destroy(struct mk_instance *instance)
+{
+	mk_dmar_instance_destroy(instance);
+}
+
 int mk_arch_iommu_claim(u64 base)
 {
-	int ret = mk_dmar_claim(base);
+	int ret = intel_iommu_claim(base);
 
 	return ret == -ENODEV ? mk_amd_vi_claim(base) : ret;
 }

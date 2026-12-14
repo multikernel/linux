@@ -31,20 +31,61 @@
 
 #define pr_fmt(fmt) "mk_dmar: " fmt
 
+#include <linux/cleanup.h>
 #include <linux/dmar.h>
+#include <linux/err.h>
+#include <linux/init.h>
 #include <linux/libfdt.h>
+#include <linux/list.h>
 #include <linux/multikernel.h>
+#include <linux/numa.h>
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
+
 #include <asm/multikernel.h>
 
 #include "iommu.h"
 
+#define MK_DMAR_COMPATIBLE	"multikernel,vtd"
 #define MK_DMAR_FUNCTIONS	"multikernel,functions"
+#define MK_DMAR_IRTE_BLOCK	"multikernel,irte-block"
 
 /* 256 entries per spawn and unit, in an aligned block */
 #define MK_IRTE_ORDER		8
+
+/* The unit this kernel was told of after @prev, which is put */
+static struct device_node *mk_dmar_next_told(struct device_node *prev)
+{
+	struct device_node *units __free(device_node) =
+		of_find_node_by_path(MK_IOMMUS_PATH);
+	struct device_node *np = prev;
+
+	while ((np = of_get_next_child(units, np))) {
+		if (of_device_is_compatible(np, MK_DMAR_COMPATIBLE))
+			break;
+	}
+	return np;
+}
+
+#define for_each_told_unit(np) \
+	for (np = mk_dmar_next_told(NULL); np; np = mk_dmar_next_told(np))
+
+/* The unit at @base that this kernel was told of, for the caller to put */
+static struct device_node *mk_dmar_told_at(u64 base)
+{
+	struct device_node *np;
+	u64 reg;
+
+	for_each_told_unit(np) {
+		if (!of_property_read_u64(np, "reg", &reg) && reg == base)
+			break;
+	}
+	return np;
+}
+
+/* Host side: the blocks of remapping entries lent to spawns */
 
 struct mk_irte_block {
 	struct list_head list;
@@ -57,17 +98,18 @@ struct mk_irte_block {
 static LIST_HEAD(mk_irte_blocks);
 static DEFINE_RAW_SPINLOCK(mk_irte_blocks_lock);
 
-static struct mk_irte_block *mk_irte_find_block(int instance_id, u64 unit)
+static struct mk_irte_block *mk_irte_find_block(struct mk_instance *instance, u64 unit)
 {
 	struct mk_irte_block *b;
 
-	list_for_each_entry(b, &mk_irte_blocks, list)
-		if (b->instance->id == instance_id && b->unit == unit)
+	list_for_each_entry(b, &mk_irte_blocks, list) {
+		if (b->instance == instance && b->unit == unit)
 			return b;
+	}
 	return NULL;
 }
 
-/* A spawn spawned again keeps its blocks */
+/* A spawn spawned again keeps its blocks; its image lock serializes the starts */
 static struct mk_irte_block *mk_irte_block_of(struct mk_instance *instance, u64 unit)
 {
 	struct mk_irte_block *b;
@@ -75,7 +117,7 @@ static struct mk_irte_block *mk_irte_block_of(struct mk_instance *instance, u64 
 	int ret;
 
 	scoped_guard(raw_spinlock_irqsave, &mk_irte_blocks_lock) {
-		b = mk_irte_find_block(instance->id, unit);
+		b = mk_irte_find_block(instance, unit);
 		if (b)
 			return b;
 	}
@@ -96,25 +138,26 @@ static struct mk_irte_block *mk_irte_block_of(struct mk_instance *instance, u64 
 	return b;
 }
 
-/* The @i-th unit, or with @i < 0 the one at @base */
-static struct device_node *mk_dmar_unit_node(int i, u64 base)
+/* Take back the entries lent to an instance that is being destroyed */
+void mk_dmar_instance_destroy(struct mk_instance *instance)
 {
-	struct device_node *units, *np;
-	u64 reg;
+	struct mk_irte_block *b, *n;
+	LIST_HEAD(gone);
 
-	units = of_find_node_by_path(MK_IOMMUS_PATH);
-	if (!units)
-		return NULL;
-	for_each_child_of_node(units, np) {
-		if (!of_device_is_compatible(np, "multikernel,vtd") ||
-		    of_property_read_u64(np, "reg", &reg))
-			continue;
-		if (i < 0 ? reg == base : !i--)
-			break;
+	scoped_guard(raw_spinlock_irqsave, &mk_irte_blocks_lock) {
+		list_for_each_entry_safe(b, n, &mk_irte_blocks, list) {
+			if (b->instance == instance)
+				list_move(&b->list, &gone);
+		}
 	}
-	of_node_put(units);
-	return np;
+	list_for_each_entry_safe(b, n, &gone, list) {
+		intel_irq_remap_release(b->unit, b->first, MK_IRTE_ORDER);
+		mk_instance_put(b->instance);
+		kfree(b);
+	}
 }
+
+/* Host side: describing the units to a spawn */
 
 /* One <rid count> of a unit's functions */
 struct mk_dmar_range {
@@ -163,10 +206,10 @@ static int mk_dmar_ranges(const struct dmar_unit_desc *unit,
 	return ret;
 }
 
-static int mk_dt_emit_functions(void *fdt, const struct dmar_unit_desc *unit)
+/* What this kernel was told itself it passes on; only the first kernel looks */
+static int mk_dmar_emit_functions(void *fdt, const struct dmar_unit_desc *unit)
 {
-	struct device_node *told __free(device_node) =
-		mk_dmar_unit_node(-1, unit->base);
+	struct device_node *told __free(device_node) = mk_dmar_told_at(unit->base);
 	struct mk_dmar_range *map = NULL;
 	const void *cells;
 	fdt32_t *out;
@@ -179,7 +222,7 @@ static int mk_dt_emit_functions(void *fdt, const struct dmar_unit_desc *unit)
 	ret = mk_dmar_ranges(unit, &map, &n);
 	if (!ret && n)
 		ret = fdt_property_placeholder(fdt, MK_DMAR_FUNCTIONS,
-					       n * sizeof(*map), (void **)&out);
+					       2 * n * sizeof(*out), (void **)&out);
 	for (i = 0; !ret && i < n; i++) {
 		out[2 * i] = cpu_to_fdt32(map[i].rid);
 		out[2 * i + 1] = cpu_to_fdt32(map[i].count);
@@ -188,8 +231,8 @@ static int mk_dt_emit_functions(void *fdt, const struct dmar_unit_desc *unit)
 	return ret;
 }
 
-static int mk_dt_emit_unit(void *fdt, struct mk_instance *instance,
-			   const struct dmar_unit_desc *unit)
+static int mk_dmar_emit_unit(void *fdt, struct mk_instance *instance,
+			     const struct dmar_unit_desc *unit)
 {
 	fdt64_t reg[2] = { cpu_to_fdt64(unit->base), cpu_to_fdt64(unit->size) };
 	struct mk_irte_block *b;
@@ -199,7 +242,7 @@ static int mk_dt_emit_unit(void *fdt, struct mk_instance *instance,
 	snprintf(name, sizeof(name), "iommu@%llx", unit->base);
 	ret = fdt_begin_node(fdt, name);
 	if (!ret)
-		ret = fdt_property_string(fdt, "compatible", "multikernel,vtd");
+		ret = fdt_property_string(fdt, "compatible", MK_DMAR_COMPATIBLE);
 	if (!ret)
 		ret = fdt_property(fdt, "reg", reg, sizeof(reg));
 	if (!ret)
@@ -207,7 +250,7 @@ static int mk_dt_emit_unit(void *fdt, struct mk_instance *instance,
 	if (!ret && unit->node != NUMA_NO_NODE)
 		ret = fdt_property_u32(fdt, "numa-node-id", unit->node);
 	if (!ret)
-		ret = mk_dt_emit_functions(fdt, unit);
+		ret = mk_dmar_emit_functions(fdt, unit);
 	if (ret)
 		return ret;
 
@@ -215,7 +258,7 @@ static int mk_dt_emit_unit(void *fdt, struct mk_instance *instance,
 	if (!IS_ERR(b)) {
 		fdt32_t block[2] = { cpu_to_fdt32(b->first), cpu_to_fdt32(b->count) };
 
-		ret = fdt_property(fdt, "multikernel,irte-block", block, sizeof(block));
+		ret = fdt_property(fdt, MK_DMAR_IRTE_BLOCK, block, sizeof(block));
 	} else if (PTR_ERR(b) != -ENODEV) {
 		pr_warn("instance %d: no remapping entries on %llx\n",
 			instance->id, unit->base);
@@ -223,32 +266,18 @@ static int mk_dt_emit_unit(void *fdt, struct mk_instance *instance,
 	return ret ? ret : fdt_end_node(fdt);
 }
 
+/* Describe the units to @instance, inside the node of the units; a libfdt error code */
 int mk_dmar_emit_units(void *fdt, struct mk_instance *instance)
 {
 	struct dmar_unit_desc unit;
 	int i, ret = 0;
 
 	for (i = 0; !ret && !dmar_unit_get(i, &unit); i++)
-		ret = mk_dt_emit_unit(fdt, instance, &unit);
+		ret = mk_dmar_emit_unit(fdt, instance, &unit);
 	return ret;
 }
 
-void mk_arch_instance_destroy(struct mk_instance *instance)
-{
-	struct mk_irte_block *b, *n;
-	LIST_HEAD(gone);
-
-	scoped_guard(raw_spinlock_irqsave, &mk_irte_blocks_lock) {
-		list_for_each_entry_safe(b, n, &mk_irte_blocks, list)
-			if (b->instance == instance)
-				list_move(&b->list, &gone);
-	}
-	list_for_each_entry_safe(b, n, &gone, list) {
-		intel_irq_remap_release(b->unit, b->first, MK_IRTE_ORDER);
-		mk_instance_put(b->instance);
-		kfree(b);
-	}
-}
+/* Host side: the entries of a leased function */
 
 struct mk_irte_lent {
 	struct mk_instance *instance;
@@ -261,15 +290,17 @@ static void mk_irte_unlend(void *data)
 	struct mk_irte_block *b;
 
 	scoped_guard(raw_spinlock_irqsave, &mk_irte_blocks_lock) {
-		list_for_each_entry(b, &mk_irte_blocks, list)
+		list_for_each_entry(b, &mk_irte_blocks, list) {
 			if (b->instance == lent->instance)
 				intel_irq_remap_clear_source(b->unit, b->first, b->count,
 							     lent->source);
+		}
 	}
 	mk_instance_put(lent->instance);
 	kfree(lent);
 }
 
+/* The entries naming @pdev are cleared when its lease ends */
 int mk_dmar_lease_grant(struct mk_instance *instance, struct pci_dev *pdev)
 {
 	struct mk_irte_lent *lent;
@@ -290,7 +321,7 @@ static int mk_irte_apply(struct mk_instance *instance, const struct mk_irte_payl
 	struct mk_irte_block *b;
 
 	guard(raw_spinlock_irqsave)(&mk_irte_blocks_lock);
-	b = mk_irte_find_block(instance->id, req->unit);
+	b = mk_irte_find_block(instance, req->unit);
 	if (!b || req->mask > MK_IRTE_ORDER || req->index < b->first ||
 	    req->index + (1U << req->mask) > b->first + b->count)
 		return -EPERM;
@@ -300,7 +331,7 @@ static int mk_irte_apply(struct mk_instance *instance, const struct mk_irte_payl
 
 /* Only for a function leased to @instance, at its own CPUs, and while the lease holds */
 int mk_dmar_irte_apply(struct mk_instance *instance,
-			const struct mk_irte_payload *req)
+		       const struct mk_irte_payload *req)
 {
 	struct mk_lease *lease = NULL;
 	struct pci_dev *pdev;
@@ -329,12 +360,18 @@ int mk_dmar_irte_apply(struct mk_instance *instance,
 	return ret;
 }
 
+/* Spawn side, for the VT-d driver */
+
 static int mk_dmar_unit(int i, struct dmar_unit_desc *desc)
 {
-	struct device_node *np = mk_dmar_unit_node(i, 0);
+	struct device_node *np;
 	u32 segment = 0, node;
 	int ret;
 
+	for_each_told_unit(np) {
+		if (!i--)
+			break;
+	}
 	if (!np)
 		return -ENOENT;
 	ret = of_property_read_u64_index(np, "reg", 0, &desc->base) ?:
@@ -348,46 +385,45 @@ static int mk_dmar_unit(int i, struct dmar_unit_desc *desc)
 
 static bool mk_dmar_unit_has(struct device_node *np, struct pci_dev *pdev)
 {
+	int i, n = of_property_count_u32_elems(np, MK_DMAR_FUNCTIONS);
 	u32 segment = 0, rid, count;
-	int i;
 
 	of_property_read_u32(np, "linux,pci-domain", &segment);
 	if (segment != pci_domain_nr(pdev->bus))
 		return false;
-	for (i = 0; !of_property_read_u32_index(np, MK_DMAR_FUNCTIONS, 2 * i, &rid) &&
-		    !of_property_read_u32_index(np, MK_DMAR_FUNCTIONS, 2 * i + 1, &count); i++)
-		if (pci_dev_id(pdev) - rid < count)
+
+	for (i = 0; i + 1 < n; i += 2) {
+		of_property_read_u32_index(np, MK_DMAR_FUNCTIONS, i, &rid);
+		of_property_read_u32_index(np, MK_DMAR_FUNCTIONS, i + 1, &count);
+		if (pci_dev_id(pdev) >= rid && pci_dev_id(pdev) - rid < count)
 			return true;
+	}
 	return false;
 }
 
 static int mk_dmar_device_unit(struct pci_dev *pdev, u64 *base)
 {
 	struct device_node *np;
-	int i;
 
-	for (i = 0; (np = mk_dmar_unit_node(i, 0)); i++) {
-		bool has = mk_dmar_unit_has(np, pdev) &&
-			   !of_property_read_u64(np, "reg", base);
-
-		of_node_put(np);
-		if (has)
+	for_each_told_unit(np) {
+		if (mk_dmar_unit_has(np, pdev) &&
+		    !of_property_read_u64(np, "reg", base)) {
+			of_node_put(np);
 			return 0;
+		}
 	}
 	return -ENODEV;
 }
 
 static int mk_irte_block(u64 unit, u32 *first, u32 *count)
 {
-	struct device_node *np = mk_dmar_unit_node(-1, unit);
-	int ret;
+	struct device_node *np __free(device_node) = mk_dmar_told_at(unit);
 
-	if (!np)
+	if (!np ||
+	    of_property_read_u32_index(np, MK_DMAR_IRTE_BLOCK, 0, first) ||
+	    of_property_read_u32_index(np, MK_DMAR_IRTE_BLOCK, 1, count))
 		return -ENODEV;
-	ret = of_property_read_u32_index(np, "multikernel,irte-block", 0, first) ?:
-	      of_property_read_u32_index(np, "multikernel,irte-block", 1, count);
-	of_node_put(np);
-	return ret ? -ENODEV : 0;
+	return 0;
 }
 
 static const struct dmar_foreign_ops mk_dmar_foreign_ops = {
@@ -400,9 +436,4 @@ static const struct dmar_foreign_ops mk_dmar_foreign_ops = {
 void __init mk_dmar_init(void)
 {
 	dmar_set_foreign_ops(&mk_dmar_foreign_ops);
-}
-
-int mk_dmar_claim(u64 base)
-{
-	return intel_iommu_claim(base);
 }

@@ -36,7 +36,7 @@ int mk_dmar_emit_units(void *fdt, struct mk_instance *instance);
 int mk_dmar_irte_apply(struct mk_instance *instance,
 		       const struct mk_irte_payload *req);
 int mk_dmar_lease_grant(struct mk_instance *instance, struct pci_dev *pdev);
-int mk_dmar_claim(u64 base);
+void mk_dmar_instance_destroy(struct mk_instance *instance);
 #else
 static inline int mk_dmar_emit_units(void *fdt, struct mk_instance *instance)
 {
@@ -52,9 +52,8 @@ static inline int mk_dmar_lease_grant(struct mk_instance *instance,
 {
 	return 0;
 }
-static inline int mk_dmar_claim(u64 base)
+static inline void mk_dmar_instance_destroy(struct mk_instance *instance)
 {
-	return -ENODEV;
 }
 #endif
 
