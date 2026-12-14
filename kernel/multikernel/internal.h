@@ -67,8 +67,6 @@ static inline void mk_fault_publish(void) { }
 /* hotplug.c */
 int mk_hotplug_init(void);
 void mk_hotplug_cleanup(void);
-int mk_handle_cpu_remove(struct mk_instance *from, struct mk_cpu_resource_payload *payload,
-			 u32 payload_len);
 
 /*
  * Move primitives between this kernel and the pool it manages. Valid

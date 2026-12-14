@@ -30,15 +30,6 @@ static const char mk_mem_resource_name[] = "System RAM (multikernel)";
 /*
  * CPU Hotplug Operations
  */
-struct mk_cpu_hotplug_work {
-	struct work_struct work;
-	mk_phys_cpu_t cpu_id;
-	u32 numa_node;
-	u32 flags;
-	int sender_instance_id;  /* For sending ACK back */
-	u32 operation;           /* MK_RES_CPU_ADD or MK_RES_CPU_REMOVE */
-};
-
 /*
  * Ownership tracking for this kernel's own hotplug: mk_self->cpus
  * is the set of CPUs this kernel owns, in the host and in spawn kernels
@@ -173,128 +164,6 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id)
 
 	pr_info("Multikernel hotplug: Successfully removed CPU %d (phys %llu)\n",
 		logical_cpu, cpu_id);
-
-	return 0;
-}
-
-static void mk_cpu_add_work_fn(struct work_struct *work)
-{
-	struct mk_cpu_hotplug_work *hp_work = container_of(work, struct mk_cpu_hotplug_work, work);
-	struct mk_resource_ack ack;
-	int ret, ack_ret;
-
-	ret = mk_do_cpu_add(hp_work->cpu_id, hp_work->numa_node, hp_work->flags);
-
-	/* Send ACK back to sender */
-	ack.operation = hp_work->operation;
-	ack.result = ret;
-	ack.resource_id = hp_work->cpu_id;
-
-	ack_ret = mk_send_message(hp_work->sender_instance_id, MK_MSG_RESOURCE, MK_RES_ACK,
-				  &ack, sizeof(ack));
-	if (ack_ret < 0) {
-		pr_warn("Multikernel hotplug: Failed to send ACK for CPU %llu: %d\n",
-			hp_work->cpu_id, ack_ret);
-	}
-
-	kfree(hp_work);
-}
-
-static void mk_cpu_remove_work_fn(struct work_struct *work)
-{
-	struct mk_cpu_hotplug_work *hp_work = container_of(work, struct mk_cpu_hotplug_work, work);
-	struct mk_resource_ack ack;
-	int ret, ack_ret;
-
-	ret = mk_do_cpu_remove(hp_work->cpu_id);
-
-	/* Send ACK back to sender */
-	ack.operation = hp_work->operation;
-	ack.result = ret;
-	ack.resource_id = hp_work->cpu_id;
-
-	ack_ret = mk_send_message(hp_work->sender_instance_id, MK_MSG_RESOURCE, MK_RES_ACK,
-				  &ack, sizeof(ack));
-	if (ack_ret < 0) {
-		pr_warn("Multikernel hotplug: Failed to send ACK for CPU %llu: %d\n",
-			hp_work->cpu_id, ack_ret);
-	}
-
-	kfree(hp_work);
-}
-
-/**
- * mk_handle_cpu_add - Handle CPU addition request
- * @payload: CPU resource payload
- * @payload_len: Payload length
- *
- * Brings a CPU online in the receiving kernel. This is called on the spawn
- * kernel side when the host kernel transfers a CPU to it.
- *
- * Returns 0 on success, negative error code on failure
- */
-static int mk_handle_cpu_add(struct mk_instance *from,
-			     struct mk_cpu_resource_payload *payload, u32 payload_len)
-{
-	struct mk_cpu_hotplug_work *hp_work;
-
-	if (payload_len < sizeof(*payload)) {
-		pr_err("Multikernel hotplug: Invalid CPU add payload size: %u\n", payload_len);
-		return -EINVAL;
-	}
-
-	/*
-	 * We're in IRQ context (IPI handler), so we can't call add_cpu() directly.
-	 */
-	hp_work = kmalloc(sizeof(*hp_work), GFP_ATOMIC);
-	if (!hp_work)
-		return -ENOMEM;
-
-	INIT_WORK(&hp_work->work, mk_cpu_add_work_fn);
-	hp_work->cpu_id = payload->cpu_id;
-	hp_work->numa_node = payload->numa_node;
-	hp_work->flags = payload->flags;
-	hp_work->sender_instance_id = from->id;
-	hp_work->operation = MK_RES_CPU_ADD;
-	schedule_work(&hp_work->work);
-
-	return 0;
-}
-
-/**
- * mk_handle_cpu_remove - Handle CPU removal request
- * @payload: CPU resource payload
- * @payload_len: Payload length
- *
- * Takes a CPU offline in the current kernel. This is called on the host
- * kernel side before transferring a CPU to a spawn kernel.
- *
- * Returns 0 on success, negative error code on failure
- */
-int mk_handle_cpu_remove(struct mk_instance *from,
-			 struct mk_cpu_resource_payload *payload, u32 payload_len)
-{
-	struct mk_cpu_hotplug_work *hp_work;
-
-	if (payload_len < sizeof(*payload)) {
-		pr_err("Multikernel hotplug: Invalid CPU remove payload size: %u\n", payload_len);
-		return -EINVAL;
-	}
-
-	/*
-	 * We're in IRQ context (IPI handler), so we can't call remove_cpu() directly.
-	 */
-	hp_work = kmalloc(sizeof(*hp_work), GFP_ATOMIC);
-	if (!hp_work)
-		return -ENOMEM;
-
-	INIT_WORK(&hp_work->work, mk_cpu_remove_work_fn);
-	hp_work->cpu_id = payload->cpu_id;
-	hp_work->numa_node = payload->numa_node;
-	hp_work->flags = payload->flags;
-	hp_work->sender_instance_id = from->id;
-	hp_work->operation = MK_RES_CPU_REMOVE;
-	schedule_work(&hp_work->work);
 
 	return 0;
 }
@@ -489,117 +358,6 @@ static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages)
 	return 0;
 }
 
-struct mk_mem_hotplug_work {
-	struct work_struct work;
-	u64 start_pfn;
-	u64 nr_pages;
-	u32 numa_node;
-	u32 mem_type;
-	int sender_instance_id;
-	u32 operation;
-};
-
-static void mk_mem_add_work_fn(struct work_struct *work)
-{
-	struct mk_mem_hotplug_work *hp_work = container_of(work, struct mk_mem_hotplug_work, work);
-	struct mk_resource_ack ack;
-	int ret, ack_ret;
-
-	ret = mk_do_mem_add(hp_work->start_pfn, hp_work->nr_pages,
-			    hp_work->numa_node, hp_work->mem_type);
-
-	ack.operation = hp_work->operation;
-	ack.result = ret;
-	ack.resource_id = hp_work->start_pfn;
-
-	ack_ret = mk_send_message(hp_work->sender_instance_id, MK_MSG_RESOURCE, MK_RES_ACK,
-				  &ack, sizeof(ack));
-	if (ack_ret < 0) {
-		pr_warn("Multikernel hotplug: Failed to send ACK for mem add at 0x%llx: %d\n",
-			(u64)hp_work->start_pfn, ack_ret);
-	}
-
-	kfree(hp_work);
-}
-
-static void mk_mem_remove_work_fn(struct work_struct *work)
-{
-	struct mk_mem_hotplug_work *hp_work = container_of(work, struct mk_mem_hotplug_work, work);
-	struct mk_resource_ack ack;
-	int ret, ack_ret;
-
-	ret = mk_do_mem_remove(hp_work->start_pfn, hp_work->nr_pages);
-
-	ack.operation = hp_work->operation;
-	ack.result = ret;
-	ack.resource_id = hp_work->start_pfn;
-
-	ack_ret = mk_send_message(hp_work->sender_instance_id, MK_MSG_RESOURCE, MK_RES_ACK,
-				  &ack, sizeof(ack));
-	if (ack_ret < 0) {
-		pr_warn("Multikernel hotplug: Failed to send ACK for mem remove at 0x%llx: %d\n",
-			(u64)hp_work->start_pfn, ack_ret);
-	}
-
-	kfree(hp_work);
-}
-
-static int mk_handle_mem_add(struct mk_instance *from,
-			     struct mk_mem_resource_payload *payload, u32 payload_len)
-{
-	struct mk_mem_hotplug_work *hp_work;
-
-	if (payload_len < sizeof(*payload)) {
-		pr_err("Multikernel hotplug: Invalid memory add payload size: %u\n", payload_len);
-		return -EINVAL;
-	}
-
-	hp_work = kmalloc(sizeof(*hp_work), GFP_ATOMIC);
-	if (!hp_work) {
-		pr_err("Multikernel hotplug: Failed to allocate work for mem add at 0x%llx\n",
-		       (u64)payload->start_pfn);
-		return -ENOMEM;
-	}
-
-	INIT_WORK(&hp_work->work, mk_mem_add_work_fn);
-	hp_work->start_pfn = payload->start_pfn;
-	hp_work->nr_pages = payload->nr_pages;
-	hp_work->numa_node = payload->numa_node;
-	hp_work->mem_type = payload->mem_type;
-	hp_work->sender_instance_id = from->id;
-	hp_work->operation = MK_RES_MEM_ADD;
-	schedule_work(&hp_work->work);
-
-	return 0;
-}
-
-static int mk_handle_mem_remove(struct mk_instance *from,
-				struct mk_mem_resource_payload *payload, u32 payload_len)
-{
-	struct mk_mem_hotplug_work *hp_work;
-
-	if (payload_len < sizeof(*payload)) {
-		pr_err("Multikernel hotplug: Invalid memory remove payload size: %u\n", payload_len);
-		return -EINVAL;
-	}
-
-	hp_work = kmalloc(sizeof(*hp_work), GFP_ATOMIC);
-	if (!hp_work) {
-		pr_err("Multikernel hotplug: Failed to allocate work for mem remove at 0x%llx\n",
-		       (u64)payload->start_pfn);
-		return -ENOMEM;
-	}
-
-	INIT_WORK(&hp_work->work, mk_mem_remove_work_fn);
-	hp_work->start_pfn = payload->start_pfn;
-	hp_work->nr_pages = payload->nr_pages;
-	hp_work->sender_instance_id = from->id;
-	hp_work->operation = MK_RES_MEM_REMOVE;
-	schedule_work(&hp_work->work);
-
-	return 0;
-}
-
 /*
  * PCI Device Hotplug Operations
  */
@@ -781,221 +539,183 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 }
 #endif
 
-struct mk_device_hotplug_work {
+/*
+ * Requests from another kernel
+ */
+
+static u64 mk_pci_resource_id(u16 domain, u8 bus, u8 devfn)
+{
+	return ((u32)domain << 16) | (bus << 8) | devfn;
+}
+
+/* A request, carried from the interrupt it arrived in to a worker */
+struct mk_hotplug_work {
 	struct work_struct work;
-	u16 domain;
-	u8 bus;
-	u8 devfn;
-	u32 flags;
-	char driver_override[64];
 	int sender_instance_id;
 	u32 operation;
-	u16 vendor;
-	u16 device;
-	char label[MK_PCI_LABEL_LEN];
-	struct mk_pci_bus_desc bus_desc;
+	u64 resource_id;
+	union {
+		struct mk_cpu_resource_payload cpu;
+		struct mk_mem_resource_payload mem;
+		struct mk_device_resource_payload dev;
+	} req;
 };
 
-static void mk_device_add_work_fn(struct work_struct *work)
+/* What the sender waits on, which it worked out the same way */
+static u64 mk_hotplug_resource_id(const struct mk_hotplug_work *hp)
 {
-	struct mk_device_hotplug_work *hp_work = container_of(work, struct mk_device_hotplug_work, work);
-	struct mk_resource_ack ack;
-	int ret, ack_ret;
+	const struct mk_device_resource_payload *dev = &hp->req.dev;
 
-	ret = 0;
-	if (mk_manifest_phys())
-		ret = mk_pcifront_add_function(hp_work->domain, hp_work->bus,
-					       hp_work->devfn, hp_work->vendor,
-					       hp_work->device, hp_work->label,
-					       &hp_work->bus_desc);
-	if (!ret)
-		ret = mk_do_device_add(hp_work->domain, hp_work->bus,
-				       hp_work->devfn, hp_work->driver_override,
-				       hp_work->flags);
-
-	ack.operation = hp_work->operation;
-	ack.result = ret;
-	ack.resource_id = ((u32)hp_work->domain << 16) | (hp_work->bus << 8) | hp_work->devfn;
-
-	ack_ret = mk_send_message(hp_work->sender_instance_id, MK_MSG_RESOURCE, MK_RES_ACK,
-				  &ack, sizeof(ack));
-	if (ack_ret < 0) {
-		pr_warn("Multikernel hotplug: Failed to send ACK for device %04x:%02x:%02x.%x: %d\n",
-			hp_work->domain, hp_work->bus,
-			PCI_SLOT(hp_work->devfn), PCI_FUNC(hp_work->devfn), ack_ret);
+	switch (hp->operation) {
+	case MK_RES_CPU_ADD:
+	case MK_RES_CPU_REMOVE:
+		return hp->req.cpu.cpu_id;
+	case MK_RES_MEM_ADD:
+	case MK_RES_MEM_REMOVE:
+		return hp->req.mem.start_pfn;
+	default:
+		return mk_pci_resource_id(dev->domain, dev->bus, dev->devfn);
 	}
-
-	kfree(hp_work);
 }
 
-static void mk_device_remove_work_fn(struct work_struct *work)
+static int mk_hotplug_device_add(struct mk_device_resource_payload *dev)
 {
-	struct mk_device_hotplug_work *hp_work = container_of(work, struct mk_device_hotplug_work, work);
-	struct mk_resource_ack ack;
-	int ret, ack_ret;
+	int ret;
 
-	ret = mk_do_device_remove(hp_work->domain, hp_work->bus, hp_work->devfn);
+	/* The sender is another kernel: its strings end where this one says */
+	dev->driver_override[sizeof(dev->driver_override) - 1] = '\0';
+	dev->label[sizeof(dev->label) - 1] = '\0';
 
-	ack.operation = hp_work->operation;
-	ack.result = ret;
-	ack.resource_id = ((u32)hp_work->domain << 16) | (hp_work->bus << 8) | hp_work->devfn;
-
-	ack_ret = mk_send_message(hp_work->sender_instance_id, MK_MSG_RESOURCE, MK_RES_ACK,
-				  &ack, sizeof(ack));
-	if (ack_ret < 0) {
-		pr_warn("Multikernel hotplug: Failed to send ACK for device %04x:%02x:%02x.%x: %d\n",
-			hp_work->domain, hp_work->bus,
-			PCI_SLOT(hp_work->devfn), PCI_FUNC(hp_work->devfn), ack_ret);
+	if (mk_manifest_phys()) {
+		ret = mk_pcifront_add_function(dev->domain, dev->bus, dev->devfn,
+					       dev->vendor, dev->device,
+					       dev->label, &dev->bus_desc);
+		if (ret)
+			return ret;
 	}
 
-	kfree(hp_work);
+	return mk_do_device_add(dev->domain, dev->bus, dev->devfn,
+				dev->driver_override, dev->flags);
 }
 
-static int mk_handle_device_add(struct mk_instance *from,
-				struct mk_device_resource_payload *payload, u32 payload_len)
+static int mk_hotplug_run(struct mk_hotplug_work *hp)
 {
-	struct mk_device_hotplug_work *hp_work;
+	struct mk_cpu_resource_payload *cpu = &hp->req.cpu;
+	struct mk_mem_resource_payload *mem = &hp->req.mem;
+	struct mk_device_resource_payload *dev = &hp->req.dev;
 
-	if (payload_len < sizeof(*payload)) {
-		pr_err("Multikernel hotplug: Invalid device add payload size: %u\n", payload_len);
+	switch (hp->operation) {
+	case MK_RES_CPU_ADD:
+		return mk_do_cpu_add(cpu->cpu_id, cpu->numa_node, cpu->flags);
+	case MK_RES_CPU_REMOVE:
+		return mk_do_cpu_remove(cpu->cpu_id);
+	case MK_RES_MEM_ADD:
+		return mk_do_mem_add(mem->start_pfn, mem->nr_pages,
+				     mem->numa_node, mem->mem_type);
+	case MK_RES_MEM_REMOVE:
+		return mk_do_mem_remove(mem->start_pfn, mem->nr_pages);
+	case MK_RES_DEVICE_ADD:
+		return mk_hotplug_device_add(dev);
+	case MK_RES_DEVICE_REMOVE:
+		return mk_do_device_remove(dev->domain, dev->bus, dev->devfn);
+	default:
 		return -EINVAL;
 	}
-
-	hp_work = kmalloc(sizeof(*hp_work), GFP_ATOMIC);
-	if (!hp_work) {
-		pr_err("Multikernel hotplug: Failed to allocate work structure for device %04x:%02x:%02x.%x\n",
-		       payload->domain, payload->bus,
-		       PCI_SLOT(payload->devfn), PCI_FUNC(payload->devfn));
-		return -ENOMEM;
-	}
-
-	INIT_WORK(&hp_work->work, mk_device_add_work_fn);
-	hp_work->domain = payload->domain;
-	hp_work->bus = payload->bus;
-	hp_work->devfn = payload->devfn;
-	hp_work->flags = payload->flags;
-	strscpy(hp_work->driver_override, payload->driver_override, sizeof(hp_work->driver_override));
-	hp_work->sender_instance_id = from->id;
-	hp_work->operation = MK_RES_DEVICE_ADD;
-	hp_work->vendor = payload->vendor;
-	hp_work->device = payload->device;
-	strscpy(hp_work->label, payload->label, sizeof(hp_work->label));
-	hp_work->bus_desc = payload->bus_desc;
-	schedule_work(&hp_work->work);
-
-	return 0;
 }
 
-static int mk_handle_device_remove(struct mk_instance *from,
-				   struct mk_device_resource_payload *payload, u32 payload_len)
+static void mk_hotplug_work_fn(struct work_struct *work)
 {
-	struct mk_device_hotplug_work *hp_work;
+	struct mk_hotplug_work *hp = container_of(work, struct mk_hotplug_work, work);
+	struct mk_resource_ack ack = {
+		.operation = hp->operation,
+		.resource_id = hp->resource_id,
+	};
+	int ret;
 
-	if (payload_len < sizeof(*payload)) {
-		pr_err("Multikernel hotplug: Invalid device remove payload size: %u\n", payload_len);
-		return -EINVAL;
-	}
+	ack.result = mk_hotplug_run(hp);
 
-	hp_work = kmalloc(sizeof(*hp_work), GFP_ATOMIC);
-	if (!hp_work) {
-		pr_err("Multikernel hotplug: Failed to allocate work structure for device %04x:%02x:%02x.%x\n",
-		       payload->domain, payload->bus,
-		       PCI_SLOT(payload->devfn), PCI_FUNC(payload->devfn));
-		return -ENOMEM;
-	}
+	ret = mk_send_message(hp->sender_instance_id, MK_MSG_RESOURCE, MK_RES_ACK,
+			      &ack, sizeof(ack));
+	if (ret < 0)
+		pr_warn("Multikernel hotplug: Failed to send ACK op=0x%x resource=%llu: %d\n",
+			hp->operation, hp->resource_id, ret);
 
-	INIT_WORK(&hp_work->work, mk_device_remove_work_fn);
-	hp_work->domain = payload->domain;
-	hp_work->bus = payload->bus;
-	hp_work->devfn = payload->devfn;
-	hp_work->flags = payload->flags;
-	hp_work->sender_instance_id = from->id;
-	hp_work->operation = MK_RES_DEVICE_REMOVE;
-	schedule_work(&hp_work->work);
-
-	return 0;
+	kfree(hp);
 }
 
 /*
- * Message Handler - Dispatches to specific handlers based on subtype
+ * Called in the interrupt a request arrived in, where none of it can be
+ * done: hand it to a worker, which answers it.
  */
+static int mk_hotplug_queue(struct mk_instance *from, u32 operation,
+			    void *payload, u32 payload_len)
+{
+	struct mk_cpu_resource_payload *cpu = payload;
+	struct mk_mem_resource_payload *mem = payload;
+	struct mk_device_resource_payload *dev = payload;
+	struct mk_hotplug_work *hp;
+	size_t size;
 
-/**
- * mk_resource_msg_handler - Handle resource management messages
- * @msg_type: Message type (should be MK_MSG_RESOURCE)
- * @subtype: Message subtype (CPU_ADD, CPU_REMOVE, MEM_ADD, MEM_REMOVE, DEVICE_ADD, DEVICE_REMOVE)
- * @payload: Payload data
- * @payload_len: Payload length
- * @ctx: Context (unused)
- *
- * This is the main message handler registered with the multikernel
- * messaging system. It dispatches to specific handlers based on the
- * message subtype.
- */
+	switch (operation) {
+	case MK_RES_CPU_ADD:
+	case MK_RES_CPU_REMOVE:
+		size = sizeof(*cpu);
+		break;
+	case MK_RES_MEM_ADD:
+	case MK_RES_MEM_REMOVE:
+		size = sizeof(*mem);
+		break;
+	case MK_RES_DEVICE_ADD:
+	case MK_RES_DEVICE_REMOVE:
+		size = sizeof(*dev);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (payload_len < size)
+		return -EINVAL;
+
+	hp = kmalloc_obj(*hp, GFP_ATOMIC);
+	if (!hp)
+		return -ENOMEM;
+
+	INIT_WORK(&hp->work, mk_hotplug_work_fn);
+	hp->sender_instance_id = from->id;
+	hp->operation = operation;
+	memcpy(&hp->req, payload, size);
+	hp->resource_id = mk_hotplug_resource_id(hp);
+	schedule_work(&hp->work);
+
+	return 0;
+}
+
 static void mk_resource_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
 				    void *payload, u32 payload_len, void *ctx)
 {
-	int ret = 0;
+	struct mk_resource_ack *ack = payload;
+	int ret;
 
-	if (msg_type != MK_MSG_RESOURCE) {
-		pr_warn("Multikernel hotplug: Unexpected message type: 0x%x\n", msg_type);
+	if (msg_type != MK_MSG_RESOURCE)
+		return;
+
+	if (subtype != MK_RES_ACK) {
+		ret = mk_hotplug_queue(from, subtype, payload, payload_len);
+		if (ret < 0)
+			pr_err("Multikernel hotplug: Request 0x%x of instance %d not taken: %d\n",
+			       subtype, from->id, ret);
 		return;
 	}
 
-	switch (subtype) {
-	case MK_RES_CPU_ADD:
-		ret = mk_handle_cpu_add(from, (struct mk_cpu_resource_payload *)payload,
-					 payload_len);
-		break;
-
-	case MK_RES_CPU_REMOVE:
-		ret = mk_handle_cpu_remove(from, (struct mk_cpu_resource_payload *)payload,
-					 payload_len);
-		break;
-
-	case MK_RES_MEM_ADD:
-		ret = mk_handle_mem_add(from, (struct mk_mem_resource_payload *)payload,
-					 payload_len);
-		break;
-
-	case MK_RES_MEM_REMOVE:
-		ret = mk_handle_mem_remove(from, (struct mk_mem_resource_payload *)payload,
-					 payload_len);
-		break;
-
-	case MK_RES_DEVICE_ADD:
-		ret = mk_handle_device_add(from, (struct mk_device_resource_payload *)payload,
-					 payload_len);
-		break;
-
-	case MK_RES_DEVICE_REMOVE:
-		ret = mk_handle_device_remove(from, (struct mk_device_resource_payload *)payload,
-					 payload_len);
-		break;
-
-	case MK_RES_ACK:
-		if (payload_len >= sizeof(struct mk_resource_ack)) {
-			struct mk_resource_ack *ack = (struct mk_resource_ack *)payload;
-
-			pr_info("Multikernel hotplug: ACK op=0x%x resource=%llu result=%d\n",
-				ack->operation, ack->resource_id, (int)ack->result);
-			mk_msg_pending_complete(MK_MSG_RESOURCE, ack->operation,
-						ack->resource_id, ack->result);
-		} else {
-			pr_warn("Multikernel hotplug: Invalid ACK payload size: %u\n", payload_len);
-		}
-		ret = 0;
-		break;
-
-	default:
-		pr_warn("Multikernel hotplug: Unknown resource subtype: 0x%x\n", subtype);
-		ret = -EINVAL;
-		break;
+	if (payload_len < sizeof(*ack)) {
+		pr_warn("Multikernel hotplug: Invalid ACK payload size: %u\n", payload_len);
+		return;
 	}
 
-	if (ret < 0) {
-		pr_err("Multikernel hotplug: Handler failed with error: %d\n", ret);
-	}
+	pr_info("Multikernel hotplug: ACK op=0x%x resource=%llu result=%d\n",
+		ack->operation, ack->resource_id, (int)ack->result);
+	mk_msg_pending_complete(MK_MSG_RESOURCE, ack->operation,
+				ack->resource_id, ack->result);
 }
 
 /*
@@ -1636,7 +1356,7 @@ int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 	else
 		payload.driver_override[0] = '\0';
 
-	resource_id = ((u32)domain << 16) | (bus << 8) | devfn;
+	resource_id = mk_pci_resource_id(domain, bus, devfn);
 
 	if (instance_id == mk_self->id) {
 		if (mk_pool)
@@ -1760,7 +1480,7 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
 	u32 resource_id;
 
 	payload.driver_override[0] = '\0';
-	resource_id = ((u32)domain << 16) | (bus << 8) | devfn;
+	resource_id = mk_pci_resource_id(domain, bus, devfn);
 
 	if (instance_id == mk_self->id) {
 		if (mk_pool)
