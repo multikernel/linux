@@ -2,560 +2,386 @@
 /*
  * ELF vmlinux loader for kexec
  *
- * This handles loading uncompressed ELF vmlinux kernels for kexec,
- * particularly for multikernel use cases where we want to avoid
- * the complications of the bzImage decompressor.
+ * Loads an uncompressed vmlinux as the image of a multikernel instance,
+ * which is entered at the address its multikernel note gives, without
+ * purgatory and without the bzImage decompressor. An ordinary kexec has
+ * no use for it: it would enter the kernel where it was linked, not where
+ * it was loaded.
  */
 
 #define pr_fmt(fmt)	"kexec-vmlinux: " fmt
 
-#include <linux/string.h>
-#include <linux/printk.h>
-#include <linux/errno.h>
-#include <linux/kernel.h>
-#include <linux/kexec.h>
-#include <linux/slab.h>
 #include <linux/elf.h>
-#include <linux/mm.h>
-#include <linux/module_signature.h>
-#include <linux/vmalloc.h>
+#include <linux/errno.h>
+#include <linux/kexec.h>
 #include <linux/libfdt.h>
-#include <linux/efi.h>
-#include <linux/of_fdt.h>
-#include <linux/random.h>
-#include <linux/verification.h>
+#include <linux/minmax.h>
+#include <linux/module_signature.h>
 #include <linux/multikernel.h>
+#include <linux/of_fdt.h>
+#include <linux/overflow.h>
+#include <linux/printk.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/unaligned.h>
+#include <linux/verification.h>
 
 #include <asm/bootparam.h>
-#include <asm/setup.h>
-#include <asm/crash.h>
-#include <asm/efi.h>
-#include <asm/e820/api.h>
 #include <asm/kexec-bzimage64.h>
-#include <asm/page_types.h>
+#include <asm/multikernel.h>
+#include <asm/setup.h>
 
-#define MAX_ELFCOREHDR_STR_LEN	30	/* elfcorehdr=0x<64bit-value> */
-#define MAX_DMCRYPTKEYS_STR_LEN	31	/* dmcryptkeys=0x<64bit-value> */
-
-#define MIN_PURGATORY_ADDR	0x3000
 #define MIN_BOOTPARAM_ADDR	0x3000
 #define MIN_KERNEL_LOAD_ADDR	0x100000
 #define MIN_INITRD_LOAD_ADDR	0x1000000
 #define RNG_SEED_LENGTH		512
+
+/* The note of arch/x86/multikernel/head_64.S: where a spawn enters */
+#define MK_ENTRY_NOTE_NAME	"Linux"
+#define MK_ENTRY_NOTE_TYPE	0x4d4b
 
 struct vmlinux_data {
 	void *bootparams_buf;
 	void *kernel_buf;
 };
 
-/*
- * Information extracted from ELF kernel
- */
-struct elf_kernel_info {
-	const Elf64_Ehdr *ehdr;
-	unsigned long entry;        /* Entry point address (used by regular kexec) */
-	unsigned long multikernel_entry; /* Physical offset from load base (from PT_NOTE) */
-	int phnum;                  /* Number of program headers */
-	unsigned long load_addr;    /* Lowest load address */
-	unsigned long load_size;    /* Total size needed */
-	unsigned long reloc_offset; /* Offset to relocation data */
-	unsigned long reloc_size;   /* Size of relocation data */
+struct vmlinux_info {
+	unsigned long entry;		/* Where a spawn enters, as linked */
+	unsigned long load_addr;	/* Lowest address of a PT_LOAD, as linked */
+	unsigned long load_size;	/* From there to the end of the highest */
 };
 
-/*
- * Find multikernel entry point from PT_NOTE section.
- * Looks for note with name "Linux" and type 0x4d4b ('MK').
- */
-static unsigned long find_multikernel_entry_note(const void *buf, size_t len,
-						 const Elf64_Ehdr *ehdr)
+/* Where boot_params and what follows it sit in their segment */
+struct vmlinux_params {
+	unsigned long size;
+	unsigned long setup_data_offset;
+};
+
+static const Elf64_Phdr *vmlinux_phdrs(const char *buf)
 {
-	const Elf64_Phdr *phdrs = buf + ehdr->e_phoff;
+	return (const void *)buf + ((const Elf64_Ehdr *)buf)->e_phoff;
+}
+
+static bool vmlinux_in_file(const Elf64_Phdr *phdr, unsigned long len)
+{
+	return phdr->p_offset <= len && phdr->p_filesz <= len - phdr->p_offset;
+}
+
+/* The note survives stripping, which a symbol would not */
+static unsigned long vmlinux_entry(const char *buf, const Elf64_Phdr *phdr)
+{
+	const void *ptr = buf + phdr->p_offset;
+	const void *end = ptr + phdr->p_filesz;
+
+	while (end - ptr >= sizeof(Elf64_Nhdr)) {
+		const Elf64_Nhdr *nhdr = ptr;
+		const void *name = nhdr + 1;
+		size_t namesz = ALIGN((size_t)nhdr->n_namesz, 4);
+		size_t descsz = ALIGN((size_t)nhdr->n_descsz, 4);
+
+		if (namesz + descsz > end - name)
+			break;
+
+		if (nhdr->n_type == MK_ENTRY_NOTE_TYPE &&
+		    nhdr->n_namesz == sizeof(MK_ENTRY_NOTE_NAME) &&
+		    nhdr->n_descsz == sizeof(u64) &&
+		    !memcmp(name, MK_ENTRY_NOTE_NAME, sizeof(MK_ENTRY_NOTE_NAME)))
+			return get_unaligned((const u64 *)(name + namesz));
+
+		ptr = name + namesz + descsz;
+	}
+	return 0;
+}
+
+static int vmlinux_parse(const char *buf, unsigned long len,
+			 struct vmlinux_info *info)
+{
+	const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)buf;
+	const Elf64_Phdr *phdr = vmlinux_phdrs(buf);
+	unsigned long start = ULONG_MAX, end = 0, seg_end;
 	int i;
 
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		const Elf64_Phdr *phdr = &phdrs[i];
-		const void *ptr, *end;
-
-		if (phdr->p_type != PT_NOTE)
-			continue;
-		if (phdr->p_offset + phdr->p_filesz > len)
-			continue;
-
-		ptr = buf + phdr->p_offset;
-		end = ptr + phdr->p_filesz;
-
-		while (ptr + sizeof(Elf64_Nhdr) <= end) {
-			const Elf64_Nhdr *nhdr = ptr;
-			size_t note_size = sizeof(*nhdr) +
-					   ALIGN(nhdr->n_namesz, 4) +
-					   ALIGN(nhdr->n_descsz, 4);
-
-			if (ptr + note_size > end)
-				break;
-
-			if (nhdr->n_type == 0x4d4b &&
-			    nhdr->n_namesz == 6 &&
-			    nhdr->n_descsz == sizeof(u64) &&
-			    !memcmp(ptr + sizeof(*nhdr), "Linux", 6)) {
-				u64 entry = *(u64 *)(ptr + sizeof(*nhdr) +
-						     ALIGN(nhdr->n_namesz, 4));
-				pr_info("multikernel: entry=0x%llx\n", entry);
-				return entry;
-			}
-			ptr += note_size;
-		}
+	if (ehdr->e_phentsize != sizeof(*phdr) || ehdr->e_phoff > len ||
+	    ehdr->e_phnum * sizeof(*phdr) > len - ehdr->e_phoff) {
+		pr_err("Program headers lie outside the file\n");
+		return -ENOEXEC;
 	}
+
+	memset(info, 0, sizeof(*info));
+
+	for (i = 0; i < ehdr->e_phnum; i++, phdr++) {
+		if (phdr->p_type != PT_NOTE && phdr->p_type != PT_LOAD)
+			continue;
+
+		if (!vmlinux_in_file(phdr, len)) {
+			pr_err("Segment %d lies outside the file\n", i);
+			return -ENOEXEC;
+		}
+
+		if (phdr->p_type == PT_NOTE) {
+			if (!info->entry)
+				info->entry = vmlinux_entry(buf, phdr);
+			continue;
+		}
+
+		if (phdr->p_filesz > phdr->p_memsz ||
+		    check_add_overflow(phdr->p_paddr, phdr->p_memsz, &seg_end)) {
+			pr_err("Segment %d has a bad size\n", i);
+			return -ENOEXEC;
+		}
+		start = min(start, phdr->p_paddr);
+		end = max(end, seg_end);
+	}
+
+	if (start >= end) {
+		pr_err("No loadable segment\n");
+		return -ENOEXEC;
+	}
+	if (!info->entry || info->entry < start || info->entry >= end) {
+		pr_err("No multikernel entry note, or one outside the image\n");
+		return -ENOEXEC;
+	}
+
+	info->load_addr = start;
+	info->load_size = end - start;
+
+	kexec_dprintk("entry=0x%lx load_addr=0x%lx size=0x%lx\n",
+		      info->entry, info->load_addr, info->load_size);
 	return 0;
 }
 
-/*
- * Parse ELF kernel and extract key information
- */
-static int kexec_parse_elf_kernel(const void *kernel_buf, unsigned long kernel_len,
-				  struct elf_kernel_info *info)
-{
-	const Elf64_Ehdr *ehdr;
-	const Elf64_Phdr *phdr;
-	int i;
-
-	if (kernel_len < sizeof(Elf64_Ehdr)) {
-		pr_err("Kernel buffer too small for ELF header\n");
-		return -EINVAL;
-	}
-
-	ehdr = (const Elf64_Ehdr *)kernel_buf;
-
-	/* Verify ELF magic */
-	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0) {
-		pr_err("Invalid ELF magic\n");
-		return -EINVAL;
-	}
-
-	/* Verify 64-bit ELF */
-	if (ehdr->e_ident[EI_CLASS] != ELFCLASS64) {
-		pr_err("Not a 64-bit ELF\n");
-		return -ENOEXEC;
-	}
-
-	/* Verify x86-64 */
-	if (ehdr->e_machine != EM_X86_64) {
-		pr_err("Not an x86-64 ELF\n");
-		return -ENOEXEC;
-	}
-
-	if (ehdr->e_phoff + (ehdr->e_phnum * sizeof(Elf64_Phdr)) > kernel_len) {
-		pr_err("Program headers extend beyond kernel buffer\n");
-		return -EINVAL;
-	}
-
-	info->ehdr = ehdr;
-	info->entry = ehdr->e_entry;
-	info->phnum = ehdr->e_phnum;
-	info->load_addr = ULONG_MAX;
-	info->load_size = 0;
-	info->reloc_offset = 0;
-	info->reloc_size = 0;
-
-	/*
-	 * For multikernel: Find multikernel_startup_64 entry offset from PT_NOTE section.
-	 * PT_NOTE contains physical offset from load base, not virtual address.
-	 * This is the canonical way and survives symbol stripping.
-	 */
-	info->multikernel_entry = find_multikernel_entry_note(kernel_buf, kernel_len, ehdr);
-	if (!info->multikernel_entry) {
-		pr_err("multikernel_startup_64 entry offset not found in PT_NOTE\n");
-		return -ENOEXEC;
-	}
-
-	pr_info("Multikernel entry offset: 0x%lx\n", info->multikernel_entry);
-
-	/* Find lowest load address and calculate total memory needed */
-	phdr = (const Elf64_Phdr *)(kernel_buf + ehdr->e_phoff);
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		if (phdr[i].p_type == PT_LOAD) {
-			unsigned long seg_end, seg_size;
-
-			if (phdr[i].p_paddr < info->load_addr)
-				info->load_addr = phdr[i].p_paddr;
-
-			seg_end = phdr[i].p_paddr + phdr[i].p_memsz;
-			seg_size = seg_end - info->load_addr;
-			if (seg_size > info->load_size)
-				info->load_size = seg_size;
-		}
-	}
-
-	if (info->load_addr == ULONG_MAX) {
-		pr_err("No PT_LOAD segments found\n");
-		return -ENOEXEC;
-	}
-
-	pr_info("ELF kernel: entry=0x%lx load_addr=0x%lx size=0x%lx\n",
-		info->entry, info->load_addr, info->load_size);
-
-	return 0;
-}
-
-/*
- * Load ELF PT_LOAD segments into memory
- */
-static int kexec_load_elf_segments(struct kimage *image, const void *kernel_buf,
-				   unsigned long kernel_len,
-				   struct elf_kernel_info *info,
-				   unsigned long *kernel_load_addr_out,
-				   void **kernel_buf_out)
-{
-	const Elf64_Phdr *phdr;
-	struct kexec_buf kbuf = {
-		.image = image,
-		.buf_max = ULONG_MAX,
-		.top_down = false
-	};
-	unsigned long kernel_load_addr;
-	void *kernel_dest;
-	int i, ret;
-
-	/* Allocate contiguous buffer for all PT_LOAD segments */
-	kbuf.bufsz = info->load_size;
-	kbuf.memsz = info->load_size;
-	kbuf.buf_align = SZ_2M;  /* 2MB alignment for huge pages */
-	kbuf.buf_min = MIN_KERNEL_LOAD_ADDR;
-	kbuf.mem = KEXEC_BUF_MEM_UNKNOWN;
-
-	/*
-	 * Assemble the image in a buffer of our own; kexec_add_buffer() only
-	 * picks where it will be copied to. Multikernel keeps this buffer
-	 * after load so each spawn can re-copy the pristine image.
-	 */
-	kbuf.buffer = kvzalloc(kbuf.bufsz, GFP_KERNEL);
-	if (!kbuf.buffer)
-		return -ENOMEM;
-
-	ret = kexec_add_buffer(&kbuf);
-	if (ret) {
-		kvfree(kbuf.buffer);
-		return ret;
-	}
-
-	kernel_load_addr = kbuf.mem;
-	kernel_dest = kbuf.buffer;
-
-	pr_info("Loading kernel segments to 0x%lx (buffer=%px, size=0x%lx)\n",
-		kernel_load_addr, kernel_dest, info->load_size);
-
-	/* Load each PT_LOAD segment */
-	phdr = (const Elf64_Phdr *)(kernel_buf + info->ehdr->e_phoff);
-	for (i = 0; i < info->ehdr->e_phnum; i++) {
-		unsigned long offset;
-		void *dest;
-
-		if (phdr[i].p_type != PT_LOAD)
-			continue;
-
-		/* Calculate offset from base load address */
-		offset = phdr[i].p_paddr - info->load_addr;
-		dest = kernel_dest + offset;
-
-		pr_info("  PT_LOAD[%d]: paddr=0x%llx offset=0x%lx filesz=0x%llx memsz=0x%llx\n",
-			 i, phdr[i].p_paddr, offset, phdr[i].p_filesz, phdr[i].p_memsz);
-
-		/* Copy segment data */
-		if (phdr[i].p_filesz > 0)
-			memcpy(dest, kernel_buf + phdr[i].p_offset, phdr[i].p_filesz);
-
-		/* Zero BSS (memsz > filesz) */
-		if (phdr[i].p_memsz > phdr[i].p_filesz) {
-			unsigned long bss_size = phdr[i].p_memsz - phdr[i].p_filesz;
-			memset(dest + phdr[i].p_filesz, 0, bss_size);
-		}
-	}
-
-	*kernel_load_addr_out = kernel_load_addr;
-	if (kernel_buf_out)
-		*kernel_buf_out = kbuf.buffer;
-	return 0;
-}
-
-/*
- * Probe function - check if this is a valid ELF vmlinux
- */
 static int vmlinux_probe(const char *buf, unsigned long len)
 {
-	const Elf64_Ehdr *ehdr;
+	const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)buf;
 
-	if (len < sizeof(Elf64_Ehdr))
+	if (len < sizeof(*ehdr))
 		return -ENOEXEC;
 
-	ehdr = (const Elf64_Ehdr *)buf;
-
-	/* Verify ELF magic */
-	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0)
+	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) ||
+	    ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+	    ehdr->e_machine != EM_X86_64)
 		return -ENOEXEC;
 
-	/* Verify 64-bit ELF */
-	if (ehdr->e_ident[EI_CLASS] != ELFCLASS64)
-		return -ENOEXEC;
-
-	/* Verify x86-64 */
-	if (ehdr->e_machine != EM_X86_64)
-		return -ENOEXEC;
-
-	/* Verify executable */
 	if (ehdr->e_type != ET_EXEC && ehdr->e_type != ET_DYN)
 		return -ENOEXEC;
 
-	pr_debug("Detected valid ELF vmlinux\n");
 	return 0;
 }
 
 /*
- * Load function - load ELF vmlinux and setup boot parameters
+ * boot_params, then room for the command line given now and for one a
+ * start may bring, then what setup_boot_parameters() chains behind them
+ * for a multikernel image.
  */
+static void vmlinux_params_layout(struct kimage *image,
+				  unsigned long cmdline_len,
+				  struct vmlinux_params *layout)
+{
+	unsigned long size = sizeof(struct boot_params) + cmdline_len +
+			     COMMAND_LINE_SIZE;
+
+	layout->setup_data_offset = ALIGN(size, 16);
+
+	size = layout->setup_data_offset +
+	       sizeof(struct setup_data) + sizeof(struct mk_setup_data) +
+	       sizeof(struct setup_data) + RNG_SEED_LENGTH;
+
+#ifdef CONFIG_OF_FLATTREE
+	if (image->force_dtb && initial_boot_params)
+		size += sizeof(struct setup_data) +
+			fdt_totalsize(initial_boot_params);
+#endif
+	if (IS_ENABLED(CONFIG_IMA_KEXEC))
+		size += sizeof(struct setup_data) +
+			sizeof(struct ima_setup_data);
+	if (IS_ENABLED(CONFIG_KEXEC_HANDOVER))
+		size += sizeof(struct setup_data) + sizeof(struct kho_data);
+
+	layout->size = size;
+}
+
+/* A vmlinux has no setup header, so describe one a bootloader would fill in */
+static void vmlinux_init_setup_header(struct setup_header *hdr)
+{
+	hdr->type_of_loader = 0x0D << 4;	/* kexec */
+	hdr->boot_flag = 0xAA55;
+	hdr->header = 0x53726448;		/* "HdrS" */
+	hdr->version = 0x020F;
+	hdr->loadflags = LOADED_HIGH | CAN_USE_HEAP | KEEP_SEGMENTS;
+	hdr->xloadflags = XLF_KERNEL_64 | XLF_CAN_BE_LOADED_ABOVE_4G;
+}
+
+static int vmlinux_load_params(struct kimage *image, struct vmlinux_data *ldata,
+			       const struct vmlinux_params *layout,
+			       unsigned long *addr)
+{
+	struct kexec_buf kbuf = {
+		.image = image,
+		.bufsz = layout->size,
+		.memsz = layout->size,
+		.buf_align = 16,
+		.buf_min = MIN_BOOTPARAM_ADDR,
+		.buf_max = ULONG_MAX,
+		.top_down = true,
+	};
+	struct boot_params *params;
+	int ret;
+
+	params = kvzalloc(layout->size, GFP_KERNEL);
+	if (!params)
+		return -ENOMEM;
+	ldata->bootparams_buf = params;
+	vmlinux_init_setup_header(&params->hdr);
+
+	kbuf.buffer = params;
+	ret = kexec_add_buffer(&kbuf);
+	if (ret)
+		return ret;
+
+	*addr = kbuf.mem;
+	kexec_dprintk("Loaded boot_param at 0x%lx\n", kbuf.mem);
+	return 0;
+}
+
+/*
+ * The image is assembled in a buffer of our own, which kexec_add_buffer()
+ * only picks a destination for. A multikernel image keeps the buffer after
+ * the load, and every start copies the pristine image from it again.
+ */
+static int vmlinux_load_kernel(struct kimage *image, const char *kernel,
+			       const struct vmlinux_info *info,
+			       struct vmlinux_data *ldata, unsigned long *addr)
+{
+	const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)kernel;
+	const Elf64_Phdr *phdr = vmlinux_phdrs(kernel);
+	struct kexec_buf kbuf = {
+		.image = image,
+		.bufsz = info->load_size,
+		.memsz = info->load_size,
+		.buf_align = SZ_2M,
+		.buf_min = MIN_KERNEL_LOAD_ADDR,
+		.buf_max = ULONG_MAX,
+		.mem = KEXEC_BUF_MEM_UNKNOWN,
+	};
+	int i, ret;
+
+	ldata->kernel_buf = kvzalloc(info->load_size, GFP_KERNEL);
+	if (!ldata->kernel_buf)
+		return -ENOMEM;
+
+	kbuf.buffer = ldata->kernel_buf;
+	ret = kexec_add_buffer(&kbuf);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ehdr->e_phnum; i++, phdr++) {
+		if (phdr->p_type != PT_LOAD)
+			continue;
+
+		memcpy(ldata->kernel_buf + phdr->p_paddr - info->load_addr,
+		       kernel + phdr->p_offset, phdr->p_filesz);
+	}
+
+	*addr = kbuf.mem;
+	kexec_dprintk("Loaded kernel at 0x%lx\n", kbuf.mem);
+	return 0;
+}
+
+static int vmlinux_load_initrd(struct kimage *image, struct boot_params *params,
+			       char *initrd, unsigned long initrd_len)
+{
+	struct kexec_buf kbuf = {
+		.image = image,
+		.buffer = initrd,
+		.bufsz = initrd_len,
+		.memsz = initrd_len,
+		.buf_align = PAGE_SIZE,
+		.buf_min = MIN_INITRD_LOAD_ADDR,
+		.buf_max = ULONG_MAX,
+		.top_down = true,
+		.mem = KEXEC_BUF_MEM_UNKNOWN,
+	};
+	int ret;
+
+	if (!initrd)
+		return 0;
+
+	ret = kexec_add_buffer(&kbuf);
+	if (ret)
+		return ret;
+
+	kexec_dprintk("Loaded initrd at 0x%lx\n", kbuf.mem);
+	return setup_initrd(params, kbuf.mem, initrd_len);
+}
+
 static void *vmlinux_load(struct kimage *image, char *kernel,
 			  unsigned long kernel_len, char *initrd,
 			  unsigned long initrd_len, char *cmdline,
 			  unsigned long cmdline_len)
 {
-	struct elf_kernel_info elf_info;
+	unsigned long kernel_addr, params_addr;
+	struct vmlinux_params layout;
 	struct boot_params *params;
 	struct vmlinux_data *ldata;
-	struct kexec_entry64_regs regs64;
-	void *stack;
-	unsigned long kernel_load_addr = 0, initrd_load_addr = 0, bootparam_load_addr = 0;
-	unsigned long params_cmdline_sz, efi_map_offset, efi_map_sz;
-	unsigned long efi_setup_data_offset;
-	struct kexec_buf kbuf = { .image = image, .buf_max = ULONG_MAX,
-				  .top_down = true };
-	struct kexec_buf pbuf = { .image = image, .buf_min = MIN_PURGATORY_ADDR,
-				  .buf_max = ULONG_MAX, .top_down = true };
+	struct vmlinux_info info;
 	int ret;
 
-	pr_info("Loading ELF vmlinux (type=%d)\n", image->type);
+	if (image->type != KEXEC_TYPE_MULTIKERNEL)
+		return ERR_PTR(-ENOEXEC);
 
-	/* Parse ELF headers */
-	ret = kexec_parse_elf_kernel(kernel, kernel_len, &elf_info);
-	if (ret) {
-		pr_err("Failed to parse ELF kernel: %d\n", ret);
+	ret = vmlinux_parse(kernel, kernel_len, &info);
+	if (ret)
 		return ERR_PTR(ret);
-	}
 
-	/* Load purgatory only for non-multikernel (multikernel jumps directly to kernel) */
-	if (image->type != KEXEC_TYPE_MULTIKERNEL) {
-		ret = kexec_load_purgatory(image, &pbuf);
-		if (ret) {
-			pr_err("Loading purgatory failed\n");
-			return ERR_PTR(ret);
-		}
-		kexec_dprintk("Loaded purgatory at 0x%lx\n", pbuf.mem);
-	} else {
-		pr_info("Skipping purgatory for multikernel (direct kernel entry)\n");
-	}
-
-	/* Allocate boot_params + cmdline + EFI data */
-	efi_map_sz = efi_get_runtime_map_size();
-	params_cmdline_sz = sizeof(struct boot_params) + cmdline_len +
-				MAX_ELFCOREHDR_STR_LEN;
-	/* A start may bring a command line of its own, of any legal size */
-	if (image->type == KEXEC_TYPE_MULTIKERNEL)
-		params_cmdline_sz += COMMAND_LINE_SIZE;
-	if (image->dm_crypt_keys_addr)
-		params_cmdline_sz += MAX_DMCRYPTKEYS_STR_LEN;
-	params_cmdline_sz = ALIGN(params_cmdline_sz, 16);
-	kbuf.bufsz = params_cmdline_sz + ALIGN(efi_map_sz, 16) +
-				sizeof(struct setup_data) +
-				sizeof(struct efi_setup_data) +
-				sizeof(struct setup_data) +
-				RNG_SEED_LENGTH;
-
-#ifdef CONFIG_OF_FLATTREE
-	if (image->force_dtb && initial_boot_params)
-		kbuf.bufsz += sizeof(struct setup_data) +
-			      fdt_totalsize(initial_boot_params);
-#endif
-
-	if (IS_ENABLED(CONFIG_IMA_KEXEC))
-		kbuf.bufsz += sizeof(struct setup_data) +
-			      sizeof(struct ima_setup_data);
-
-	if (IS_ENABLED(CONFIG_KEXEC_HANDOVER))
-		kbuf.bufsz += sizeof(struct setup_data) +
-			      sizeof(struct kho_data);
-
-	if (IS_ENABLED(CONFIG_MULTIKERNEL))
-		kbuf.bufsz += sizeof(struct setup_data) +
-			      sizeof(struct mk_setup_data);
-
-	params = kvzalloc(kbuf.bufsz, GFP_KERNEL);
-	if (!params)
+	ldata = kzalloc_obj(*ldata, GFP_KERNEL);
+	if (!ldata)
 		return ERR_PTR(-ENOMEM);
 
-	efi_map_offset = params_cmdline_sz;
-	efi_setup_data_offset = efi_map_offset + ALIGN(efi_map_sz, 16);
-
-	/* Setup basic boot_params header for ELF kernel */
-	memset(&params->hdr, 0, sizeof(params->hdr));
-	params->hdr.type_of_loader = 0x0D << 4;  /* kexec loader */
-	params->hdr.boot_flag = 0xAA55;
-	params->hdr.header = 0x53726448;          /* "HdrS" */
-	params->hdr.version = 0x020F;             /* Protocol 2.15 */
-	params->hdr.loadflags = LOADED_HIGH | CAN_USE_HEAP | KEEP_SEGMENTS;
-	params->hdr.xloadflags = XLF_KERNEL_64 | XLF_CAN_BE_LOADED_ABOVE_4G;
-
-	kbuf.buffer = params;
-	kbuf.memsz = kbuf.bufsz;
-	kbuf.buf_align = 16;
-	kbuf.buf_min = MIN_BOOTPARAM_ADDR;
-	ret = kexec_add_buffer(&kbuf);
+	vmlinux_params_layout(image, cmdline_len, &layout);
+	ret = vmlinux_load_params(image, ldata, &layout, &params_addr);
 	if (ret)
-		goto out_free_params;
-	bootparam_load_addr = kbuf.mem;
+		goto err;
+	params = ldata->bootparams_buf;
 
-	kexec_dprintk("Loaded boot_param at 0x%lx\n", bootparam_load_addr);
+	ret = vmlinux_load_kernel(image, kernel, &info, ldata, &kernel_addr);
+	if (ret)
+		goto err;
 
-	/* Allocate loader specific data early so we can track allocated buffers */
-	ldata = kzalloc(sizeof(struct vmlinux_data), GFP_KERNEL);
-	if (!ldata) {
-		ret = -ENOMEM;
-		goto out_free_params;
-	}
+	ret = vmlinux_load_initrd(image, params, initrd, initrd_len);
+	if (ret)
+		goto err;
 
-	/* Load ELF kernel segments */
-	ret = kexec_load_elf_segments(image, kernel, kernel_len, &elf_info,
-				      &kernel_load_addr, &ldata->kernel_buf);
-	if (ret) {
-		pr_err("Failed to load ELF segments: %d\n", ret);
-		kfree(ldata);
-		goto out_free_params;
-	}
+	setup_cmdline(image, params, params_addr, sizeof(struct boot_params),
+		      cmdline, cmdline_len);
 
-	pr_info("ELF kernel loaded: kernel_load_addr=0x%lx buf=%px\n",
-		kernel_load_addr, ldata->kernel_buf);
+	image->arch.mk_kernel_entry = kernel_addr + info.entry - info.load_addr;
+	image->arch.mk_boot_params = params_addr;
+	image->start = params_addr;
 
-	/* Load initrd if present */
-	if (initrd) {
-		kbuf.buffer = initrd;
-		kbuf.bufsz = kbuf.memsz = initrd_len;
-		kbuf.buf_align = PAGE_SIZE;
-		kbuf.buf_min = MIN_INITRD_LOAD_ADDR;
-		kbuf.mem = KEXEC_BUF_MEM_UNKNOWN;
-		ret = kexec_add_buffer(&kbuf);
-		if (ret) {
-			kvfree(ldata->kernel_buf);
-			kfree(ldata);
-			goto out_free_params;
-		}
-		initrd_load_addr = kbuf.mem;
+	/* A spawn gets no EFI state, so there is no EFI memory map to place */
+	ret = setup_boot_parameters(image, params, params_addr, 0, 0,
+				    layout.setup_data_offset);
+	if (ret)
+		goto err;
 
-		kexec_dprintk("Loaded initrd at 0x%lx\n", initrd_load_addr);
-		setup_initrd(params, initrd_load_addr, initrd_len);
-	}
+	/* setup_boot_parameters() copied the host's */
+	params->hdr.hardware_subarch = X86_SUBARCH_MULTIKERNEL;
 
-	setup_cmdline(image, params, bootparam_load_addr,
-		      sizeof(struct boot_params), cmdline, cmdline_len);
-
-	if (image->type == KEXEC_TYPE_MULTIKERNEL) {
-		/*
-		 * Multikernel: PT_NOTE contains offset from __START_KERNEL_map.
-		 * Subtract load_addr (first segment's p_paddr) to get offset
-		 * within the loaded image.
-		 */
-		unsigned long offset = elf_info.multikernel_entry - elf_info.load_addr;
-		unsigned long entry_phys = kernel_load_addr + offset;
-
-		/* Store physical entry point and boot_params */
-		image->arch.mk_kernel_entry = entry_phys;
-		image->arch.mk_boot_params = bootparam_load_addr;
-
-		pr_info("Multikernel: entry=0x%lx boot_params=0x%lx\n",
-			entry_phys, bootparam_load_addr);
-
-		image->start = bootparam_load_addr;
-	} else {
-		/* Normal kexec: Setup purgatory regs for entry */
-		ret = kexec_purgatory_get_set_symbol(image, "entry64_regs", &regs64,
-						     sizeof(regs64), 1);
-		if (ret) {
-			kvfree(ldata->kernel_buf);
-			kfree(ldata);
-			goto out_free_params;
-		}
-
-		regs64.rbx = 0; /* Bootstrap Processor */
-		regs64.rsi = bootparam_load_addr;
-		regs64.rip = elf_info.entry;
-
-		stack = kexec_purgatory_get_symbol_addr(image, "stack_end");
-		if (IS_ERR(stack)) {
-			pr_err("Could not find address of symbol stack_end\n");
-			ret = -EINVAL;
-			kvfree(ldata->kernel_buf);
-			kfree(ldata);
-			goto out_free_params;
-		}
-		regs64.rsp = (unsigned long)stack;
-
-		ret = kexec_purgatory_get_set_symbol(image, "entry64_regs", &regs64,
-						     sizeof(regs64), 0);
-		if (ret) {
-			kvfree(ldata->kernel_buf);
-			kfree(ldata);
-			goto out_free_params;
-		}
-	}
-
-	/* Set image->start for normal kexec (multikernel already set mk_kernel_entry above) */
-	if (image->type != KEXEC_TYPE_MULTIKERNEL) {
-		image->start = pbuf.mem;
-	}
-
-	ret = setup_boot_parameters(image, params, bootparam_load_addr,
-				    efi_map_offset, efi_map_sz,
-				    efi_setup_data_offset);
-	if (ret) {
-		kvfree(ldata->kernel_buf);
-		kfree(ldata);
-		goto out_free_params;
-	}
-
-	/*
-	 * Set hardware_subarch AFTER setup_boot_parameters() because
-	 * setup_boot_parameters() overwrites it with the host's value.
-	 */
-	if (image->type == KEXEC_TYPE_MULTIKERNEL) {
-		params->hdr.hardware_subarch = X86_SUBARCH_MULTIKERNEL;
-
-		/*
-		 * The display described here is the host's. Its VGA window
-		 * and framebuffer are outside the instance's memory and are
-		 * not mapped in the spawn kernel, so leaving it set wedges
-		 * the boot when a console is registered on it. The bzImage
-		 * loader does the same.
-		 */
-		memset(&params->screen_info, 0, sizeof(params->screen_info));
-	}
-
-	/* For multikernel, setup custom e820 map */
-	if (image->type == KEXEC_TYPE_MULTIKERNEL) {
-		ret = mk_e820_fill(image->mk_instance, params);
-		if (ret) {
-			kvfree(ldata->kernel_buf);
-			kfree(ldata);
-			goto out_free_params;
-		}
-	}
-
-	ldata->bootparams_buf = params;
+	ret = mk_e820_fill(image->mk_instance, params);
+	if (ret)
+		goto err;
 
 	return ldata;
 
-out_free_params:
-	kvfree(params);
+err:
+	kvfree(ldata->kernel_buf);
+	kvfree(ldata->bootparams_buf);
+	kfree(ldata);
 	return ERR_PTR(ret);
 }
 
-/*
- * Cleanup function - called after various segments have been loaded
- */
+/* The caller frees @loader_data itself */
 static int vmlinux_cleanup(void *loader_data)
 {
 	struct vmlinux_data *ldata = loader_data;
@@ -565,11 +391,8 @@ static int vmlinux_cleanup(void *loader_data)
 
 	kvfree(ldata->bootparams_buf);
 	ldata->bootparams_buf = NULL;
-
 	kvfree(ldata->kernel_buf);
 	ldata->kernel_buf = NULL;
-
-	/* Note: ldata itself is freed by kimage_file_post_load_cleanup */
 	return 0;
 }
 
