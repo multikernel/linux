@@ -17,19 +17,16 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/irqchip/arm-gic-v3.h>
-#include <linux/irqflags.h>
 #include <linux/kexec.h>
-#include <linux/libfdt.h>
 #include <linux/multikernel.h>
-#include <linux/of_fdt.h>
-#include <linux/panic.h>
 #include <linux/psci.h>
+#include <uapi/linux/psci.h>
+
 #include <asm/cacheflush.h>
 #include <asm/cpu_ops.h>
 #include <asm/daifflags.h>
 #include <asm/mmu.h>
 #include <asm/smp.h>
-#include <uapi/linux/psci.h>
 
 #include "internal.h"
 
@@ -75,7 +72,16 @@ void __noreturn mk_arch_enter_pool_state(void *info)
 	cpu_park_loop();
 }
 
-static int mk_wait_cpu_off(mk_phys_cpu_t mpidr)
+/**
+ * mk_arch_confirm_parked - Wait for a CPU to have left the kernel it ran
+ * @phys_cpu: MPIDR of the CPU
+ *
+ * An off CPU belongs to whoever turns it on next, so there is nothing to
+ * move.
+ *
+ * Return: 0 once firmware reports the CPU off, a negative errno otherwise.
+ */
+int mk_arch_confirm_parked(mk_phys_cpu_t phys_cpu)
 {
 	int state;
 
@@ -84,7 +90,7 @@ static int mk_wait_cpu_off(mk_phys_cpu_t mpidr)
 
 	return read_poll_timeout(psci_ops.affinity_info, state,
 				 state == PSCI_0_2_AFFINITY_LEVEL_OFF,
-				 1000, MK_CPU_OFF_TIMEOUT_US, false, mpidr, 0);
+				 1000, MK_CPU_OFF_TIMEOUT_US, false, phys_cpu, 0);
 }
 
 /*
@@ -111,9 +117,9 @@ int mk_arch_fence_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu)
 
 	ret = mk_sdei_stop_cpu(instance, phys_cpu);
 	if (!ret)
-		ret = mk_wait_cpu_off(phys_cpu);
+		ret = mk_arch_confirm_parked(phys_cpu);
 	if (ret && !gic_v3_send_sgi_to_mpidr(phys_cpu, IPI_CPU_STOP_NMI))
-		ret = mk_wait_cpu_off(phys_cpu);
+		ret = mk_arch_confirm_parked(phys_cpu);
 	return ret;
 }
 
@@ -142,10 +148,6 @@ void mk_foreign_cpu_stop(void)
 	mk_arch_enter_pool_state(NULL);
 }
 
-/*
- * The spawn reads these with the MMU and caches off, so what the host
- * wrote through its cacheable mapping has to be in memory by then.
- */
 static int mk_clean_to_poc(phys_addr_t start, size_t size)
 {
 	void *va = memremap(start, size, MEMREMAP_WB);
@@ -182,6 +184,8 @@ static int mk_clean_image_to_poc(struct kimage *image)
  * @instance: Instance being spawned
  *
  * The boot CPU, the first the instance owns, is off in the pool.
+ *
+ * Return: 0 once firmware took the CPU_ON, a negative errno otherwise.
  */
 int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance)
 {
@@ -207,18 +211,6 @@ int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance)
 /* What CPU_ON is given lives in the kimage, so there is nothing to free */
 void mk_arch_release_instance(struct mk_instance *instance)
 {
-}
-
-/**
- * mk_arch_confirm_parked - Verify a CPU has left the instance's kernel
- * @phys_cpu: MPIDR of the CPU
- *
- * An off CPU belongs to whoever turns it on next, so there is nothing to
- * move. Returns 0 once firmware reports the CPU off.
- */
-int mk_arch_confirm_parked(mk_phys_cpu_t phys_cpu)
-{
-	return mk_wait_cpu_off(phys_cpu);
 }
 
 int mk_arch_pool_map(phys_addr_t start, size_t size)
