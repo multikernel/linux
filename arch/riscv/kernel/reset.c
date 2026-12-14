@@ -5,7 +5,7 @@
 
 #include <linux/reboot.h>
 #include <linux/pm.h>
-#include <linux/multikernel_fw_park.h>
+#include <linux/multikernel.h>
 
 static void default_power_off(void)
 {

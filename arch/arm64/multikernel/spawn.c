@@ -21,7 +21,6 @@
 #include <linux/kexec.h>
 #include <linux/libfdt.h>
 #include <linux/multikernel.h>
-#include <linux/multikernel_fw_park.h>
 #include <linux/of_fdt.h>
 #include <linux/panic.h>
 #include <linux/psci.h>

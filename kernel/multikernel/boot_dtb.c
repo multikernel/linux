@@ -27,7 +27,6 @@
 #include <linux/libfdt.h>
 #include <linux/minmax.h>
 #include <linux/multikernel.h>
-#include <linux/multikernel_fw_park.h>
 #include <linux/of_fdt.h>
 
 static_assert(MK_MANIFEST_SIZE + SZ_64K <= MK_BOOT_DTB_SIZE);

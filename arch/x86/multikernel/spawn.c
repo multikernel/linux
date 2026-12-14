@@ -519,7 +519,7 @@ static void __noreturn mk_machine_restart(char *cmd)
  * on even the host's force-halt NMI is discarded on entry, the CPU is
  * unreachable, and the instance can never be re-spawned. Park instead.
  */
-static void __noreturn mk_stop_this_cpu(void)
+static void __noreturn mk_spawn_stop_this_cpu(void)
 {
 	mk_arch_enter_pool_state(NULL);
 }
@@ -534,7 +534,7 @@ static int __init mk_spawn_reboot_init(void)
 	machine_ops.power_off = mk_machine_halt;
 	machine_ops.restart = mk_machine_restart;
 	machine_ops.emergency_restart = mk_machine_halt;
-	smp_ops.stop_this_cpu = mk_stop_this_cpu;
+	smp_ops.stop_this_cpu = mk_spawn_stop_this_cpu;
 
 	return 0;
 }

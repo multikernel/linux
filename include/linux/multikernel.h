@@ -107,6 +107,13 @@ struct mk_ipi_ring {
 #define MK_MANIFEST_SIZE SZ_256K
 /* Room the manifest leaves for a user-provided host tree */
 #define MK_HOST_TREE_MAX SZ_128K
+/*
+ * Room for an instance's boot device tree where a kernel boots from one, a
+ * segment of its kimage: the manifest with the architecture's boot nodes
+ * on top. The tree is rebuilt in place on every spawn, as the memory grant
+ * can have changed since the load.
+ */
+#define MK_BOOT_DTB_SIZE SZ_512K
 
 /*
  * Doorbell lines of a link, one direction. A line is a pending bit its
@@ -1156,7 +1163,7 @@ void *mk_instance_ctrl_alloc(struct mk_instance *instance, size_t size,
  *
  * An architecture whose firmware holds parked CPUs and whose kernels boot
  * from a device tree also sets MULTIKERNEL_FW_PARK, and gets the common
- * part of both from <linux/multikernel_fw_park.h>.
+ * part of both, at the end of this file.
  */
 struct kimage;
 struct pci_bus;
@@ -1295,6 +1302,83 @@ static inline int mk_arch_park_setup(void)
 static inline int mk_arch_park_regions(u64 *pairs, int max)
 {
 	return 0;
+}
+#endif
+
+/*
+ * With MULTIKERNEL_FW_PARK: architectures whose firmware holds parked
+ * CPUs (PSCI, SBI HSM) and whose kernels boot from a device tree. What
+ * their boot, halt and memory setup paths call, and what builds an
+ * instance's boot tree.
+ *
+ * A pool CPU is one firmware reports off or stopped: it executes nothing,
+ * and the call that starts it is the boot trampoline.
+ */
+
+#ifdef CONFIG_MULTIKERNEL_FW_PARK
+/* The boot tree is the manifest when another kernel wrote it */
+void mk_spawn_accept_boot_tree(phys_addr_t dt_phys);
+
+/* Machine RAM this kernel may be handed later, before memory is laid out */
+void mk_register_ram(phys_addr_t start, u64 size);
+
+/* Where the linear map starts: @dram_start, or lower for RAM registered to come */
+phys_addr_t mk_linear_map_start(phys_addr_t dram_start);
+
+/*
+ * A reset or power off through firmware acts on the whole machine, so a
+ * spawn that reached it would take the host down with it. Every way down
+ * calls this first, and in a spawn it does not return. A spawn that fenced
+ * its host is the machine and goes down as one.
+ */
+static inline void mk_spawn_machine_halt(void)
+{
+	if (mk_spawned() && !mk_host_fenced())
+		mk_halt_to_pool();
+}
+
+/*
+ * A stock kernel leaves a stopped CPU in a WFI loop inside its image. A
+ * spawn's image is about to be overwritten, and a host's CPUs are what a
+ * backup kernel takes over once it has fenced the host, so in a
+ * multikernel the CPU goes back to firmware, which hands out only CPUs it
+ * holds. A kernel outside any multikernel returns to the stock loop.
+ */
+static inline void mk_stop_this_cpu(void)
+{
+	if (mk_self)
+		mk_arch_enter_pool_state(NULL);
+}
+
+/*
+ * Helpers that add to a boot tree return libfdt error codes only, which
+ * share their values with errnos and must not be mixed with them.
+ */
+int mk_dtb_set_reg(void *fdt, int node, const u64 *pairs, int nr);
+
+int mk_build_boot_dtb(struct kimage *image, struct mk_instance *instance,
+		      unsigned long dtb_mem, const void *loader_fdt,
+		      int (*arch_nodes)(void *fdt, struct mk_instance *instance));
+#else
+static inline void mk_spawn_accept_boot_tree(phys_addr_t dt_phys)
+{
+}
+
+static inline void mk_register_ram(phys_addr_t start, u64 size)
+{
+}
+
+static inline phys_addr_t mk_linear_map_start(phys_addr_t dram_start)
+{
+	return dram_start;
+}
+
+static inline void mk_spawn_machine_halt(void)
+{
+}
+
+static inline void mk_stop_this_cpu(void)
+{
 }
 #endif
 
