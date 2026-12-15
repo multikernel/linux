@@ -428,12 +428,12 @@ config MKTTY
 	bool "Multikernel TTY driver"
 	depends on MULTIKERNEL
 	help
-	  TTY driver for multikernel console communication using IPI.
+	  Console and terminal of a multikernel spawn, carried to the host
+	  over multikernel messages.
 
-	  Host kernel: /dev/mkttyX where X is spawn instance ID (1, 2, 3...)
-	  Spawn kernel: /dev/mktty0 as main console
-
-	  Boot spawn with: console=mktty0
+	  A spawn gets /dev/mktty0, which is also its console when booted
+	  with console=mktty0. The host gets /dev/mktty: open it, write the
+	  ID of a spawn instance, then read its output and write its input.
 
 endif # TTY
 
