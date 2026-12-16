@@ -68,7 +68,26 @@ static inline void mk_fault_publish(void) { }
 int mk_hotplug_init(void);
 void mk_hotplug_cleanup(void);
 
+/* A page allocator over one physically contiguous range */
+static inline struct gen_pool *mk_range_pool_create(phys_addr_t start,
+						    size_t size, int node)
+{
+	struct gen_pool *pool = gen_pool_create(PAGE_SHIFT, node);
+
+	if (pool && gen_pool_add(pool, start, size, node)) {
+		gen_pool_destroy(pool);
+		return NULL;
+	}
+	return pool;
+}
+
+static inline bool mk_range_pool_unused(struct gen_pool *pool)
+{
+	return gen_pool_avail(pool) == gen_pool_size(pool);
+}
+
 /* pool.c */
+int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size);
 bool mk_pool_active(void);
 void mk_pool_activate(void);
 bool mk_pool_cpu_is_free(mk_phys_cpu_t cpu_id);

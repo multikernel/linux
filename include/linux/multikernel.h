@@ -434,7 +434,7 @@ void mk_pool_mem_zfree(phys_addr_t phys, size_t size);
 phys_addr_t mk_pool_mem_alloc(size_t size, int node);
 void mk_pool_mem_free(phys_addr_t addr, size_t size);
 struct resource *mk_pool_chunk_resource(phys_addr_t addr);
-int mk_pool_for_each_chunk(int (*fn)(struct mk_chunk *, void *), void *data);
+int mk_pool_walk_chunks(int (*fn)(struct mk_chunk *, void *), void *data);
 
 
 /**

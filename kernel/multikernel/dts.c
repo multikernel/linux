@@ -1029,7 +1029,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		return ret;
 
 	if (pool) {
-		ret = mk_pool_for_each_chunk(mk_dt_emit_pool_chunk, fdt);
+		ret = mk_pool_walk_chunks(mk_dt_emit_pool_chunk, fdt);
 		if (ret)
 			return ret;
 	}
