@@ -529,92 +529,6 @@ int mk_instance_remove_memory_region(struct mk_instance *instance,
 	return ret;
 }
 
-/*
- * Pool chunks are hot-removed from this kernel: their pages, struct
- * pages and direct mapping all go, so no stray pointer here can reach
- * memory another kernel runs on. Zones are tried in the page allocator's
- * fallback order, which leaves the low zones that devices with narrow DMA
- * masks depend on for last, and each is scanned from the top down (higher
- * addresses are less likely to hold pinned kernel allocations).
- */
-static int mk_take_from_zone(struct zone *zone, u64 size, phys_addr_t *start)
-{
-	const unsigned long step = PHYS_PFN(MHP_SUBSECTIONS_ALIGN);
-	unsigned long nr_pages = PHYS_PFN(size);
-	unsigned long first = ALIGN(zone->zone_start_pfn, step);
-	unsigned long candidate;
-
-	if (!populated_zone(zone) || zone_end_pfn(zone) < first + nr_pages)
-		return -ENOMEM;
-
-	candidate = ALIGN_DOWN(zone_end_pfn(zone) - nr_pages, step);
-	for (;;) {
-		if (!offline_and_remove_subsections(PFN_PHYS(candidate), size)) {
-			*start = PFN_PHYS(candidate);
-			return 0;
-		}
-		if (candidate < first + step)
-			return -ENOMEM;
-		candidate -= step;
-		cond_resched();
-	}
-}
-
-static int mk_take_memory(u64 size, int node, phys_addr_t *start, int *nid,
-			  bool *movable)
-{
-	struct zonelist *zonelist;
-	struct zoneref *z;
-	struct zone *zone;
-
-	if (node == NUMA_NO_NODE)
-		zonelist = node_zonelist(numa_mem_id(), GFP_KERNEL);
-	else
-		zonelist = node_zonelist(node, __GFP_THISNODE);
-
-	for_each_zone_zonelist(zone, z, zonelist, ZONE_MOVABLE) {
-		if (mk_take_from_zone(zone, size, start))
-			continue;
-		*nid = zone_to_nid(zone);
-		*movable = zone_idx(zone) == ZONE_MOVABLE;
-		return 0;
-	}
-	return -ENOMEM;
-}
-
-static DEFINE_MUTEX(mk_chunk_map_lock);
-
-/**
- * mk_chunk_map() - Map part of a chunk back at its direct-map address
- * @start: physical base, page aligned
- * @size: bytes, page aligned
- *
- * A chunk is hot-removed from this kernel, be it one of the pool or the
- * one an architecture parks CPUs in. What this kernel keeps there for
- * itself, the park area and each instance's control block, it reads,
- * writes and executes through __va(), so exactly those pages come back.
- * The lock keeps two mappers from populating the same page table page,
- * and holding the online memory stable keeps memory hotplug out of it.
- */
-int mk_chunk_map(phys_addr_t start, size_t size)
-{
-	int ret;
-
-	guard(mutex)(&mk_chunk_map_lock);
-	get_online_mems();
-	ret = mk_arch_chunk_map(start, size);
-	put_online_mems();
-	return ret;
-}
-
-void mk_chunk_unmap(phys_addr_t start, size_t size)
-{
-	guard(mutex)(&mk_chunk_map_lock);
-	get_online_mems();
-	mk_arch_chunk_unmap(start, size);
-	put_online_mems();
-}
-
 /**
  * mk_pool_mem_zalloc() - Zeroed pool memory for what this kernel shares with a spawn
  * @size: bytes, rounded up to whole pages
@@ -648,17 +562,6 @@ void mk_pool_mem_zfree(phys_addr_t phys, size_t size)
 	mk_pool_mem_free(phys, size);
 }
 
-static void mk_chunk_init(struct mk_chunk *chunk, const char *name,
-			       phys_addr_t start, size_t size, int node)
-{
-	chunk->node = node;
-	chunk->res.name = name;
-	chunk->res.start = start;
-	chunk->res.end = start + size - 1;
-	chunk->res.flags = IORESOURCE_BUSY | IORESOURCE_MEM;
-	chunk->res.desc = IORES_DESC_RESERVED;
-}
-
 /* On failure @chunk is still the caller's; on success it is the pool's. */
 static int mk_pool_chunk_add(struct mk_chunk *chunk)
 {
@@ -684,69 +587,6 @@ static int mk_pool_chunk_unlink(struct mk_chunk *chunk)
 	chunk->pool = NULL;
 	list_del(&chunk->list);
 	return 0;
-}
-
-/**
- * mk_chunk_take() - Take a contiguous chunk of memory out of this kernel
- * @size: bytes, page aligned; rounded up to MHP_SUBSECTIONS_ALIGN
- * @node: NUMA node to take it from, or NUMA_NO_NODE for any node
- * @name: what /proc/iomem calls it
- *
- * The chunk is hot-removed, so that no stray pointer of this kernel reaches
- * memory another kernel runs on, until mk_chunk_return() adds it again.
- * It is the caller's: only mk_pool_mem_grow() puts one into the pool.
- *
- * Return: the chunk, or an ERR_PTR().
- */
-struct mk_chunk *mk_chunk_take(size_t size, int node, const char *name)
-{
-	struct mk_chunk *chunk;
-	phys_addr_t start;
-	int nid, ret;
-
-	if (!size || !PAGE_ALIGNED(size))
-		return ERR_PTR(-EINVAL);
-	if (node != NUMA_NO_NODE && (node < 0 || node >= MAX_NUMNODES ||
-				     !node_online(node)))
-		return ERR_PTR(-EINVAL);
-
-	chunk = kzalloc_obj(*chunk, GFP_KERNEL);
-	if (!chunk)
-		return ERR_PTR(-ENOMEM);
-
-	size = ALIGN(size, MHP_SUBSECTIONS_ALIGN);
-	ret = mk_take_memory(size, node, &start, &nid, &chunk->movable);
-	if (ret) {
-		kfree(chunk);
-		return ERR_PTR(ret);
-	}
-
-	mk_chunk_init(chunk, name, start, size, nid);
-	if (insert_resource(&iomem_resource, &chunk->res))
-		pr_warn("chunk %pa not registered in /proc/iomem\n",
-			&chunk->res.start);
-	return chunk;
-}
-
-/**
- * mk_chunk_return() - Give a chunk back to this kernel
- * @chunk: what mk_chunk_take() returned, freed here
- */
-void mk_chunk_return(struct mk_chunk *chunk)
-{
-	int online_type = chunk->movable ? MMOP_ONLINE_MOVABLE : MMOP_ONLINE_KERNEL;
-	int ret;
-
-	if (chunk->res.parent)
-		remove_resource(&chunk->res);
-
-	ret = add_and_online_subsections(chunk->node, chunk->res.start,
-					 resource_size(&chunk->res),
-					 online_type, "System RAM");
-	if (ret)
-		pr_err("%pa-%pa could not be given back to the kernel: %d\n",
-		       &chunk->res.start, &chunk->res.end, ret);
-	kfree(chunk);
 }
 
 /**
@@ -806,19 +646,13 @@ int mk_pool_mem_claim(phys_addr_t start, size_t size, int node)
 	if (node < 0 || node >= MAX_NUMNODES || !node_online(node))
 		return -EINVAL;
 
-	chunk = kzalloc_obj(*chunk, GFP_KERNEL);
-	if (!chunk)
-		return -ENOMEM;
-	mk_chunk_init(chunk, MK_POOL_CHUNK_NAME, start, size, node);
-	chunk->claimed = true;
-	ret = request_resource(&iomem_resource, &chunk->res) ? -EBUSY : 0;
-	if (!ret) {
-		ret = mk_pool_chunk_add(chunk);
-		if (ret)
-			release_resource(&chunk->res);
-	}
+	chunk = mk_chunk_claim(start, size, node, MK_POOL_CHUNK_NAME);
+	if (IS_ERR(chunk))
+		return PTR_ERR(chunk);
+
+	ret = mk_pool_chunk_add(chunk);
 	if (ret)
-		kfree(chunk);
+		mk_chunk_drop(chunk);
 	return ret;
 }
 
@@ -885,12 +719,10 @@ int mk_pool_mem_undo(void)
 
 	list_for_each_entry_safe(chunk, tmp, &gone, list) {
 		list_del(&chunk->list);
-		if (chunk->claimed) {
-			release_resource(&chunk->res);
-			kfree(chunk);
-		} else {
+		if (chunk->claimed)
+			mk_chunk_drop(chunk);
+		else
 			mk_chunk_return(chunk);
-		}
 	}
 	return ret;
 }
