@@ -954,7 +954,7 @@ int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id)
 	int ret;
 
 	if (instance_id == mk_self->id)
-		return mk_baseline_applied() ? mk_pool_cpu_add(cpu_id) :
+		return !mk_pool_empty() ? mk_pool_cpu_add(cpu_id) :
 					  mk_do_cpu_remove(cpu_id, NULL);
 
 	instance = mk_instance_find(instance_id);
@@ -1056,7 +1056,7 @@ int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 fl
 	int ret;
 
 	if (instance_id == mk_self->id) {
-		if (mk_baseline_applied())
+		if (!mk_pool_empty())
 			return mk_pool_cpu_remove(cpu_id, numa_node, flags);
 		return mk_do_cpu_add(cpu_id, numa_node, flags, NULL);
 	}
@@ -1211,7 +1211,7 @@ static int mk_self_device_add(u16 domain, u8 bus, u8 devfn,
 {
 	int ret;
 
-	if (mk_baseline_applied())
+	if (!mk_pool_empty())
 		return mk_pool_device_remove(domain, bus, devfn, driver_override,
 					     flags);
 
@@ -1386,7 +1386,7 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
 	int ret;
 
 	if (instance_id == mk_self->id) {
-		if (mk_baseline_applied())
+		if (!mk_pool_empty())
 			return mk_pool_device_add(domain, bus, devfn, NULL);
 		return mk_do_device_remove(domain, bus, devfn);
 	}

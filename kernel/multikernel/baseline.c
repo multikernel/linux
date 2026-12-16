@@ -26,17 +26,6 @@
 
 #define MK_BASELINE_MAX_MEM_REQS MAX_NUMNODES
 
-/*
- * This kernel manages a pool. It still does when overlays have emptied
- * the pool, so what the pool holds cannot say so.
- */
-static bool mk_baseline_done;
-
-bool mk_baseline_applied(void)
-{
-	return READ_ONCE(mk_baseline_done);
-}
-
 /* What a baseline asks for, parsed and checked before any of it is moved */
 struct mk_baseline {
 	struct mk_resources res;	/* CPUs and devices; no memory here */
@@ -428,27 +417,22 @@ static int mk_baseline_parse(const void *fdt, int resources_node,
 
 /*
  * Give back what a baseline that failed has moved, so that another can
- * be tried. If some of it does not come back, this kernel has a pool
- * after all, and an overlay has to sort it out.
+ * be tried. What does not come back stays in the pool, which this kernel
+ * then has after all, and an overlay has to sort it out.
  */
 static void mk_baseline_undo(const struct mk_cpu_set *requested)
 {
 	mk_phys_cpu_t cpu_id;
-	bool undone = true;
 	unsigned int i;
 
 	mk_cpu_set_for_each(i, cpu_id, requested) {
-		if (mk_cpus_held(&mk_pool, cpu_id) &&
-		    mk_pool_cpu_remove(cpu_id, NUMA_NO_NODE, 0))
-			undone = false;
+		if (mk_cpus_held(&mk_pool, cpu_id))
+			mk_pool_cpu_remove(cpu_id, NUMA_NO_NODE, 0);
 	}
-	if (mk_pool_mem_undo())
-		undone = false;
+	mk_pool_mem_undo();
 
-	if (!undone) {
+	if (!mk_pool_empty())
 		pr_err("Baseline: not everything it moved came back, the rest stays in the pool\n");
-		WRITE_ONCE(mk_baseline_done, true);
-	}
 }
 
 /*
@@ -479,7 +463,6 @@ static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 	mk_baseline_initialize_devices(&baseline->res.pci_devices);
 	/* They are not bound to anything here, so listing them is all it takes */
 	mk_platform_move(&baseline->res, &mk_pool, NULL);
-	WRITE_ONCE(mk_baseline_done, true);
 	return 0;
 }
 
@@ -495,8 +478,8 @@ int mk_baseline_apply(const void *fdt)
 		return -EINVAL;
 	}
 
-	if (mk_baseline_applied()) {
-		pr_err("Baseline already applied; change the pool with an overlay targeting /resources\n");
+	if (!mk_pool_empty()) {
+		pr_err("This kernel has a pool; change it with an overlay targeting /resources\n");
 		return -EBUSY;
 	}
 

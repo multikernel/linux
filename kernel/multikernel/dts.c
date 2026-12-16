@@ -969,7 +969,7 @@ static int mk_dt_emit_bridges(const struct mk_resources *res, void *fdt)
 int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		    int (*chosen)(void *fdt, void *data), void *data)
 {
-	bool pool = instance == mk_self && mk_baseline_applied();
+	bool pool = instance == mk_self && !mk_pool_empty();
 	struct mk_resources *res = pool ? &mk_pool : &instance->res;
 	int ret;
 

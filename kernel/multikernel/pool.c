@@ -7,8 +7,7 @@
  * becomes a parent, which is what allows spawn kernels to spawn in turn.
  *
  * The pool's memory is a list of chunks taken out of this kernel, each
- * with an allocator of its own. It is empty until a baseline or an overlay
- * grows it, and needs no role: nothing can be allocated from no memory.
+ * with an allocator of its own.
  */
 
 #define pr_fmt(fmt) "multikernel: " fmt
@@ -29,6 +28,20 @@
 
 /* Free to assign: its CPUs are parked, and its memory is a list of chunks */
 struct mk_resources mk_pool = MK_RESOURCES_INIT(mk_pool);
+
+/*
+ * A kernel whose pool holds something manages a pool, and one whose pool
+ * is empty does not: there is no other record of the role. An empty pool
+ * takes a baseline, and only a baseline.
+ */
+bool mk_pool_empty(void)
+{
+	guard(mutex)(&mk_resources_lock);
+	return mk_cpu_set_empty(&mk_pool.cpus) &&
+	       list_empty(&mk_pool.pci_devices) &&
+	       list_empty(&mk_pool.platform_devices) &&
+	       list_empty(&mk_pool.memory);
+}
 
 static struct mk_chunk *mk_pool_chunk_find(phys_addr_t addr)
 {
