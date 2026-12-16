@@ -31,24 +31,12 @@
 
 #define MK_POOL_CHUNK_NAME	"Multikernel Memory Pool"
 
-/*
- * The lock makes each change of what is free atomic, and a reader's copy
- * consistent. It does not order the moves themselves: offlining a CPU or
- * asking a running instance to take one takes far longer than this lock
- * may be held, and those are serialised by mk_overlay_mutex.
- */
+/* Free to assign: its CPUs are parked, and its memory is a list of chunks */
 static struct {
 	bool baseline_applied;		/* Stays set when the pool empties */
-	struct mk_cpu_set cpus;		/* Parked, owned by nobody */
-	struct list_head pci_devices;	/* struct mk_pci_device */
-	struct list_head platform_devices; /* struct mk_platform_device */
-	struct list_head chunks;	/* struct mk_chunk: the memory */
-	struct mutex lock;
+	struct mk_resources res;
 } mk_pool = {
-	.chunks = LIST_HEAD_INIT(mk_pool.chunks),
-	.pci_devices = LIST_HEAD_INIT(mk_pool.pci_devices),
-	.platform_devices = LIST_HEAD_INIT(mk_pool.platform_devices),
-	.lock = __MUTEX_INITIALIZER(mk_pool.lock),
+	.res = MK_RESOURCES_INIT(mk_pool.res),
 };
 
 bool mk_baseline_applied(void)
@@ -63,8 +51,8 @@ void mk_baseline_set_applied(void)
 
 bool mk_pool_cpu_is_free(mk_phys_cpu_t cpu_id)
 {
-	guard(mutex)(&mk_pool.lock);
-	return mk_cpu_set_contains(&mk_pool.cpus, cpu_id);
+	guard(mutex)(&mk_resources_lock);
+	return mk_cpu_set_contains(&mk_pool.res.cpus, cpu_id);
 }
 
 /**
@@ -78,20 +66,20 @@ bool mk_pool_cpu_is_free(mk_phys_cpu_t cpu_id)
  */
 int mk_pool_cpus_reserve(unsigned int nr)
 {
-	guard(mutex)(&mk_pool.lock);
-	return mk_cpu_set_reserve(&mk_pool.cpus, nr);
+	guard(mutex)(&mk_resources_lock);
+	return mk_cpu_set_reserve(&mk_pool.res.cpus, nr);
 }
 
 int mk_pool_cpu_insert(mk_phys_cpu_t cpu_id)
 {
-	guard(mutex)(&mk_pool.lock);
-	return mk_cpu_set_add(&mk_pool.cpus, cpu_id);
+	guard(mutex)(&mk_resources_lock);
+	return mk_cpu_set_add(&mk_pool.res.cpus, cpu_id);
 }
 
 void mk_pool_cpu_erase(mk_phys_cpu_t cpu_id)
 {
-	guard(mutex)(&mk_pool.lock);
-	mk_cpu_set_del(&mk_pool.cpus, cpu_id);
+	guard(mutex)(&mk_resources_lock);
+	mk_cpu_set_del(&mk_pool.res.cpus, cpu_id);
 }
 
 /**
@@ -102,13 +90,13 @@ void mk_pool_cpu_erase(mk_phys_cpu_t cpu_id)
  */
 int mk_pool_cpus_snapshot(struct mk_cpu_set *dst)
 {
-	guard(mutex)(&mk_pool.lock);
-	return mk_cpu_set_add_all(dst, &mk_pool.cpus);
+	guard(mutex)(&mk_resources_lock);
+	return mk_cpu_set_add_all(dst, &mk_pool.res.cpus);
 }
 
 static bool mk_pool_cpu_lendable(mk_phys_cpu_t phys_cpu, mk_phys_cpu_t kind)
 {
-	if (!mk_cpu_set_contains(&mk_pool.cpus, phys_cpu)) {
+	if (!mk_cpu_set_contains(&mk_pool.res.cpus, phys_cpu)) {
 		pr_err("CPU %llu not available in the pool\n", phys_cpu);
 		return false;
 	}
@@ -154,7 +142,7 @@ int mk_pool_cpus_lend(struct mk_instance *instance,
 	kind = mk_cpu_set_first(mk_cpu_set_empty(instance->cpus) ?
 				cpus : instance->cpus);
 
-	guard(mutex)(&mk_pool.lock);
+	guard(mutex)(&mk_resources_lock);
 	mk_cpu_set_for_each(i, phys_cpu, cpus)
 		lendable &= mk_pool_cpu_lendable(phys_cpu, kind);
 	if (!lendable)
@@ -165,7 +153,7 @@ int mk_pool_cpus_lend(struct mk_instance *instance,
 		return ret;
 
 	mk_cpu_set_for_each(i, phys_cpu, cpus) {
-		mk_cpu_set_del(&mk_pool.cpus, phys_cpu);
+		mk_cpu_set_del(&mk_pool.res.cpus, phys_cpu);
 		mk_cpu_set_add(instance->cpus, phys_cpu);
 	}
 	return 0;
@@ -204,8 +192,8 @@ int mk_pool_cpus_return(struct mk_instance *instance,
 	if (!owned)
 		return -EINVAL;
 
-	guard(mutex)(&mk_pool.lock);
-	ret = mk_cpu_set_reserve(&mk_pool.cpus, nr);
+	guard(mutex)(&mk_resources_lock);
+	ret = mk_cpu_set_reserve(&mk_pool.res.cpus, nr);
 	if (ret)
 		return ret;
 
@@ -216,7 +204,7 @@ int mk_pool_cpus_return(struct mk_instance *instance,
 	 */
 	for (i = nr; i-- > 0; ) {
 		phys_cpu = cpus->ids[i];
-		mk_cpu_set_add(&mk_pool.cpus, phys_cpu);
+		mk_cpu_set_add(&mk_pool.res.cpus, phys_cpu);
 		mk_cpu_set_del(instance->cpus, phys_cpu);
 	}
 	return 0;
@@ -240,7 +228,7 @@ static struct mk_pci_device *mk_pool_pci_find_req(const struct mk_pci_device *re
 {
 	struct mk_pci_device *dev;
 
-	dev = mk_pci_device_find(&mk_pool.pci_devices, req->domain, req->bus,
+	dev = mk_pci_device_find(&mk_pool.res.pci_devices, req->domain, req->bus,
 				 PCI_DEVFN(req->slot, req->func));
 	if (dev && dev->vendor == req->vendor && dev->device == req->device)
 		return dev;
@@ -252,8 +240,9 @@ bool mk_pool_pci_is_free(u16 domain, u8 bus, u8 devfn)
 	if (mk_manifest_phys())
 		return mk_of_pci_free(domain, bus, devfn);
 
-	guard(mutex)(&mk_pool.lock);
-	return mk_pci_device_find(&mk_pool.pci_devices, domain, bus, devfn) != NULL;
+	guard(mutex)(&mk_resources_lock);
+	return mk_pci_device_find(&mk_pool.res.pci_devices, domain, bus,
+				  devfn) != NULL;
 }
 
 /**
@@ -273,8 +262,8 @@ void mk_pool_pci_label(u16 domain, u8 bus, u8 devfn, char *label, size_t size)
 		return;
 	}
 
-	guard(mutex)(&mk_pool.lock);
-	dev = mk_pci_device_find(&mk_pool.pci_devices, domain, bus, devfn);
+	guard(mutex)(&mk_resources_lock);
+	dev = mk_pci_device_find(&mk_pool.res.pci_devices, domain, bus, devfn);
 	if (dev && dev->label[0])
 		strscpy(label, dev->label, size);
 }
@@ -317,8 +306,8 @@ int mk_pool_pci_insert(u16 domain, u8 bus, u8 devfn, const char *label)
 		strscpy(dev->label, label, sizeof(dev->label));
 	pci_dev_put(pdev);
 
-	guard(mutex)(&mk_pool.lock);
-	list_add_tail(&dev->list, &mk_pool.pci_devices);
+	guard(mutex)(&mk_resources_lock);
+	list_add_tail(&dev->list, &mk_pool.res.pci_devices);
 	return 0;
 }
 
@@ -334,8 +323,8 @@ int mk_pool_pci_erase(u16 domain, u8 bus, u8 devfn)
 {
 	struct mk_pci_device *dev;
 
-	guard(mutex)(&mk_pool.lock);
-	dev = mk_pci_device_find(&mk_pool.pci_devices, domain, bus, devfn);
+	guard(mutex)(&mk_resources_lock);
+	dev = mk_pci_device_find(&mk_pool.res.pci_devices, domain, bus, devfn);
 	if (!dev)
 		return -ENOENT;
 
@@ -389,7 +378,7 @@ int mk_pool_pci_lend(struct mk_instance *instance,
 	if (mk_manifest_phys())
 		return mk_pool_pci_lend_of(instance, requested);
 
-	guard(mutex)(&mk_pool.lock);
+	guard(mutex)(&mk_resources_lock);
 	list_for_each_entry(req, requested, list) {
 		if (!mk_pool_pci_find_req(req)) {
 			pr_err("PCI device %04x:%04x@%04x:%02x:%02x.%x not available in root pool\n",
@@ -432,8 +421,8 @@ int mk_pool_pci_lend_one(struct mk_instance *instance,
 		return ret;
 	}
 
-	guard(mutex)(&mk_pool.lock);
-	dev = mk_pci_device_find(&mk_pool.pci_devices, domain, bus, devfn);
+	guard(mutex)(&mk_resources_lock);
+	dev = mk_pci_device_find(&mk_pool.res.pci_devices, domain, bus, devfn);
 	if (!dev) {
 		pr_err("PCI device %04x:%02x:%02x.%x not found in root pool\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
@@ -455,8 +444,8 @@ static void mk_pool_pci_take_back(struct mk_pci_device *dev)
 		return;
 	}
 
-	guard(mutex)(&mk_pool.lock);
-	list_move_tail(&dev->list, &mk_pool.pci_devices);
+	guard(mutex)(&mk_resources_lock);
+	list_move_tail(&dev->list, &mk_pool.res.pci_devices);
 }
 
 /**
@@ -501,7 +490,7 @@ static struct mk_platform_device *mk_pool_platform_find(const char *name)
 {
 	struct mk_platform_device *dev;
 
-	list_for_each_entry(dev, &mk_pool.platform_devices, list) {
+	list_for_each_entry(dev, &mk_pool.res.platform_devices, list) {
 		if (!strcmp(dev->name, name))
 			return dev;
 	}
@@ -511,8 +500,8 @@ static struct mk_platform_device *mk_pool_platform_find(const char *name)
 /* @dev is the pool's from here on */
 void mk_pool_platform_insert(struct mk_platform_device *dev)
 {
-	guard(mutex)(&mk_pool.lock);
-	list_add_tail(&dev->list, &mk_pool.platform_devices);
+	guard(mutex)(&mk_resources_lock);
+	list_add_tail(&dev->list, &mk_pool.res.platform_devices);
 }
 
 /**
@@ -528,7 +517,7 @@ int mk_pool_platform_lend(struct mk_instance *instance,
 	struct mk_platform_device *req, *dev;
 	bool free = true;
 
-	guard(mutex)(&mk_pool.lock);
+	guard(mutex)(&mk_resources_lock);
 	list_for_each_entry(req, requested, list) {
 		if (!mk_pool_platform_find(req->name)) {
 			pr_err("Platform device '%s' not available in root pool\n",
@@ -553,27 +542,16 @@ int mk_pool_platform_lend(struct mk_instance *instance,
  */
 void mk_pool_platform_return(struct mk_instance *instance)
 {
-	guard(mutex)(&mk_pool.lock);
+	guard(mutex)(&mk_resources_lock);
 	list_splice_tail_init(&instance->platform_devices,
-			      &mk_pool.platform_devices);
+			      &mk_pool.res.platform_devices);
 }
 
 /* Forget the devices listed as free; where they are bound is not changed */
 void mk_pool_devices_clear(void)
 {
-	struct mk_platform_device *plat_dev, *plat_tmp;
-	struct mk_pci_device *pci_dev, *pci_tmp;
-
-	guard(mutex)(&mk_pool.lock);
-	list_for_each_entry_safe(pci_dev, pci_tmp, &mk_pool.pci_devices, list) {
-		list_del(&pci_dev->list);
-		kfree(pci_dev);
-	}
-	list_for_each_entry_safe(plat_dev, plat_tmp, &mk_pool.platform_devices,
-				 list) {
-		list_del(&plat_dev->list);
-		kfree(plat_dev);
-	}
+	guard(mutex)(&mk_resources_lock);
+	mk_resources_free_devices(&mk_pool.res);
 }
 
 /**
@@ -590,16 +568,16 @@ int mk_pool_read_devices(int (*fn)(const struct list_head *pci_devices,
 				   const struct list_head *platform_devices,
 				   void *data), void *data)
 {
-	guard(mutex)(&mk_pool.lock);
-	return fn(&mk_pool.pci_devices, &mk_pool.platform_devices, data);
+	guard(mutex)(&mk_resources_lock);
+	return fn(&mk_pool.res.pci_devices, &mk_pool.res.platform_devices, data);
 }
 
 static struct mk_chunk *mk_pool_chunk_find(phys_addr_t addr)
 {
 	struct mk_range *range;
 
-	lockdep_assert_held(&mk_pool.lock);
-	range = mk_range_find(&mk_pool.chunks, addr);
+	lockdep_assert_held(&mk_resources_lock);
+	range = mk_range_find(&mk_pool.res.memory, addr);
 	return range ? container_of(range, struct mk_chunk, range) : NULL;
 }
 
@@ -618,8 +596,8 @@ phys_addr_t mk_pool_mem_alloc(size_t size, int node)
 	if (node != NUMA_NO_NODE && (node < 0 || node >= MAX_NUMNODES))
 		return 0;
 
-	guard(mutex)(&mk_pool.lock);
-	list_for_each_entry(chunk, &mk_pool.chunks, range.list) {
+	guard(mutex)(&mk_resources_lock);
+	list_for_each_entry(chunk, &mk_pool.res.memory, range.list) {
 		if (node != NUMA_NO_NODE && chunk->node != node)
 			continue;
 		addr = gen_pool_alloc(chunk->range.alloc, size);
@@ -653,7 +631,7 @@ int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size)
 	if (!size || !PAGE_ALIGNED(addr) || !PAGE_ALIGNED(size))
 		return -EINVAL;
 
-	guard(mutex)(&mk_pool.lock);
+	guard(mutex)(&mk_resources_lock);
 	chunk = mk_pool_chunk_find(addr);
 	if (!chunk || gen_pool_alloc_algo(chunk->range.alloc, size, mk_pool_algo_at,
 					  &start) != start)
@@ -673,7 +651,7 @@ void mk_pool_mem_free(phys_addr_t addr, size_t size)
 	if (!addr)
 		return;
 
-	guard(mutex)(&mk_pool.lock);
+	guard(mutex)(&mk_resources_lock);
 	chunk = mk_pool_chunk_find(addr);
 	if (chunk && gen_pool_has_addr(chunk->range.alloc, addr, size))
 		gen_pool_free(chunk->range.alloc, addr, size);
@@ -693,7 +671,7 @@ struct resource *mk_pool_chunk_resource(phys_addr_t addr)
 {
 	struct mk_chunk *chunk;
 
-	guard(mutex)(&mk_pool.lock);
+	guard(mutex)(&mk_resources_lock);
 	chunk = mk_pool_chunk_find(addr);
 	return chunk ? &chunk->range.res : NULL;
 }
@@ -703,7 +681,7 @@ struct resource *mk_pool_chunk_resource(phys_addr_t addr)
  * @fn: callback, stops the walk when it returns non-zero
  * @data: opaque argument passed to @fn
  *
- * @fn runs under the pool mutex, so it must not allocate from the pool.
+ * @fn runs under mk_resources_lock, so it must not allocate from the pool.
  *
  * Return: 0 or the first non-zero callback return value.
  */
@@ -712,8 +690,8 @@ int mk_pool_walk_chunks(int (*fn)(struct mk_chunk *, void *), void *data)
 	struct mk_chunk *chunk;
 	int ret;
 
-	guard(mutex)(&mk_pool.lock);
-	list_for_each_entry(chunk, &mk_pool.chunks, range.list) {
+	guard(mutex)(&mk_resources_lock);
+	list_for_each_entry(chunk, &mk_pool.res.memory, range.list) {
 		ret = fn(chunk, data);
 		if (ret)
 			return ret;
@@ -762,8 +740,8 @@ static int mk_pool_chunk_add(struct mk_chunk *chunk)
 	if (ret)
 		return ret;
 
-	guard(mutex)(&mk_pool.lock);
-	list_add_tail(&chunk->range.list, &mk_pool.chunks);
+	guard(mutex)(&mk_resources_lock);
+	list_add_tail(&chunk->range.list, &mk_pool.res.memory);
 	return 0;
 }
 
@@ -772,7 +750,7 @@ static int mk_pool_chunk_unlink(struct mk_chunk *chunk)
 {
 	int ret;
 
-	lockdep_assert_held(&mk_pool.lock);
+	lockdep_assert_held(&mk_resources_lock);
 	ret = mk_range_close(&chunk->range);
 	if (!ret)
 		list_del(&chunk->range.list);
@@ -852,7 +830,7 @@ static struct mk_chunk *mk_pool_chunk_del(phys_addr_t start, size_t size)
 	struct mk_chunk *chunk;
 	int ret;
 
-	guard(mutex)(&mk_pool.lock);
+	guard(mutex)(&mk_resources_lock);
 	chunk = mk_pool_chunk_find(start);
 	if (!chunk || chunk->range.res.start != start ||
 	    resource_size(&chunk->range.res) != size)
@@ -898,8 +876,8 @@ int mk_pool_mem_undo(void)
 	LIST_HEAD(gone);
 	int ret = 0;
 
-	scoped_guard(mutex, &mk_pool.lock) {
-		list_for_each_entry_safe(chunk, tmp, &mk_pool.chunks, range.list) {
+	scoped_guard(mutex, &mk_resources_lock) {
+		list_for_each_entry_safe(chunk, tmp, &mk_pool.res.memory, range.list) {
 			if (mk_pool_chunk_unlink(chunk))
 				ret = -EBUSY;
 			else

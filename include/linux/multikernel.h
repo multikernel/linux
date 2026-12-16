@@ -423,6 +423,22 @@ struct mk_chunk {
 	bool claimed;
 };
 
+/**
+ * struct mk_resources - what one holder has
+ * @cpus: physical CPU IDs
+ * @pci_devices: struct mk_pci_device
+ * @platform_devices: struct mk_platform_device
+ * @memory: struct mk_range
+ *
+ * The holders are the pool, each instance, and this kernel itself.
+ */
+struct mk_resources {
+	struct mk_cpu_set cpus;
+	struct list_head pci_devices;
+	struct list_head platform_devices;
+	struct list_head memory;
+};
+
 /*
  * The park world's one lock: every CPU start and park confirmation.
  * Spawn, hotplug repark and parked-confirmation run from different

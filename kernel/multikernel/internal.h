@@ -108,6 +108,18 @@ static inline struct mk_range *mk_range_find(const struct list_head *ranges,
 	return NULL;
 }
 
+/* resources.c */
+extern struct mutex mk_resources_lock;
+void mk_resources_init(struct mk_resources *res);
+void mk_resources_free_devices(struct mk_resources *res);
+void mk_resources_free(struct mk_resources *res);
+
+#define MK_RESOURCES_INIT(name) {					\
+	.pci_devices = LIST_HEAD_INIT((name).pci_devices),		\
+	.platform_devices = LIST_HEAD_INIT((name).platform_devices),	\
+	.memory = LIST_HEAD_INIT((name).memory),			\
+}
+
 /* pool.c */
 int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size);
 bool mk_baseline_applied(void);
