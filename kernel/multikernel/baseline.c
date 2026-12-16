@@ -503,8 +503,6 @@ static int mk_baseline_create_pool(void)
 		kfree(pool);
 		return -ENOMEM;
 	}
-	INIT_LIST_HEAD(&pool->chunks);
-	mutex_init(&pool->mem_lock);
 	mk_pool = pool;
 	return 0;
 }

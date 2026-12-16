@@ -407,15 +407,12 @@ struct mk_chunk {
 
 /*
  * The resource pool a kernel manages: what it can assign to child
- * instances. Holds the assignable CPUs and the donated memory. Managing
- * a pool is a role, not an identity: any kernel given a baseline becomes
- * a parent, which is what allows spawn kernels to spawn in turn.
+ * instances. Holds the assignable CPUs; the donated memory is mem.c's.
+ * Managing a pool is a role, not an identity: any kernel given a baseline
+ * becomes a parent, which is what allows spawn kernels to spawn in turn.
  */
 struct mk_pool {
 	struct mk_cpu_set *cpus;	/* Parked CPUs free to assign */
-	struct list_head chunks;	/* Donated memory (struct mk_chunk) */
-	struct gen_pool *node_pools[MAX_NUMNODES];
-	struct mutex mem_lock;		/* Protects chunks and node_pools */
 };
 
 /* The pool this kernel manages; NULL until a baseline creates it */

@@ -25,11 +25,21 @@
 
 #define MK_POOL_CHUNK_NAME	"Multikernel Memory Pool"
 
+/* The pool's memory: empty until a baseline or an overlay grows it */
+static struct {
+	struct list_head chunks;	/* struct mk_chunk */
+	struct gen_pool *node_pools[MAX_NUMNODES];
+	struct mutex lock;		/* chunks and node_pools */
+} mk_mem = {
+	.chunks = LIST_HEAD_INIT(mk_mem.chunks),
+	.lock = __MUTEX_INITIALIZER(mk_mem.lock),
+};
+
 static struct gen_pool *mk_node_pool_get(int node)
 {
-	if (!mk_pool->node_pools[node])
-		mk_pool->node_pools[node] = gen_pool_create(PAGE_SHIFT, node);
-	return mk_pool->node_pools[node];
+	if (!mk_mem.node_pools[node])
+		mk_mem.node_pools[node] = gen_pool_create(PAGE_SHIFT, node);
+	return mk_mem.node_pools[node];
 }
 
 /**
@@ -46,20 +56,17 @@ phys_addr_t mk_pool_mem_alloc(size_t size, int node)
 
 	if (node != NUMA_NO_NODE && (node < 0 || node >= MAX_NUMNODES))
 		return 0;
-	if (!mk_pool)
-		return 0;
-
-	guard(mutex)(&mk_pool->mem_lock);
+	guard(mutex)(&mk_mem.lock);
 	if (node != NUMA_NO_NODE) {
-		if (!mk_pool->node_pools[node])
+		if (!mk_mem.node_pools[node])
 			return 0;
-		return gen_pool_alloc(mk_pool->node_pools[node], size);
+		return gen_pool_alloc(mk_mem.node_pools[node], size);
 	}
 
 	for_each_online_node(nid) {
-		if (!mk_pool->node_pools[nid])
+		if (!mk_mem.node_pools[nid])
 			continue;
-		addr = gen_pool_alloc(mk_pool->node_pools[nid], size);
+		addr = gen_pool_alloc(mk_mem.node_pools[nid], size);
 		if (addr)
 			return addr;
 	}
@@ -87,14 +94,12 @@ static int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size)
 	unsigned long start = addr;
 	int nid;
 
-	if (!mk_pool)
-		return -ENODEV;
 	if (!size || !PAGE_ALIGNED(addr) || !PAGE_ALIGNED(size))
 		return -EINVAL;
 
-	guard(mutex)(&mk_pool->mem_lock);
+	guard(mutex)(&mk_mem.lock);
 	for_each_online_node(nid) {
-		struct gen_pool *pool = mk_pool->node_pools[nid];
+		struct gen_pool *pool = mk_mem.node_pools[nid];
 
 		if (pool && gen_pool_alloc_algo(pool, size, mk_pool_algo_at,
 						&start) == start)
@@ -112,12 +117,12 @@ void mk_pool_mem_free(phys_addr_t addr, size_t size)
 {
 	int nid;
 
-	if (!addr || !mk_pool)
+	if (!addr)
 		return;
 
-	guard(mutex)(&mk_pool->mem_lock);
+	guard(mutex)(&mk_mem.lock);
 	for_each_online_node(nid) {
-		struct gen_pool *pool = mk_pool->node_pools[nid];
+		struct gen_pool *pool = mk_mem.node_pools[nid];
 
 		if (pool && gen_pool_has_addr(pool, addr, size)) {
 			gen_pool_free(pool, addr, size);
@@ -130,8 +135,8 @@ static struct mk_chunk *mk_pool_chunk_find(phys_addr_t addr)
 {
 	struct mk_chunk *chunk;
 
-	lockdep_assert_held(&mk_pool->mem_lock);
-	list_for_each_entry(chunk, &mk_pool->chunks, list)
+	lockdep_assert_held(&mk_mem.lock);
+	list_for_each_entry(chunk, &mk_mem.chunks, list)
 		if (addr >= chunk->res.start && addr <= chunk->res.end)
 			return chunk;
 	return NULL;
@@ -151,21 +156,15 @@ struct resource *mk_pool_chunk_resource(phys_addr_t addr)
 {
 	struct mk_chunk *chunk;
 
-	if (!mk_pool)
-		return NULL;
-
-	guard(mutex)(&mk_pool->mem_lock);
+	guard(mutex)(&mk_mem.lock);
 	chunk = mk_pool_chunk_find(addr);
 	return chunk ? &chunk->res : NULL;
 }
 
 bool mk_pool_mem_empty(void)
 {
-	if (!mk_pool)
-		return true;
-
-	guard(mutex)(&mk_pool->mem_lock);
-	return list_empty(&mk_pool->chunks);
+	guard(mutex)(&mk_mem.lock);
+	return list_empty(&mk_mem.chunks);
 }
 
 /**
@@ -182,11 +181,8 @@ int mk_pool_for_each_chunk(int (*fn)(struct mk_chunk *, void *), void *data)
 	struct mk_chunk *chunk;
 	int ret;
 
-	if (!mk_pool)
-		return 0;
-
-	guard(mutex)(&mk_pool->mem_lock);
-	list_for_each_entry(chunk, &mk_pool->chunks, list) {
+	guard(mutex)(&mk_mem.lock);
+	list_for_each_entry(chunk, &mk_mem.chunks, list) {
 		ret = fn(chunk, data);
 		if (ret)
 			return ret;
@@ -668,14 +664,14 @@ static int mk_pool_chunk_add(struct mk_chunk *chunk)
 	struct gen_pool *pool;
 	int ret;
 
-	guard(mutex)(&mk_pool->mem_lock);
+	guard(mutex)(&mk_mem.lock);
 	pool = mk_node_pool_get(chunk->node);
 	if (!pool)
 		return -ENOMEM;
 	ret = gen_pool_add(pool, chunk->res.start, resource_size(&chunk->res),
 			   chunk->node);
 	if (!ret)
-		list_add_tail(&chunk->list, &mk_pool->chunks);
+		list_add_tail(&chunk->list, &mk_mem.chunks);
 	return ret;
 }
 
@@ -759,9 +755,6 @@ int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base)
 	struct mk_chunk *chunk;
 	int ret;
 
-	if (!mk_pool)
-		return -ENODEV;
-
 	chunk = mk_chunk_take(size, node, MK_POOL_CHUNK_NAME);
 	if (IS_ERR(chunk))
 		return PTR_ERR(chunk);
@@ -797,8 +790,6 @@ int mk_pool_mem_claim(phys_addr_t start, size_t size, int node)
 
 	if (!size || !IS_ALIGNED(start | size, MHP_SUBSECTIONS_ALIGN))
 		return -EINVAL;
-	if (!mk_pool)
-		return -ENODEV;
 	if (node == NUMA_NO_NODE)
 		node = memory_add_physaddr_to_nid(start);
 	if (node < 0 || node >= MAX_NUMNODES || !node_online(node))
@@ -825,13 +816,13 @@ static struct mk_chunk *mk_pool_chunk_del(phys_addr_t start, size_t size)
 	struct mk_chunk *chunk;
 	int ret;
 
-	guard(mutex)(&mk_pool->mem_lock);
+	guard(mutex)(&mk_mem.lock);
 	chunk = mk_pool_chunk_find(start);
 	if (!chunk || chunk->res.start != start ||
 	    resource_size(&chunk->res) != size)
 		return ERR_PTR(-ENOENT);
 
-	ret = gen_pool_remove_chunk(mk_pool->node_pools[chunk->node], start, size);
+	ret = gen_pool_remove_chunk(mk_mem.node_pools[chunk->node], start, size);
 	if (ret)
 		return ERR_PTR(ret);
 
@@ -850,9 +841,6 @@ static struct mk_chunk *mk_pool_chunk_del(phys_addr_t start, size_t size)
 int mk_pool_mem_shrink(phys_addr_t start, size_t size)
 {
 	struct mk_chunk *chunk;
-
-	if (!mk_pool)
-		return -ENOENT;
 
 	chunk = mk_pool_chunk_del(start, size);
 	if (IS_ERR(chunk))
