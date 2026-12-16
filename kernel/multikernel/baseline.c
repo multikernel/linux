@@ -469,17 +469,23 @@ static void mk_baseline_undo(const struct mk_cpu_set *requested)
 	}
 }
 
-/* The CPUs come last: they need somewhere to park */
+/*
+ * The park table comes first. It stays for good, and taken after the
+ * memory it would sit right below the first chunk, where it splits the
+ * zone in two once that chunk is given back. The CPUs come after it:
+ * they need somewhere to park.
+ */
 static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 {
 	int ret;
 
-	ret = mk_baseline_grow_pool(baseline->mem, baseline->nr_mem);
-	if (!ret) {
-		ret = mk_arch_park_setup();
-		if (ret)
-			pr_err("Baseline park setup failed: %d\n", ret);
+	ret = mk_arch_park_setup();
+	if (ret) {
+		pr_err("Baseline park setup failed: %d\n", ret);
+		return ret;
 	}
+
+	ret = mk_baseline_grow_pool(baseline->mem, baseline->nr_mem);
 	if (!ret)
 		ret = mk_baseline_initialize_cpus(baseline->cpus);
 	if (ret) {
