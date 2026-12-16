@@ -155,20 +155,8 @@ static void mk_baseline_free_pci_list(struct list_head *pci_list)
 /* What a baseline that failed part of the way may have left on this kernel */
 static void mk_baseline_clear_resources(void)
 {
-	struct mk_platform_device *plat_dev, *plat_tmp;
-
 	mk_instance_free_memory(mk_self);
-
-	mk_baseline_free_pci_list(&mk_self->pci_devices);
-	mk_self->pci_device_count = 0;
-	mk_self->pci_devices_valid = false;
-
-	list_for_each_entry_safe(plat_dev, plat_tmp, &mk_self->platform_devices, list) {
-		list_del(&plat_dev->list);
-		kfree(plat_dev);
-	}
-	mk_self->platform_device_count = 0;
-	mk_self->platform_devices_valid = false;
+	mk_pool_devices_clear();
 }
 
 static int mk_baseline_validate_cpus(const struct mk_cpu_set *requested)
@@ -265,9 +253,7 @@ static int mk_baseline_parse_platform_device(const void *fdt, int dev_node,
 	device_name = fdt_getprop(fdt, dev_node, "device-name", NULL);
 	strscpy(plat_dev->name, device_name ?: dev_name, sizeof(plat_dev->name));
 
-	list_add_tail(&plat_dev->list, &mk_self->platform_devices);
-	mk_self->platform_device_count++;
-	mk_self->platform_devices_valid = true;
+	mk_pool_platform_insert(plat_dev);
 	return 0;
 }
 

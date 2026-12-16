@@ -788,7 +788,7 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 	int ret;
 
 	/* Already free in the pool */
-	if (mk_root_has_pci_device(domain, bus, devfn))
+	if (mk_pool_pci_is_free(domain, bus, devfn))
 		return 0;
 
 	/* Lent, or kept with nobody: not this kernel's to give */
@@ -805,7 +805,7 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 	if (ret)
 		return ret;
 
-	ret = mk_root_add_pci_device(domain, bus, devfn, label);
+	ret = mk_pool_pci_insert(domain, bus, devfn, label);
 	if (ret && ret != -EEXIST) {
 		/* Untracked, the device would belong to neither side */
 		pr_err("device %04x:%02x:%02x.%x not tracked in pool: %d\n",
@@ -834,7 +834,7 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 {
 	int ret;
 
-	if (!mk_root_has_pci_device(domain, bus, devfn)) {
+	if (!mk_pool_pci_is_free(domain, bus, devfn)) {
 		pr_err("device %04x:%02x:%02x.%x is not free in the pool\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return -EBUSY;
@@ -844,7 +844,7 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 	if (ret)
 		return ret;
 
-	ret = mk_root_del_pci_device(domain, bus, devfn);
+	ret = mk_pool_pci_erase(domain, bus, devfn);
 	if (ret)
 		pr_warn("device %04x:%02x:%02x.%x not dropped from pool: %d\n",
 			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
@@ -1256,7 +1256,7 @@ static int mk_running_device_add(struct mk_instance *instance,
 		strscpy(payload.driver_override, driver_override,
 			sizeof(payload.driver_override));
 	mk_pci_bus_describe(pdev->bus, &payload.bus_desc);
-	mk_root_pci_label(payload.domain, payload.bus, payload.devfn,
+	mk_pool_pci_label(payload.domain, payload.bus, payload.devfn,
 			  payload.label, sizeof(payload.label));
 
 	/* The instance probes the function as soon as it hears of it */
@@ -1275,7 +1275,7 @@ static int mk_running_device_add(struct mk_instance *instance,
 		return ret;
 	}
 
-	ret = mk_instance_add_pci_device(instance, payload.domain, payload.bus,
+	ret = mk_pool_pci_lend_one(instance, payload.domain, payload.bus,
 					 payload.devfn);
 	if (ret < 0)
 		pci_warn(pdev, "added to instance %d but not tracked there: %d\n",
@@ -1310,12 +1310,12 @@ int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 		return -ENODEV;
 
 	if (instance->state != MK_STATE_ACTIVE) {
-		ret = mk_instance_add_pci_device(instance, domain, bus, devfn);
+		ret = mk_pool_pci_lend_one(instance, domain, bus, devfn);
 		goto out;
 	}
 
 	/* Not one kept with an instance that may still be running */
-	if (!mk_root_has_pci_device(domain, bus, devfn)) {
+	if (!mk_pool_pci_is_free(domain, bus, devfn)) {
 		pr_err("Device %04x:%02x:%02x.%x is not free in the pool\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		ret = -EBUSY;
@@ -1366,7 +1366,7 @@ static int mk_running_device_remove(struct mk_instance *instance, u16 domain,
 	if (pdev)
 		mk_lease_fence(instance, pdev);
 
-	ret = mk_instance_remove_pci_device(instance, domain, bus, devfn);
+	ret = mk_pool_pci_return_one(instance, domain, bus, devfn);
 	if (ret < 0)
 		pr_warn("Device %04x:%02x:%02x.%x removed from instance %d but still tracked there: %d\n",
 			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn),
@@ -1404,7 +1404,7 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
 	if (instance->state == MK_STATE_ACTIVE)
 		ret = mk_running_device_remove(instance, domain, bus, devfn);
 	else
-		ret = mk_instance_remove_pci_device(instance, domain, bus, devfn);
+		ret = mk_pool_pci_return_one(instance, domain, bus, devfn);
 
 	mk_instance_put(instance);
 	return ret;

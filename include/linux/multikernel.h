@@ -781,10 +781,6 @@ void mk_instance_abort_memory_removal(struct mk_instance *instance,
 				      phys_addr_t phys_addr, size_t size);
 void mk_instance_finish_memory_removal(struct mk_instance *instance,
 				       phys_addr_t phys_addr, size_t size);
-int mk_instance_add_pci_device(struct mk_instance *instance,
-			       u16 domain, u8 bus, u8 devfn);
-int mk_instance_remove_pci_device(struct mk_instance *instance,
-				  u16 domain, u8 bus, u8 devfn);
 
 void *mk_instance_mem_alloc(struct mk_instance *instance, size_t size, size_t align);
 void mk_instance_mem_free(struct mk_instance *instance, void *virt_addr, size_t size);

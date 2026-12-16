@@ -39,97 +39,10 @@ static void mk_instance_notify_stopped(struct mk_instance *instance)
 	blocking_notifier_call_chain(&mk_stop_notifiers, 0, instance);
 }
 
-static void mk_instance_return_all_cpus(struct mk_instance *instance)
+/* A kernel's own record borrows nothing from the pool */
+static bool mk_instance_borrows(struct mk_instance *instance)
 {
-	if (!instance || mk_cpu_set_empty(instance->cpus))
-		return;
-
-	if (instance == mk_self || instance == host_instance)
-		return;
-
-	mk_pool_cpus_return(instance, instance->cpus);
-}
-
-static void mk_instance_return_pci_devices(struct mk_instance *instance)
-{
-	struct mk_pci_device *pci_dev, *pci_tmp;
-
-	if (!instance || !instance->pci_devices_valid)
-		return;
-
-	if (instance == mk_self || instance == host_instance)
-		return;
-
-	if (!mk_self)
-		goto cleanup;
-
-	/* A spawn's pool is its tree; the device just loses its reserved status */
-	if (mk_manifest_phys()) {
-		list_for_each_entry(pci_dev, &instance->pci_devices, list)
-			mk_of_pci_take_back(pci_dev->domain, pci_dev->bus,
-					    PCI_DEVFN(pci_dev->slot, pci_dev->func));
-		goto cleanup;
-	}
-
-	list_for_each_entry_safe(pci_dev, pci_tmp, &instance->pci_devices, list) {
-		struct mk_pci_device *self_dev;
-
-		self_dev = kzalloc_obj(*self_dev, GFP_KERNEL);
-		if (!self_dev)
-			continue;
-
-		*self_dev = *pci_dev;
-		INIT_LIST_HEAD(&self_dev->list);
-
-		list_add_tail(&self_dev->list, &mk_self->pci_devices);
-		mk_self->pci_device_count++;
-		mk_self->pci_devices_valid = true;
-	}
-
-cleanup:
-	list_for_each_entry_safe(pci_dev, pci_tmp, &instance->pci_devices, list) {
-		list_del(&pci_dev->list);
-		kfree(pci_dev);
-	}
-	instance->pci_device_count = 0;
-	instance->pci_devices_valid = false;
-}
-
-static void mk_instance_return_platform_devices(struct mk_instance *instance)
-{
-	struct mk_platform_device *plat_dev, *plat_tmp;
-
-	if (!instance || !instance->platform_devices_valid)
-		return;
-
-	if (instance == mk_self || instance == host_instance)
-		return;
-
-	if (!mk_self)
-		goto cleanup;
-
-	list_for_each_entry_safe(plat_dev, plat_tmp, &instance->platform_devices, list) {
-		struct mk_platform_device *self_dev;
-
-		self_dev = kzalloc_obj(*self_dev, GFP_KERNEL);
-		if (!self_dev)
-			continue;
-
-		*self_dev = *plat_dev;
-		INIT_LIST_HEAD(&self_dev->list);
-
-		list_add_tail(&self_dev->list, &mk_self->platform_devices);
-		mk_self->platform_device_count++;
-		mk_self->platform_devices_valid = true;
-	}
-
-cleanup:
-	list_for_each_entry_safe(plat_dev, plat_tmp, &instance->platform_devices, list) {
-		list_del(&plat_dev->list);
-		kfree(plat_dev);
-	}
-	instance->platform_device_count = 0;
-	instance->platform_devices_valid = false;
+	return instance != mk_self && instance != host_instance;
 }
 
 /*
@@ -186,12 +99,16 @@ static void mk_instance_free_manifest(struct mk_instance *instance)
 static void mk_instance_release(struct kref *kref)
 {
 	struct mk_instance *instance = container_of(kref, struct mk_instance, refcount);
+	bool borrows = mk_instance_borrows(instance);
 
-	mk_instance_return_all_cpus(instance);
-	mk_instance_return_platform_devices(instance);
+	if (borrows) {
+		mk_pool_cpus_return(instance, instance->cpus);
+		mk_pool_platform_return(instance);
+	}
 	mk_virtio_devices_free(instance);
 	mk_instance_free_memory(instance);
-	mk_instance_return_pci_devices(instance);
+	if (borrows)
+		mk_pool_pci_return(instance);
 	mk_instance_free_manifest(instance);
 	mk_instance_free_ring(instance);
 
@@ -520,95 +437,6 @@ static int mk_instance_reserve_cpus(struct mk_instance *instance,
 	return mk_pool_cpus_lend(instance, config->cpus);
 }
 
-static int mk_instance_transfer_pci_devices(struct mk_instance *instance,
-					     const struct list_head *requested_devices,
-					     int requested_count)
-{
-	struct mk_pci_device *req_dev, *self_dev, *tmp;
-	int not_found = 0;
-	bool found;
-
-	if (requested_count == 0 || list_empty(requested_devices)) {
-		instance->pci_devices_valid = true;
-		return 0;
-	}
-
-	/* A spawn lends out of its tree */
-	if (mk_manifest_phys()) {
-		list_for_each_entry(req_dev, requested_devices, list) {
-			u8 devfn = PCI_DEVFN(req_dev->slot, req_dev->func);
-
-			if (!mk_of_pci_free(req_dev->domain, req_dev->bus, devfn)) {
-				pr_err("PCI device %04x:%02x:%02x.%x is not this kernel's to lend, or a driver has it\n",
-				       req_dev->domain, req_dev->bus, req_dev->slot,
-				       req_dev->func);
-				not_found++;
-			}
-		}
-		if (not_found)
-			return -ENOENT;
-		list_for_each_entry(req_dev, requested_devices, list) {
-			int ret = mk_of_pci_lend(instance, req_dev->domain, req_dev->bus,
-						 PCI_DEVFN(req_dev->slot, req_dev->func));
-
-			if (ret)
-				return ret;
-		}
-		instance->pci_devices_valid = true;
-		return 0;
-	}
-
-	if (!mk_self || !mk_self->pci_devices_valid) {
-		pr_err("No self instance or PCI devices not initialized\n");
-		return -EINVAL;
-	}
-
-	list_for_each_entry(req_dev, requested_devices, list) {
-		found = false;
-		list_for_each_entry(self_dev, &mk_self->pci_devices, list) {
-			if (self_dev->vendor == req_dev->vendor &&
-			    self_dev->device == req_dev->device &&
-			    self_dev->domain == req_dev->domain &&
-			    self_dev->bus == req_dev->bus &&
-			    self_dev->slot == req_dev->slot &&
-			    self_dev->func == req_dev->func) {
-				found = true;
-				break;
-			}
-		}
-		if (!found) {
-			pr_err("PCI device %04x:%04x@%04x:%02x:%02x.%x not available in root pool\n",
-			       req_dev->vendor, req_dev->device, req_dev->domain,
-			       req_dev->bus, req_dev->slot, req_dev->func);
-			not_found++;
-		}
-	}
-
-	if (not_found > 0)
-		return -ENOENT;
-
-	list_for_each_entry(req_dev, requested_devices, list) {
-		list_for_each_entry_safe(self_dev, tmp, &mk_self->pci_devices, list) {
-			if (self_dev->vendor == req_dev->vendor &&
-			    self_dev->device == req_dev->device &&
-			    self_dev->domain == req_dev->domain &&
-			    self_dev->bus == req_dev->bus &&
-			    self_dev->slot == req_dev->slot &&
-			    self_dev->func == req_dev->func) {
-
-				list_del(&self_dev->list);
-				list_add_tail(&self_dev->list, &instance->pci_devices);
-				mk_self->pci_device_count--;
-				instance->pci_device_count++;
-				break;
-			}
-		}
-	}
-
-	instance->pci_devices_valid = true;
-	return 0;
-}
-
 static int mk_instance_reserve_pci_devices(struct mk_instance *instance,
 					   const struct mk_dt_config *config)
 {
@@ -618,61 +446,7 @@ static int mk_instance_reserve_pci_devices(struct mk_instance *instance,
 		return 0;
 	}
 
-	return mk_instance_transfer_pci_devices(instance,
-						&config->pci_devices,
-						config->pci_device_count);
-}
-
-static int mk_instance_transfer_platform_devices(struct mk_instance *instance,
-						 const struct list_head *requested_devices,
-						 int requested_count)
-{
-	struct mk_platform_device *req_dev, *self_dev, *tmp;
-	int not_found = 0;
-	bool found;
-
-	if (!mk_self || !mk_self->platform_devices_valid) {
-		pr_err("No self instance or platform devices not initialized\n");
-		return -EINVAL;
-	}
-
-	if (requested_count == 0 || list_empty(requested_devices)) {
-		instance->platform_devices_valid = true;
-		return 0;
-	}
-
-	list_for_each_entry(req_dev, requested_devices, list) {
-		found = false;
-		list_for_each_entry(self_dev, &mk_self->platform_devices, list) {
-			if (strcmp(self_dev->name, req_dev->name) == 0) {
-				found = true;
-				break;
-			}
-		}
-		if (!found) {
-			pr_err("Platform device '%s' not available in root pool\n",
-			       req_dev->name);
-			not_found++;
-		}
-	}
-
-	if (not_found > 0)
-		return -ENOENT;
-
-	list_for_each_entry(req_dev, requested_devices, list) {
-		list_for_each_entry_safe(self_dev, tmp, &mk_self->platform_devices, list) {
-			if (strcmp(self_dev->name, req_dev->name) == 0) {
-				list_del(&self_dev->list);
-				list_add_tail(&self_dev->list, &instance->platform_devices);
-				mk_self->platform_device_count--;
-				instance->platform_device_count++;
-				break;
-			}
-		}
-	}
-
-	instance->platform_devices_valid = true;
-	return 0;
+	return mk_pool_pci_lend(instance, &config->pci_devices);
 }
 
 static int mk_instance_reserve_platform_devices(struct mk_instance *instance,
@@ -684,9 +458,7 @@ static int mk_instance_reserve_platform_devices(struct mk_instance *instance,
 		return 0;
 	}
 
-	return mk_instance_transfer_platform_devices(instance,
-						     &config->platform_devices,
-						     config->platform_device_count);
+	return mk_pool_platform_lend(instance, &config->platform_devices);
 }
 
 static int mk_instance_reserve_virtio_devices(struct mk_instance *instance,
@@ -706,267 +478,6 @@ static int mk_instance_reserve_virtio_devices(struct mk_instance *instance,
 	if (!instance->virtio_device_count)
 		return 0;
 	return mk_virtio_table_alloc(instance);
-}
-
-/**
- * mk_instance_add_pci_device - Add a single PCI device to an instance
- * @instance: Target instance
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function (combined)
- *
- * Transfers a single PCI device from self instance to the specified instance.
- * Used for dynamic PCI device hotplug to non-running instances.
- *
- * Returns: 0 on success, negative error code on failure
- */
-int mk_instance_add_pci_device(struct mk_instance *instance,
-			       u16 domain, u8 bus, u8 devfn)
-{
-	struct mk_pci_device *self_dev, *tmp;
-	u8 slot = PCI_SLOT(devfn);
-	u8 func = PCI_FUNC(devfn);
-
-	if (mk_manifest_phys()) {
-		int ret = mk_of_pci_lend(instance, domain, bus, devfn);
-
-		if (ret)
-			pr_err("PCI device %04x:%02x:%02x.%x is not this kernel's to lend\n",
-			       domain, bus, slot, func);
-		return ret;
-	}
-
-	if (!mk_self || !mk_self->pci_devices_valid) {
-		pr_err("No self instance or PCI devices not initialized\n");
-		return -EINVAL;
-	}
-
-	list_for_each_entry_safe(self_dev, tmp, &mk_self->pci_devices, list) {
-		if (self_dev->domain == domain &&
-		    self_dev->bus == bus &&
-		    self_dev->slot == slot &&
-		    self_dev->func == func) {
-
-			list_del(&self_dev->list);
-			list_add_tail(&self_dev->list, &instance->pci_devices);
-			mk_self->pci_device_count--;
-			instance->pci_device_count++;
-			instance->pci_devices_valid = true;
-			return 0;
-		}
-	}
-
-	pr_err("PCI device %04x:%02x:%02x.%x not found in root pool\n",
-	       domain, bus, slot, func);
-	return -ENOENT;
-}
-
-/**
- * mk_instance_remove_pci_device - Remove a single PCI device from an instance
- * @instance: Target instance
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function (combined)
- *
- * Returns a single PCI device from the specified instance back to self instance.
- * Used for dynamic PCI device hotplug from non-running instances.
- *
- * Returns: 0 on success, negative error code on failure
- */
-int mk_instance_remove_pci_device(struct mk_instance *instance,
-				  u16 domain, u8 bus, u8 devfn)
-{
-	struct mk_pci_device *inst_dev, *tmp;
-	struct mk_pci_device *self_dev;
-	u8 slot = PCI_SLOT(devfn);
-	u8 func = PCI_FUNC(devfn);
-
-	if (!instance->pci_devices_valid) {
-		pr_err("Instance %d PCI devices not initialized\n", instance->id);
-		return -EINVAL;
-	}
-
-	if (!mk_self)
-		return -EINVAL;
-
-	list_for_each_entry_safe(inst_dev, tmp, &instance->pci_devices, list) {
-		if (inst_dev->domain == domain &&
-		    inst_dev->bus == bus &&
-		    inst_dev->slot == slot &&
-		    inst_dev->func == func) {
-
-			if (mk_manifest_phys()) {
-				mk_of_pci_take_back(domain, bus, devfn);
-				list_del(&inst_dev->list);
-				kfree(inst_dev);
-				instance->pci_device_count--;
-				return 0;
-			}
-
-			self_dev = kzalloc_obj(*self_dev, GFP_KERNEL);
-			if (!self_dev)
-				return -ENOMEM;
-
-			*self_dev = *inst_dev;
-			INIT_LIST_HEAD(&self_dev->list);
-
-			list_add_tail(&self_dev->list, &mk_self->pci_devices);
-			mk_self->pci_device_count++;
-			mk_self->pci_devices_valid = true;
-
-			list_del(&inst_dev->list);
-			kfree(inst_dev);
-			instance->pci_device_count--;
-			return 0;
-		}
-	}
-
-	pr_err("PCI device %04x:%02x:%02x.%x not found in instance %d\n",
-	       domain, bus, slot, func, instance->id);
-	return -ENOENT;
-}
-
-/**
- * mk_root_has_pci_device - Test whether a PCI device is free in the root pool
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function (combined)
- *
- * Returns: true when the device is listed on the self instance
- */
-bool mk_root_has_pci_device(u16 domain, u8 bus, u8 devfn)
-{
-	struct mk_pci_device *self_dev;
-	u8 slot = PCI_SLOT(devfn);
-	u8 func = PCI_FUNC(devfn);
-
-	if (mk_manifest_phys())
-		return mk_of_pci_free(domain, bus, devfn);
-
-	if (!mk_self || !mk_self->pci_devices_valid)
-		return false;
-
-	list_for_each_entry(self_dev, &mk_self->pci_devices, list) {
-		if (self_dev->domain == domain &&
-		    self_dev->bus == bus &&
-		    self_dev->slot == slot &&
-		    self_dev->func == func)
-			return true;
-	}
-
-	return false;
-}
-
-/**
- * mk_root_pci_label - Copy the label of a PCI device free in the root pool
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function (combined)
- * @label: Buffer left untouched when the device has no label
- * @size: Size of @label
- */
-void mk_root_pci_label(u16 domain, u8 bus, u8 devfn, char *label, size_t size)
-{
-	struct mk_pci_device *self_dev;
-
-	if (mk_manifest_phys()) {
-		mk_of_pci_label(domain, bus, devfn, label, size);
-		return;
-	}
-
-	if (!mk_self || !mk_self->pci_devices_valid)
-		return;
-
-	list_for_each_entry(self_dev, &mk_self->pci_devices, list) {
-		if (self_dev->domain == domain && self_dev->bus == bus &&
-		    self_dev->slot == PCI_SLOT(devfn) &&
-		    self_dev->func == PCI_FUNC(devfn)) {
-			if (self_dev->label[0])
-				strscpy(label, self_dev->label, size);
-			return;
-		}
-	}
-}
-
-/**
- * mk_root_add_pci_device - List a PCI device as free in the root pool
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function (combined)
- * @label: Name the device had in this kernel, NULL or "" for none
- *
- * Returns: 0 on success, -EINVAL if there is no self instance, -EEXIST if
- * already listed, -ENODEV if the device does not exist, -ENOMEM on allocation
- * failure
- */
-int mk_root_add_pci_device(u16 domain, u8 bus, u8 devfn, const char *label)
-{
-	struct mk_pci_device *self_dev;
-	struct pci_dev *pdev;
-
-	if (!mk_self)
-		return -EINVAL;
-
-	if (mk_root_has_pci_device(domain, bus, devfn))
-		return -EEXIST;
-
-	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
-	if (!pdev)
-		return -ENODEV;
-
-	self_dev = kzalloc_obj(*self_dev, GFP_KERNEL);
-	if (!self_dev) {
-		pci_dev_put(pdev);
-		return -ENOMEM;
-	}
-
-	self_dev->domain = domain;
-	self_dev->bus = bus;
-	self_dev->slot = PCI_SLOT(devfn);
-	self_dev->func = PCI_FUNC(devfn);
-	self_dev->vendor = pdev->vendor;
-	self_dev->device = pdev->device;
-	if (label)
-		strscpy(self_dev->label, label, sizeof(self_dev->label));
-	INIT_LIST_HEAD(&self_dev->list);
-	pci_dev_put(pdev);
-
-	list_add_tail(&self_dev->list, &mk_self->pci_devices);
-	mk_self->pci_device_count++;
-	mk_self->pci_devices_valid = true;
-	return 0;
-}
-
-/**
- * mk_root_del_pci_device - Drop a PCI device from the root pool list
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function (combined)
- *
- * Returns: 0 on success, -ENOENT if the device is not listed
- */
-int mk_root_del_pci_device(u16 domain, u8 bus, u8 devfn)
-{
-	struct mk_pci_device *self_dev, *tmp;
-	u8 slot = PCI_SLOT(devfn);
-	u8 func = PCI_FUNC(devfn);
-
-	if (!mk_self || !mk_self->pci_devices_valid)
-		return -ENOENT;
-
-	list_for_each_entry_safe(self_dev, tmp, &mk_self->pci_devices, list) {
-		if (self_dev->domain == domain &&
-		    self_dev->bus == bus &&
-		    self_dev->slot == slot &&
-		    self_dev->func == func) {
-			list_del(&self_dev->list);
-			kfree(self_dev);
-			mk_self->pci_device_count--;
-			return 0;
-		}
-	}
-
-	return -ENOENT;
 }
 
 /**

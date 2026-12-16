@@ -604,20 +604,20 @@ static int mk_dt_emit_instance_memory(struct mk_instance *instance, void *fdt)
 	return fdt_property_u64(fdt, "memory-bytes", total_size);
 }
 
-static int mk_dt_emit_devices(struct mk_instance *instance, void *fdt)
+static int mk_dt_emit_devices(const struct list_head *platform_devices,
+			      void *fdt)
 {
 	struct mk_platform_device *plat_dev;
 	int ret;
 
-	if (!instance->platform_devices_valid ||
-	    instance->platform_device_count == 0)
+	if (list_empty(platform_devices))
 		return 0;
 
 	ret = fdt_begin_node(fdt, "devices");
 	if (ret)
 		return ret;
 
-	list_for_each_entry(plat_dev, &instance->platform_devices, list) {
+	list_for_each_entry(plat_dev, platform_devices, list) {
 		ret = fdt_begin_node(fdt, plat_dev->name);
 		if (!ret)
 			ret = fdt_property_string(fdt, "device-type", "platform");
@@ -654,7 +654,7 @@ static int mk_dt_emit_pci_reg(void *fdt, u8 bus, u8 devfn)
 	return fdt_property(fdt, "reg", reg, sizeof(reg));
 }
 
-static int mk_dt_emit_pci_devices(struct mk_instance *instance,
+static int mk_dt_emit_pci_devices(const struct list_head *pci_devices,
 				  struct pci_bus *bus, void *fdt)
 {
 	struct mk_pci_device *dev;
@@ -662,7 +662,7 @@ static int mk_dt_emit_pci_devices(struct mk_instance *instance,
 	char name[16];
 	int ret;
 
-	list_for_each_entry(dev, &instance->pci_devices, list) {
+	list_for_each_entry(dev, pci_devices, list) {
 		if (dev->domain != domain || dev->bus != bus->number)
 			continue;
 
@@ -708,7 +708,7 @@ static int mk_dt_emit_bus_desc(void *fdt, const struct mk_pci_bus_desc *desc)
 	return ret;
 }
 
-static int mk_dt_emit_one_bus(struct mk_instance *instance,
+static int mk_dt_emit_one_bus(const struct list_head *pci_devices,
 			      struct pci_bus *bus, void *fdt)
 {
 	struct mk_pci_bus_desc *desc;
@@ -748,7 +748,7 @@ static int mk_dt_emit_one_bus(struct mk_instance *instance,
 	if (ret)
 		return ret;
 
-	ret = mk_dt_emit_pci_devices(instance, bus, fdt);
+	ret = mk_dt_emit_pci_devices(pci_devices, bus, fdt);
 	if (ret)
 		return ret;
 
@@ -784,16 +784,14 @@ static int mk_dt_emit_one_bus(struct mk_instance *instance,
  * pci_set_of_node() will find each device by its unit address. Bus,
  * device and function numbers are the real ones.
  */
-static int mk_dt_emit_host_bridges(struct mk_instance *instance, void *fdt)
+static int mk_dt_emit_host_bridges(const struct list_head *pci_devices,
+				   void *fdt)
 {
 	struct pci_bus *buses[32];
 	struct mk_pci_device *pci_dev;
 	int nr = 0, i, ret;
 
-	if (!instance->pci_devices_valid)
-		return 0;
-
-	list_for_each_entry(pci_dev, &instance->pci_devices, list) {
+	list_for_each_entry(pci_dev, pci_devices, list) {
 		struct pci_bus *bus;
 
 		bus = pci_find_bus(pci_dev->domain, pci_dev->bus);
@@ -810,15 +808,15 @@ static int mk_dt_emit_host_bridges(struct mk_instance *instance, void *fdt)
 		if (i < nr)
 			continue;
 		if (nr == ARRAY_SIZE(buses)) {
-			pr_warn("Instance %s spans more than %zu buses, rest not described\n",
-				instance->name, ARRAY_SIZE(buses));
+			pr_warn("Devices on more than %zu buses, rest not described\n",
+				ARRAY_SIZE(buses));
 			break;
 		}
 		buses[nr++] = bus;
 	}
 
 	for (i = 0; i < nr; i++) {
-		ret = mk_dt_emit_one_bus(instance, buses[i], fdt);
+		ret = mk_dt_emit_one_bus(pci_devices, buses[i], fdt);
 		if (ret)
 			return ret;
 	}
@@ -896,7 +894,8 @@ int mk_dt_emit_pci_buses(void *fdt)
 	return ret;
 }
 #else /* !CONFIG_PCI */
-static int mk_dt_emit_host_bridges(struct mk_instance *instance, void *fdt)
+static int mk_dt_emit_host_bridges(const struct list_head *pci_devices,
+				   void *fdt)
 {
 	return 0;
 }
@@ -955,6 +954,20 @@ static int mk_dt_emit_own_devices(void *fdt)
 	return 0;
 }
 #endif
+
+static int mk_dt_emit_pool_devices(const struct list_head *pci_devices,
+				   const struct list_head *platform_devices,
+				   void *fdt)
+{
+	return mk_dt_emit_devices(platform_devices, fdt);
+}
+
+static int mk_dt_emit_pool_bridges(const struct list_head *pci_devices,
+				   const struct list_head *platform_devices,
+				   void *fdt)
+{
+	return mk_dt_emit_host_bridges(pci_devices, fdt);
+}
 
 /**
  * mk_dt_emit_tree() - Write one instance device tree into @fdt
@@ -1021,7 +1034,10 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 			return ret;
 	}
 
-	ret = mk_dt_emit_devices(instance, fdt);
+	if (pool)
+		ret = mk_pool_read_devices(mk_dt_emit_pool_devices, fdt);
+	else
+		ret = mk_dt_emit_devices(&instance->platform_devices, fdt);
 	if (!ret)
 		ret = fdt_end_node(fdt);	/* /resources */
 	if (!ret && pool)
@@ -1030,7 +1046,12 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		if (instance == mk_self && mk_spawned()) {
 			ret = mk_dt_emit_own_devices(fdt);
 		} else {
-			ret = mk_dt_emit_host_bridges(instance, fdt);
+			if (pool)
+				ret = mk_pool_read_devices(mk_dt_emit_pool_bridges,
+							   fdt);
+			else
+				ret = mk_dt_emit_host_bridges(&instance->pci_devices,
+							      fdt);
 			if (!ret)
 				ret = mk_virtio_emit_nodes(instance, fdt);
 		}

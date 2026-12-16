@@ -80,6 +80,25 @@ int mk_pool_cpus_lend(struct mk_instance *instance,
 		      const struct mk_cpu_set *cpus);
 int mk_pool_cpus_return(struct mk_instance *instance,
 			const struct mk_cpu_set *cpus);
+bool mk_pool_pci_is_free(u16 domain, u8 bus, u8 devfn);
+void mk_pool_pci_label(u16 domain, u8 bus, u8 devfn, char *label, size_t size);
+int mk_pool_pci_insert(u16 domain, u8 bus, u8 devfn, const char *label);
+int mk_pool_pci_erase(u16 domain, u8 bus, u8 devfn);
+int mk_pool_pci_lend(struct mk_instance *instance,
+		     const struct list_head *requested);
+int mk_pool_pci_lend_one(struct mk_instance *instance,
+			 u16 domain, u8 bus, u8 devfn);
+int mk_pool_pci_return_one(struct mk_instance *instance,
+			   u16 domain, u8 bus, u8 devfn);
+void mk_pool_pci_return(struct mk_instance *instance);
+void mk_pool_platform_insert(struct mk_platform_device *dev);
+int mk_pool_platform_lend(struct mk_instance *instance,
+			  const struct list_head *requested);
+void mk_pool_platform_return(struct mk_instance *instance);
+void mk_pool_devices_clear(void);
+int mk_pool_read_devices(int (*fn)(const struct list_head *pci_devices,
+				   const struct list_head *platform_devices,
+				   void *data), void *data);
 
 /*
  * Move primitives between this kernel and the pool it manages. Valid
@@ -92,10 +111,6 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 			  const char *driver_override, u32 flags);
 
 /* Root pool bookkeeping for PCI devices, see core.c */
-bool mk_root_has_pci_device(u16 domain, u8 bus, u8 devfn);
-void mk_root_pci_label(u16 domain, u8 bus, u8 devfn, char *label, size_t size);
-int mk_root_add_pci_device(u16 domain, u8 bus, u8 devfn, const char *label);
-int mk_root_del_pci_device(u16 domain, u8 bus, u8 devfn);
 
 /* baseline.c */
 int mk_baseline_apply(const void *fdt);
