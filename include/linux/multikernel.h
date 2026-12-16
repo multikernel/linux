@@ -445,9 +445,6 @@ struct resource *mk_pool_chunk_resource(phys_addr_t addr);
 bool mk_pool_mem_empty(void);
 int mk_pool_for_each_chunk(int (*fn)(struct mk_chunk *, void *), void *data);
 
-phys_addr_t multikernel_instance_alloc(struct gen_pool *pool, size_t size,
-				       size_t align, phys_addr_t min,
-				       phys_addr_t max);
 
 /**
  * Multikernel Instance States
@@ -787,6 +784,11 @@ int mk_instance_return_cpus(struct mk_instance *instance,
 			     const struct mk_cpu_set *cpus);
 int mk_instance_alloc_memory(struct mk_instance *instance, size_t size, int node);
 void mk_instance_free_regions(struct mk_instance *instance);
+phys_addr_t mk_instance_pool_alloc(struct mk_instance *instance, size_t size,
+				   size_t align, phys_addr_t min,
+				   phys_addr_t max);
+void mk_instance_pool_free(struct mk_instance *instance, phys_addr_t phys,
+			   size_t size);
 int mk_instance_add_memory_region(struct mk_instance *instance,
 				  phys_addr_t phys_addr, size_t size);
 int mk_instance_remove_memory_region(struct mk_instance *instance,

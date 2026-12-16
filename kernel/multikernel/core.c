@@ -1239,27 +1239,17 @@ static void *mk_instance_mem_alloc_range(struct mk_instance *instance, size_t si
 					 size_t align, phys_addr_t min, phys_addr_t max)
 {
 	phys_addr_t phys_addr;
-	void *virt_addr;
 
-	if (!instance || !instance->instance_pool)
+	if (!instance)
 		return NULL;
 
-	scoped_guard(mutex, &instance->pool_lock)
-		phys_addr = multikernel_instance_alloc(instance->instance_pool, size, align,
-						       min, max);
+	phys_addr = mk_instance_pool_alloc(instance, size, align, min, max);
 	if (!phys_addr) {
 		pr_debug("Failed to allocate %zu bytes from instance pool (align=0x%zx)\n", size, align);
 		return NULL;
 	}
 
-	virt_addr = phys_to_virt(phys_addr);
-	if (!virt_addr) {
-		pr_err("Failed to map instance memory at 0x%llx\n", (unsigned long long)phys_addr);
-		gen_pool_free(instance->instance_pool, phys_addr, size);
-		return NULL;
-	}
-
-	return virt_addr;
+	return phys_to_virt(phys_addr);
 }
 
 /**
@@ -1285,13 +1275,8 @@ void *mk_instance_mem_alloc(struct mk_instance *instance, size_t size, size_t al
  */
 void mk_instance_mem_free(struct mk_instance *instance, void *virt_addr, size_t size)
 {
-	phys_addr_t phys_addr;
-
-	if (!instance || !instance->instance_pool || !virt_addr)
-		return;
-
-	phys_addr = virt_to_phys(virt_addr);
-	gen_pool_free(instance->instance_pool, phys_addr, size);
+	if (instance && virt_addr)
+		mk_instance_pool_free(instance, virt_to_phys(virt_addr), size);
 }
 
 /**

@@ -222,8 +222,8 @@ static unsigned long mk_pool_algo_range(unsigned long *map, unsigned long size,
 }
 
 /**
- * multikernel_instance_alloc() - Allocate from an instance pool
- * @pool: The instance's pool
+ * mk_instance_pool_alloc() - Allocate from an instance's pool
+ * @instance: Instance to allocate from
  * @size: Size to allocate
  * @align: Alignment requirement (must be power of 2)
  * @min: Lowest physical address the allocation may start at
@@ -231,15 +231,27 @@ static unsigned long mk_pool_algo_range(unsigned long *map, unsigned long size,
  *
  * Return: physical address of the allocated memory, or 0 on failure.
  */
-phys_addr_t multikernel_instance_alloc(struct gen_pool *pool, size_t size,
-				       size_t align, phys_addr_t min,
-				       phys_addr_t max)
+phys_addr_t mk_instance_pool_alloc(struct mk_instance *instance, size_t size,
+				   size_t align, phys_addr_t min,
+				   phys_addr_t max)
 {
+	struct gen_pool *pool = instance->instance_pool;
 	struct mk_pool_range r = { .min = min, .max = max };
+
+	if (!pool)
+		return 0;
 
 	r.align = roundup_pow_of_two(max_t(size_t, align,
 					   BIT(pool->min_alloc_order)));
+	guard(mutex)(&instance->pool_lock);
 	return gen_pool_alloc_algo(pool, size, mk_pool_algo_range, &r);
+}
+
+void mk_instance_pool_free(struct mk_instance *instance, phys_addr_t phys,
+			   size_t size)
+{
+	if (instance->instance_pool)
+		gen_pool_free(instance->instance_pool, phys, size);
 }
 
 static int mk_instance_pool_add(struct mk_instance *instance, phys_addr_t phys_addr,
