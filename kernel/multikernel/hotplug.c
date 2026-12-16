@@ -35,20 +35,27 @@ static const char mk_mem_resource_name[] = "System RAM (multikernel)";
 /*
  * Ownership tracking for this kernel's own hotplug: mk_self->res.cpus
  * is the set of CPUs this kernel owns, in the host and in spawn kernels
- * alike. The assignable-pool bookkeeping (pool.c) is not done here;
- * it belongs to the mk_send_cpu_* initiator paths of the kernel that
- * manages the pool.
+ * alike. A CPU comes from, or goes to, the pool this kernel manages, or
+ * another kernel, for which the holder is NULL.
  */
-static void mk_account_cpu_online(mk_phys_cpu_t cpu_id)
+static void mk_account_cpu_online(mk_phys_cpu_t cpu_id,
+				  struct mk_resources *from)
 {
-	if (mk_cpu_set_add(&mk_self->res.cpus, cpu_id))
-		pr_warn("Failed to track CPU %llu\n",
-			cpu_id);
+	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
+
+	if (mk_cpus_move(from, &mk_self->res, &cpus))
+		pr_warn("Failed to track CPU %llu\n", cpu_id);
 }
 
-static void mk_account_cpu_offline(mk_phys_cpu_t cpu_id)
+static void mk_account_cpu_offline(mk_phys_cpu_t cpu_id,
+				   struct mk_resources *to)
 {
-	mk_cpu_set_del(&mk_self->res.cpus, cpu_id);
+	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
+	struct mk_resources *self = &mk_self->res;
+
+	/* The set does not see a CPU that sysfs brought online */
+	if (mk_cpus_move(mk_cpus_held(self, cpu_id) ? self : NULL, to, &cpus))
+		pr_warn("Failed to track CPU %llu\n", cpu_id);
 }
 
 /**
@@ -68,7 +75,8 @@ static int mk_cpu_to_logical(mk_phys_cpu_t cpu_id)
 	return -EINVAL;
 }
 
-static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
+static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags,
+			 struct mk_resources *from)
 {
 	int logical_cpu;
 	int ret;
@@ -93,7 +101,7 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 	if (cpu_online(logical_cpu)) {
 		pr_warn("CPU %d (phys %llu) already online\n",
 			logical_cpu, cpu_id);
-		mk_account_cpu_online(cpu_id);
+		mk_account_cpu_online(cpu_id, from);
 		return 0;
 	}
 
@@ -115,13 +123,13 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 		return ret;
 	}
 
-	mk_account_cpu_online(cpu_id);
+	mk_account_cpu_online(cpu_id, from);
 
 	pr_info("Successfully added CPU %d (phys %llu)\n", logical_cpu, cpu_id);
 	return 0;
 }
 
-static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id)
+static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id, struct mk_resources *to)
 {
 	int logical_cpu;
 	int ret;
@@ -135,7 +143,7 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id)
 	if (!cpu_online(logical_cpu)) {
 		pr_warn("CPU %d (phys %llu) already offline\n",
 			logical_cpu, cpu_id);
-		mk_account_cpu_offline(cpu_id);
+		mk_account_cpu_offline(cpu_id, to);
 		return 0;
 	}
 
@@ -151,7 +159,7 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id)
 		return ret;
 	}
 
-	mk_account_cpu_offline(cpu_id);
+	mk_account_cpu_offline(cpu_id, to);
 
 	/*
 	 * Clear CPU from present mask to prevent host kernel from trying
@@ -545,9 +553,10 @@ static int mk_hotplug_run(struct mk_hotplug_work *hp)
 
 	switch (hp->operation) {
 	case MK_RES_CPU_ADD:
-		return mk_do_cpu_add(cpu->cpu_id, cpu->numa_node, cpu->flags);
+		return mk_do_cpu_add(cpu->cpu_id, cpu->numa_node, cpu->flags,
+				     NULL);
 	case MK_RES_CPU_REMOVE:
-		return mk_do_cpu_remove(cpu->cpu_id);
+		return mk_do_cpu_remove(cpu->cpu_id, NULL);
 	case MK_RES_MEM_ADD:
 		return mk_do_mem_add(mem->start_pfn, mem->nr_pages,
 				     mem->numa_node, mem->mem_type);
@@ -701,6 +710,7 @@ void mk_hotplug_cleanup(void)
  */
 int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
 {
+	struct mk_resources *pool = mk_pool_resources();
 	int logical_cpu;
 	int ret;
 
@@ -724,18 +734,12 @@ int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
 	 * below must not be able to fail: grow it while the CPU is still
 	 * ours to keep.
 	 */
-	ret = mk_pool_cpus_reserve(1);
+	ret = mk_cpus_reserve(pool, 1);
 	if (ret)
 		return ret;
 
-	ret = mk_do_cpu_remove(cpu_id);
-	if (ret)
-		return ret;
-
-	/* The CPU parked and is assignable again */
-	mk_pool_cpu_insert(cpu_id);
-
-	return 0;
+	/* Once parked, the CPU is assignable again */
+	return mk_do_cpu_remove(cpu_id, pool);
 }
 
 /**
@@ -748,9 +752,9 @@ int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
  */
 int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 {
-	int ret;
+	struct mk_resources *pool = mk_pool_resources();
 
-	if (!mk_pool_cpu_is_free(cpu_id)) {
+	if (!mk_cpus_held(pool, cpu_id)) {
 		pr_err("CPU %llu is not free in the pool\n",
 		       cpu_id);
 		return -EBUSY;
@@ -762,14 +766,8 @@ int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 		return -EINVAL;
 	}
 
-	ret = mk_do_cpu_add(cpu_id, numa_node, flags);
-	if (ret)
-		return ret;
-
-	/* From here on it is an ordinary CPU of this kernel */
-	mk_pool_cpu_erase(cpu_id);
-
-	return 0;
+	/* Once online, it is an ordinary CPU of this kernel */
+	return mk_do_cpu_add(cpu_id, numa_node, flags, pool);
 }
 
 /**
@@ -783,12 +781,13 @@ int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
  */
 int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 {
+	struct mk_resources *pool = mk_pool_resources();
 	struct pci_dev *pdev;
 	bool held;
 	int ret;
 
 	/* Already free in the pool */
-	if (mk_pool_pci_is_free(domain, bus, devfn))
+	if (mk_pci_held(pool, domain, bus, devfn))
 		return 0;
 
 	/* Lent, or kept with nobody: not this kernel's to give */
@@ -805,7 +804,7 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 	if (ret)
 		return ret;
 
-	ret = mk_pool_pci_insert(domain, bus, devfn, label);
+	ret = mk_pci_insert(pool, domain, bus, devfn, label);
 	if (ret && ret != -EEXIST) {
 		/* Untracked, the device would belong to neither side */
 		pr_err("device %04x:%02x:%02x.%x not tracked in pool: %d\n",
@@ -832,9 +831,10 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 			  const char *driver_override, u32 flags)
 {
+	struct mk_resources *pool = mk_pool_resources();
 	int ret;
 
-	if (!mk_pool_pci_is_free(domain, bus, devfn)) {
+	if (!mk_pci_held(pool, domain, bus, devfn)) {
 		pr_err("device %04x:%02x:%02x.%x is not free in the pool\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return -EBUSY;
@@ -844,7 +844,7 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 	if (ret)
 		return ret;
 
-	ret = mk_pool_pci_erase(domain, bus, devfn);
+	ret = mk_pci_erase(pool, domain, bus, devfn);
 	if (ret)
 		pr_warn("device %04x:%02x:%02x.%x not dropped from pool: %d\n",
 			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
@@ -903,7 +903,7 @@ static int mk_stopped_cpu_remove(struct mk_instance *instance,
 		return ret;
 	}
 
-	return mk_pool_cpus_return(instance, &cpus);
+	return mk_cpus_move(&instance->res, mk_pool_resources(), &cpus);
 }
 
 static int mk_running_cpu_remove(struct mk_instance *instance,
@@ -917,7 +917,7 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 	int ret;
 
 	/* The pool set must be able to take the CPU once it parks */
-	ret = mk_pool_cpus_reserve(1);
+	ret = mk_cpus_reserve(mk_pool_resources(), 1);
 	if (ret)
 		return ret;
 
@@ -942,7 +942,7 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 	}
 
 	mk_instance_forbid_cpu_msi(instance, cpu_id);
-	return mk_pool_cpus_return(instance, &cpus);
+	return mk_cpus_move(&instance->res, mk_pool_resources(), &cpus);
 }
 
 /**
@@ -959,7 +959,7 @@ int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id)
 
 	if (instance_id == mk_self->id)
 		return mk_baseline_applied() ? mk_pool_cpu_add(cpu_id) :
-					  mk_do_cpu_remove(cpu_id);
+					  mk_do_cpu_remove(cpu_id, NULL);
 
 	instance = mk_instance_find(instance_id);
 	if (!instance)
@@ -990,7 +990,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 	 * Only a CPU from the assignable pool is parked on the host slot;
 	 * publishing a wakeup for any other CPU can only time out.
 	 */
-	if (!mk_pool_cpu_is_free(cpu_id)) {
+	if (!mk_cpus_held(mk_pool_resources(), cpu_id)) {
 		pr_err("CPU %llu is not in this kernel's pool\n",
 		       cpu_id);
 		return -EBUSY;
@@ -1034,7 +1034,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 		goto forbid;
 	}
 
-	if (mk_pool_cpus_lend(instance, &cpus))
+	if (mk_instance_take_cpus(instance, &cpus))
 		pr_warn("Failed to track CPU %llu in instance %d\n",
 			cpu_id, instance->id);
 	return 0;
@@ -1062,7 +1062,7 @@ int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 fl
 	if (instance_id == mk_self->id) {
 		if (mk_baseline_applied())
 			return mk_pool_cpu_remove(cpu_id, numa_node, flags);
-		return mk_do_cpu_add(cpu_id, numa_node, flags);
+		return mk_do_cpu_add(cpu_id, numa_node, flags, NULL);
 	}
 
 	instance = mk_instance_find(instance_id);
@@ -1072,7 +1072,7 @@ int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 fl
 	if (instance->state == MK_STATE_ACTIVE)
 		ret = mk_running_cpu_add(instance, cpu_id, numa_node, flags);
 	else
-		ret = mk_pool_cpus_lend(instance, &cpus);
+		ret = mk_instance_take_cpus(instance, &cpus);
 
 	mk_instance_put(instance);
 	return ret;
@@ -1242,6 +1242,7 @@ static int mk_running_device_add(struct mk_instance *instance,
 		.vendor = pdev->vendor,
 		.device = pdev->device,
 	};
+	struct mk_resources *pool = mk_pool_resources();
 	int ret;
 
 	if (mk_iommu_group_shared(pdev)) {
@@ -1253,8 +1254,8 @@ static int mk_running_device_add(struct mk_instance *instance,
 		strscpy(payload.driver_override, driver_override,
 			sizeof(payload.driver_override));
 	mk_pci_bus_describe(pdev->bus, &payload.bus_desc);
-	mk_pool_pci_label(payload.domain, payload.bus, payload.devfn,
-			  payload.label, sizeof(payload.label));
+	mk_pci_label(pool, payload.domain, payload.bus, payload.devfn,
+		     payload.label, sizeof(payload.label));
 
 	/* The instance probes the function as soon as it hears of it */
 	ret = mk_lease_grant(instance, pdev);
@@ -1272,8 +1273,8 @@ static int mk_running_device_add(struct mk_instance *instance,
 		return ret;
 	}
 
-	ret = mk_pool_pci_lend_one(instance, payload.domain, payload.bus,
-					 payload.devfn);
+	ret = mk_pci_move_one(pool, &instance->res, payload.domain,
+			      payload.bus, payload.devfn);
 	if (ret < 0)
 		pci_warn(pdev, "added to instance %d but not tracked there: %d\n",
 			 instance->id, ret);
@@ -1294,6 +1295,7 @@ static int mk_running_device_add(struct mk_instance *instance,
 int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 		       const char *driver_override, u32 flags)
 {
+	struct mk_resources *pool = mk_pool_resources();
 	struct mk_instance *instance;
 	struct pci_dev *pdev;
 	int ret;
@@ -1307,12 +1309,12 @@ int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 		return -ENODEV;
 
 	if (instance->state != MK_STATE_ACTIVE) {
-		ret = mk_pool_pci_lend_one(instance, domain, bus, devfn);
+		ret = mk_pci_move_one(pool, &instance->res, domain, bus, devfn);
 		goto out;
 	}
 
 	/* Not one kept with an instance that may still be running */
-	if (!mk_pool_pci_is_free(domain, bus, devfn)) {
+	if (!mk_pci_held(pool, domain, bus, devfn)) {
 		pr_err("Device %04x:%02x:%02x.%x is not free in the pool\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		ret = -EBUSY;
@@ -1363,7 +1365,8 @@ static int mk_running_device_remove(struct mk_instance *instance, u16 domain,
 	if (pdev)
 		mk_lease_fence(instance, pdev);
 
-	ret = mk_pool_pci_return_one(instance, domain, bus, devfn);
+	ret = mk_pci_move_one(&instance->res, mk_pool_resources(), domain, bus,
+			      devfn);
 	if (ret < 0)
 		pr_warn("Device %04x:%02x:%02x.%x removed from instance %d but still tracked there: %d\n",
 			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn),
@@ -1401,7 +1404,8 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
 	if (instance->state == MK_STATE_ACTIVE)
 		ret = mk_running_device_remove(instance, domain, bus, devfn);
 	else
-		ret = mk_pool_pci_return_one(instance, domain, bus, devfn);
+		ret = mk_pci_move_one(&instance->res, mk_pool_resources(),
+				      domain, bus, devfn);
 
 	mk_instance_put(instance);
 	return ret;

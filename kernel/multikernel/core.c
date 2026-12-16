@@ -99,16 +99,17 @@ static void mk_instance_free_manifest(struct mk_instance *instance)
 static void mk_instance_release(struct kref *kref)
 {
 	struct mk_instance *instance = container_of(kref, struct mk_instance, refcount);
+	struct mk_resources *pool = mk_pool_resources();
 	bool borrows = mk_instance_borrows(instance);
 
 	if (borrows) {
-		mk_pool_cpus_return(instance, &instance->res.cpus);
-		mk_pool_platform_return(instance);
+		mk_cpus_move(&instance->res, pool, &instance->res.cpus);
+		mk_platform_move(&instance->res, pool, NULL);
 	}
 	mk_virtio_devices_free(instance);
 	mk_instance_free_memory(instance);
 	if (borrows)
-		mk_pool_pci_return(instance);
+		mk_pci_move(&instance->res, pool, NULL);
 	mk_instance_free_manifest(instance);
 	mk_instance_free_ring(instance);
 
@@ -409,25 +410,57 @@ static int mk_instance_confirm_parked(struct mk_instance *instance)
 	return failed ? -EBUSY : 0;
 }
 
-static int mk_instance_reserve_cpus(struct mk_instance *instance,
-				    const struct mk_dt_config *config)
+static bool mk_cpu_suits(mk_phys_cpu_t phys_cpu, mk_phys_cpu_t kind)
 {
-	if (!config->cpus)
+	if (!mk_arch_cpu_unclaimed(phys_cpu) &&
+	    arch_cpu_from_physical_id(phys_cpu) < 0) {
+		pr_err("Physical CPU %llu not found in logical CPU map\n",
+		       phys_cpu);
+		return false;
+	}
+
+	if (!mk_cpus_same_kind(phys_cpu, kind)) {
+		pr_err("CPU %llu is not of the same kind as CPU %llu\n",
+		       phys_cpu, kind);
+		return false;
+	}
+	return true;
+}
+
+/**
+ * mk_instance_take_cpus() - Give an instance free CPUs of the pool
+ * @instance: Target instance
+ * @cpus: Set of physical CPU IDs to move
+ *
+ * All of them move or none does.
+ *
+ * Return: 0 on success, -EBUSY if a CPU is not free in the pool or does
+ * not suit the instance, or another negative error code.
+ */
+int mk_instance_take_cpus(struct mk_instance *instance,
+			  const struct mk_cpu_set *cpus)
+{
+	mk_phys_cpu_t phys_cpu, kind;
+	bool suit = true;
+	unsigned int i;
+	int ret;
+
+	if (mk_cpu_set_empty(cpus))
 		return 0;
 
-	return mk_pool_cpus_lend(instance, config->cpus);
-}
+	/* An instance runs on CPUs of one kind, that of its first */
+	scoped_guard(mutex, &mk_resources_lock)
+		kind = mk_cpu_set_first(&instance->res.cpus);
+	if (kind == MK_PHYS_CPU_INVALID)
+		kind = mk_cpu_set_first(cpus);
 
-static int mk_instance_reserve_pci_devices(struct mk_instance *instance,
-					   const struct mk_dt_config *config)
-{
-	return mk_pool_pci_lend(instance, &config->pci_devices);
-}
+	mk_cpu_set_for_each(i, phys_cpu, cpus)
+		suit &= mk_cpu_suits(phys_cpu, kind);
+	if (!suit)
+		return -EBUSY;
 
-static int mk_instance_reserve_platform_devices(struct mk_instance *instance,
-						const struct mk_dt_config *config)
-{
-	return mk_pool_platform_lend(instance, &config->platform_devices);
+	ret = mk_cpus_move(mk_pool_resources(), &instance->res, cpus);
+	return ret == -ENOENT ? -EBUSY : ret;
 }
 
 static int mk_instance_reserve_virtio_devices(struct mk_instance *instance,
@@ -505,6 +538,7 @@ void mk_instance_free_memory(struct mk_instance *instance)
 int mk_instance_reserve_resources(struct mk_instance *instance,
 				       const struct mk_dt_config *config)
 {
+	struct mk_resources *pool = mk_pool_resources();
 	int ret;
 
 	if (!config || !instance)
@@ -517,17 +551,17 @@ int mk_instance_reserve_resources(struct mk_instance *instance,
 		return ret;
 
 	/* None of these keeps the instance from being created */
-	ret = mk_instance_reserve_cpus(instance, config);
+	ret = mk_instance_take_cpus(instance, config->cpus);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its CPUs: %d\n",
 			instance->id, instance->name, ret);
 
-	ret = mk_instance_reserve_pci_devices(instance, config);
+	ret = mk_pci_move(pool, &instance->res, &config->pci_devices);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its PCI devices: %d\n",
 			instance->id, instance->name, ret);
 
-	ret = mk_instance_reserve_platform_devices(instance, config);
+	ret = mk_platform_move(pool, &instance->res, &config->platform_devices);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its platform devices: %d\n",
 			instance->id, instance->name, ret);

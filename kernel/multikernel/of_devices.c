@@ -186,17 +186,17 @@ static void mk_of_pci_describe(struct device_node *np, u16 domain, u8 bus,
 }
 
 /**
- * mk_of_pci_lend - Hand a device of this kernel's tree to an instance
- * @instance: The instance receiving it
+ * mk_of_pci_lend - Mark a device of this kernel's tree as lent
  * @domain: PCI domain
  * @bus: PCI bus
  * @devfn: PCI device and function
  *
- * Returns: 0 on success, -ENOENT if the tree does not describe the device
- * or it is already lent, -EBUSY if a driver of this kernel has it, or a
+ * Returns: the record of the device for whoever is lent it, or an error
+ * pointer: -ENOENT if the tree does not describe the device or it is
+ * already lent, -EBUSY if a driver of this kernel has it, or another
  * negative error code
  */
-int mk_of_pci_lend(struct mk_instance *instance, u16 domain, u8 bus, u8 devfn)
+struct mk_pci_device *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn)
 {
 	struct device_node *np = mk_of_pci_node(domain, bus, devfn);
 	struct mk_pci_device *dev;
@@ -204,31 +204,29 @@ int mk_of_pci_lend(struct mk_instance *instance, u16 domain, u8 bus, u8 devfn)
 
 	if (!np || !of_device_is_available(np)) {
 		of_node_put(np);
-		return -ENOENT;
+		return ERR_PTR(-ENOENT);
 	}
 	if (mk_of_pci_driven(np)) {
 		of_node_put(np);
-		return -EBUSY;
+		return ERR_PTR(-EBUSY);
 	}
 
 	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
 	if (!dev) {
 		of_node_put(np);
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	}
 
 	ret = mk_of_pci_set_lent(np, true);
 	if (ret) {
 		kfree(dev);
 		of_node_put(np);
-		return ret;
+		return ERR_PTR(ret);
 	}
 
 	mk_of_pci_describe(np, domain, bus, devfn, dev);
 	of_node_put(np);
-
-	list_add_tail(&dev->list, &instance->res.pci_devices);
-	return 0;
+	return dev;
 }
 
 /**

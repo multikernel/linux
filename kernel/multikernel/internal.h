@@ -64,6 +64,10 @@ void mk_fault_publish(void);
 static inline void mk_fault_publish(void) { }
 #endif
 
+/* core.c */
+int mk_instance_take_cpus(struct mk_instance *instance,
+			  const struct mk_cpu_set *cpus);
+
 /* hotplug.c */
 int mk_hotplug_init(void);
 void mk_hotplug_cleanup(void);
@@ -113,6 +117,27 @@ extern struct mutex mk_resources_lock;
 void mk_resources_init(struct mk_resources *res);
 void mk_resources_free_devices(struct mk_resources *res);
 void mk_resources_free(struct mk_resources *res);
+int mk_resources_read(const struct mk_resources *res,
+		      int (*fn)(const struct mk_resources *res, void *data),
+		      void *data);
+bool mk_cpus_held(const struct mk_resources *res, mk_phys_cpu_t cpu_id);
+int mk_cpus_reserve(struct mk_resources *res, unsigned int nr);
+int mk_cpus_snapshot(const struct mk_resources *res, struct mk_cpu_set *dst);
+int mk_cpus_move(struct mk_resources *from, struct mk_resources *to,
+		 const struct mk_cpu_set *cpus);
+bool mk_pci_held(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
+void mk_pci_label(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
+		  char *label, size_t size);
+int mk_pci_insert(struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
+		  const char *label);
+int mk_pci_erase(struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
+int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
+		const struct list_head *requested);
+int mk_pci_move_one(struct mk_resources *from, struct mk_resources *to,
+		    u16 domain, u8 bus, u8 devfn);
+void mk_platform_insert(struct mk_resources *res, struct mk_platform_device *dev);
+int mk_platform_move(struct mk_resources *from, struct mk_resources *to,
+		     const struct list_head *requested);
 
 #define MK_RESOURCES_INIT(name) {					\
 	.pci_devices = LIST_HEAD_INIT((name).pci_devices),		\
@@ -124,34 +149,8 @@ void mk_resources_free(struct mk_resources *res);
 int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size);
 bool mk_baseline_applied(void);
 void mk_baseline_set_applied(void);
-bool mk_pool_cpu_is_free(mk_phys_cpu_t cpu_id);
-int mk_pool_cpus_reserve(unsigned int nr);
-int mk_pool_cpu_insert(mk_phys_cpu_t cpu_id);
-void mk_pool_cpu_erase(mk_phys_cpu_t cpu_id);
-int mk_pool_cpus_snapshot(struct mk_cpu_set *dst);
-int mk_pool_cpus_lend(struct mk_instance *instance,
-		      const struct mk_cpu_set *cpus);
-int mk_pool_cpus_return(struct mk_instance *instance,
-			const struct mk_cpu_set *cpus);
-bool mk_pool_pci_is_free(u16 domain, u8 bus, u8 devfn);
-void mk_pool_pci_label(u16 domain, u8 bus, u8 devfn, char *label, size_t size);
-int mk_pool_pci_insert(u16 domain, u8 bus, u8 devfn, const char *label);
-int mk_pool_pci_erase(u16 domain, u8 bus, u8 devfn);
-int mk_pool_pci_lend(struct mk_instance *instance,
-		     const struct list_head *requested);
-int mk_pool_pci_lend_one(struct mk_instance *instance,
-			 u16 domain, u8 bus, u8 devfn);
-int mk_pool_pci_return_one(struct mk_instance *instance,
-			   u16 domain, u8 bus, u8 devfn);
-void mk_pool_pci_return(struct mk_instance *instance);
-void mk_pool_platform_insert(struct mk_platform_device *dev);
-int mk_pool_platform_lend(struct mk_instance *instance,
-			  const struct list_head *requested);
-void mk_pool_platform_return(struct mk_instance *instance);
+struct mk_resources *mk_pool_resources(void);
 void mk_pool_devices_clear(void);
-int mk_pool_read_devices(int (*fn)(const struct list_head *pci_devices,
-				   const struct list_head *platform_devices,
-				   void *data), void *data);
 
 /*
  * Move primitives between this kernel and the pool it manages. Valid
@@ -163,8 +162,6 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label);
 int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 			  const char *driver_override, u32 flags);
 
-/* Root pool bookkeeping for PCI devices, see core.c */
-
 /* baseline.c */
 int mk_baseline_apply(const void *fdt);
 
@@ -173,7 +170,7 @@ int mk_baseline_apply(const void *fdt);
 struct device_node *mk_of_pci_node(u16 domain, u8 bus, u8 devfn);
 bool mk_of_pci_node_free(struct device_node *np);
 bool mk_of_pci_free(u16 domain, u8 bus, u8 devfn);
-int mk_of_pci_lend(struct mk_instance *instance, u16 domain, u8 bus, u8 devfn);
+struct mk_pci_device *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn);
 void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn);
 void mk_of_pci_label(u16 domain, u8 bus, u8 devfn, char *label, size_t size);
 #else
@@ -185,10 +182,10 @@ static inline bool mk_of_pci_free(u16 domain, u8 bus, u8 devfn)
 {
 	return false;
 }
-static inline int mk_of_pci_lend(struct mk_instance *instance, u16 domain,
-				 u8 bus, u8 devfn)
+static inline struct mk_pci_device *mk_of_pci_lend(u16 domain, u8 bus,
+						   u8 devfn)
 {
-	return -ENOENT;
+	return ERR_PTR(-ENOENT);
 }
 static inline void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn)
 {

@@ -253,7 +253,7 @@ static int mk_baseline_parse_platform_device(const void *fdt, int dev_node,
 	device_name = fdt_getprop(fdt, dev_node, "device-name", NULL);
 	strscpy(plat_dev->name, device_name ?: dev_name, sizeof(plat_dev->name));
 
-	mk_pool_platform_insert(plat_dev);
+	mk_platform_insert(mk_pool_resources(), plat_dev);
 	return 0;
 }
 
@@ -338,7 +338,7 @@ static int mk_baseline_initialize_cpus(const struct mk_cpu_set *requested)
 static bool mk_baseline_pool_holds(mk_phys_cpu_t cpu_id)
 {
 	struct mk_instance *instance;
-	bool holds = mk_pool_cpu_is_free(cpu_id);
+	bool holds = mk_cpus_held(mk_pool_resources(), cpu_id);
 
 	mutex_lock(&mk_instance_mutex);
 	list_for_each_entry(instance, &mk_instance_list, list) {
@@ -370,10 +370,12 @@ static void mk_baseline_discover_cpus(void)
 		pr_err("Baseline: looking for unclaimed CPUs failed: %d\n", ret);
 
 	mk_cpu_set_for_each(i, cpu_id, found) {
+		struct mk_cpu_set cpu = { .nr = 1, .cap = 1, .ids = &cpu_id };
+
 		if (mk_baseline_pool_holds(cpu_id))
 			continue;
 		ret = mk_arch_confirm_parked(cpu_id) ?:
-		      mk_pool_cpu_insert(cpu_id);
+		      mk_cpus_move(NULL, mk_pool_resources(), &cpu);
 		if (ret)
 			pr_err("Baseline: unclaimed CPU %llu stays out of the pool: %d\n",
 			       cpu_id, ret);
@@ -456,7 +458,7 @@ static void mk_baseline_undo(const struct mk_cpu_set *requested)
 	unsigned int i;
 
 	mk_cpu_set_for_each(i, cpu_id, requested) {
-		if (mk_pool_cpu_is_free(cpu_id) &&
+		if (mk_cpus_held(mk_pool_resources(), cpu_id) &&
 		    mk_pool_cpu_remove(cpu_id, NUMA_NO_NODE, 0))
 			undone = false;
 	}

@@ -457,7 +457,7 @@ static int mk_dt_pool_members(struct mk_cpu_set *members)
 	 * two copies below can still make this snapshot stale.
 	 */
 	guard(mutex)(&mk_instance_mutex);
-	ret = mk_pool_cpus_snapshot(members);
+	ret = mk_cpus_snapshot(mk_pool_resources(), members);
 	list_for_each_entry(instance, &mk_instance_list, list) {
 		if (ret)
 			break;
@@ -549,7 +549,7 @@ static int mk_dt_emit_pool_free_cpus(void *fdt)
 	if (!free)
 		return -ENOMEM;
 
-	ret = mk_pool_cpus_snapshot(free) ?:
+	ret = mk_cpus_snapshot(mk_pool_resources(), free) ?:
 	      mk_dt_emit_cpu_prop(fdt, "cpus-available", free);
 	mk_cpu_set_free(free);
 	return ret;
@@ -953,18 +953,14 @@ static int mk_dt_emit_own_devices(void *fdt)
 }
 #endif
 
-static int mk_dt_emit_pool_devices(const struct list_head *pci_devices,
-				   const struct list_head *platform_devices,
-				   void *fdt)
+static int mk_dt_emit_platform(const struct mk_resources *res, void *fdt)
 {
-	return mk_dt_emit_devices(platform_devices, fdt);
+	return mk_dt_emit_devices(&res->platform_devices, fdt);
 }
 
-static int mk_dt_emit_pool_bridges(const struct list_head *pci_devices,
-				   const struct list_head *platform_devices,
-				   void *fdt)
+static int mk_dt_emit_bridges(const struct mk_resources *res, void *fdt)
 {
-	return mk_dt_emit_host_bridges(pci_devices, fdt);
+	return mk_dt_emit_host_bridges(&res->pci_devices, fdt);
 }
 
 /**
@@ -988,6 +984,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		    int (*chosen)(void *fdt, void *data), void *data)
 {
 	bool pool = instance == mk_self && mk_baseline_applied();
+	struct mk_resources *res = pool ? mk_pool_resources() : &instance->res;
 	int ret;
 
 	ret = fdt_create(fdt, size);
@@ -1032,10 +1029,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 			return ret;
 	}
 
-	if (pool)
-		ret = mk_pool_read_devices(mk_dt_emit_pool_devices, fdt);
-	else
-		ret = mk_dt_emit_devices(&instance->res.platform_devices, fdt);
+	ret = mk_resources_read(res, mk_dt_emit_platform, fdt);
 	if (!ret)
 		ret = fdt_end_node(fdt);	/* /resources */
 	if (!ret && pool)
@@ -1044,12 +1038,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		if (instance == mk_self && mk_spawned()) {
 			ret = mk_dt_emit_own_devices(fdt);
 		} else {
-			if (pool)
-				ret = mk_pool_read_devices(mk_dt_emit_pool_bridges,
-							   fdt);
-			else
-				ret = mk_dt_emit_host_bridges(&instance->res.pci_devices,
-							      fdt);
+			ret = mk_resources_read(res, mk_dt_emit_bridges, fdt);
 			if (!ret)
 				ret = mk_virtio_emit_nodes(instance, fdt);
 		}
