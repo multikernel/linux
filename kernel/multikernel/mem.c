@@ -68,7 +68,7 @@ phys_addr_t mk_instance_pool_alloc(struct mk_instance *instance, size_t size,
 
 	r.align = roundup_pow_of_two(max_t(size_t, align, PAGE_SIZE));
 
-	guard(mutex)(&instance->pool_lock);
+	guard(mutex)(&mk_resources_lock);
 	list_for_each_entry(region, &instance->res.memory, list) {
 		if (!region->alloc || region->res.end < min ||
 		    region->res.start > max)
@@ -86,7 +86,7 @@ void mk_instance_pool_free(struct mk_instance *instance, phys_addr_t phys,
 {
 	struct mk_range *region;
 
-	guard(mutex)(&instance->pool_lock);
+	guard(mutex)(&mk_resources_lock);
 	region = mk_range_find(&instance->res.memory, phys);
 	if (region && region->alloc)
 		gen_pool_free(region->alloc, phys, size);
@@ -97,6 +97,7 @@ static struct mk_range *mk_instance_find_region(struct mk_instance *instance,
 {
 	struct mk_range *region;
 
+	lockdep_assert_held(&mk_resources_lock);
 	region = mk_range_find(&instance->res.memory, phys_addr);
 	if (region && region->res.start == phys_addr &&
 	    resource_size(&region->res) == size)
@@ -139,7 +140,7 @@ static int mk_instance_add_region(struct mk_instance *instance,
 	if (ret)
 		goto err_remove;
 
-	scoped_guard(mutex, &instance->pool_lock)
+	scoped_guard(mutex, &mk_resources_lock)
 		list_add_tail(&region->list, &instance->res.memory);
 	instance->next_region++;
 	return 0;
@@ -157,9 +158,10 @@ err_free:
 static void mk_instance_del_region(struct mk_instance *instance,
 				   struct mk_range *region)
 {
-	scoped_guard(mutex, &instance->pool_lock)
+	scoped_guard(mutex, &mk_resources_lock) {
 		list_del(&region->list);
-	WARN_ON(mk_range_close(region));
+		WARN_ON(mk_range_close(region));
+	}
 	if (region->res.parent)
 		remove_resource(&region->res);
 	mk_pool_mem_free(region->res.start, resource_size(&region->res));
@@ -283,6 +285,7 @@ int mk_instance_begin_memory_removal(struct mk_instance *instance,
 	phys_addr_t end = phys_addr + size - 1;
 	int ret;
 
+	guard(mutex)(&mk_resources_lock);
 	region = mk_instance_find_region(instance, phys_addr, size);
 	if (!region) {
 		pr_warn("%pa-%pa is not a memory region of instance %d (%s)\n",
@@ -290,8 +293,7 @@ int mk_instance_begin_memory_removal(struct mk_instance *instance,
 		return -ENOENT;
 	}
 
-	scoped_guard(mutex, &instance->pool_lock)
-		ret = mk_range_close(region);
+	ret = mk_range_close(region);
 	if (ret)
 		pr_err("%pa-%pa stays with instance %d (%s): its kernel image or control block lives there\n",
 		       &phys_addr, &end, instance->id, instance->name);
@@ -310,13 +312,10 @@ void mk_instance_abort_memory_removal(struct mk_instance *instance,
 	struct mk_range *region;
 	phys_addr_t end = phys_addr + size - 1;
 
+	guard(mutex)(&mk_resources_lock);
 	region = mk_instance_find_region(instance, phys_addr, size);
-	if (!region)
-		return;
-
-	guard(mutex)(&instance->pool_lock);
 	/* Still the instance's own and handed back with it, just not allocatable */
-	if (!region->alloc && mk_range_open(region, NUMA_NO_NODE))
+	if (region && !region->alloc && mk_range_open(region, NUMA_NO_NODE))
 		pr_warn("instance %d (%s) keeps %pa-%pa without allocating from it\n",
 			instance->id, instance->name, &phys_addr, &end);
 }
@@ -332,8 +331,11 @@ void mk_instance_abort_memory_removal(struct mk_instance *instance,
 void mk_instance_finish_memory_removal(struct mk_instance *instance,
 				       phys_addr_t phys_addr, size_t size)
 {
-	mk_instance_del_region(instance,
-			       mk_instance_find_region(instance, phys_addr, size));
+	struct mk_range *region;
+
+	scoped_guard(mutex, &mk_resources_lock)
+		region = mk_instance_find_region(instance, phys_addr, size);
+	mk_instance_del_region(instance, region);
 }
 
 /**

@@ -32,7 +32,7 @@ static int mk_vring_snapshot_ranges(struct mk_vring *r, struct mk_instance *inst
 	struct mk_range *region;
 	unsigned int n = 0;
 
-	mutex_lock(&mk_instance_mutex);
+	mutex_lock(&mk_resources_lock);
 	list_for_each_entry(region, &instance->res.memory, list)
 		n++;
 	r->ranges = kcalloc(n, sizeof(*r->ranges), GFP_KERNEL);
@@ -43,7 +43,7 @@ static int mk_vring_snapshot_ranges(struct mk_vring *r, struct mk_instance *inst
 			r->nranges++;
 		}
 	}
-	mutex_unlock(&mk_instance_mutex);
+	mutex_unlock(&mk_resources_lock);
 	if (!r->ranges)
 		return -ENOMEM;
 

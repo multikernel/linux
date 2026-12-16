@@ -113,7 +113,6 @@ static inline struct mk_range *mk_range_find(const struct list_head *ranges,
 }
 
 /* resources.c */
-extern struct mutex mk_resources_lock;
 void mk_resources_init(struct mk_resources *res);
 void mk_resources_free_devices(struct mk_resources *res);
 void mk_resources_free(struct mk_resources *res);

@@ -462,7 +462,7 @@ static int mk_dt_pool_members(struct mk_cpu_set *members)
 		if (ret)
 			break;
 		if (instance != mk_self)
-			ret = mk_cpu_set_add_all(members, &instance->res.cpus);
+			ret = mk_cpus_snapshot(&instance->res, members);
 	}
 	return ret;
 }
@@ -587,6 +587,7 @@ static int mk_dt_emit_instance_memory(struct mk_instance *instance, void *fdt)
 	u64 total_size = 0;
 	int ret;
 
+	guard(mutex)(&mk_resources_lock);
 	if (list_empty(&instance->res.memory))
 		return 0;
 
@@ -953,6 +954,11 @@ static int mk_dt_emit_own_devices(void *fdt)
 }
 #endif
 
+static int mk_dt_emit_cpus(const struct mk_resources *res, void *fdt)
+{
+	return mk_dt_emit_cpu_prop(fdt, "cpus", &res->cpus);
+}
+
 static int mk_dt_emit_platform(const struct mk_resources *res, void *fdt)
 {
 	return mk_dt_emit_devices(&res->platform_devices, fdt);
@@ -1018,7 +1024,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 	} else {
 		ret = mk_dt_emit_instance_memory(instance, fdt);
 		if (!ret)
-			ret = mk_dt_emit_cpu_prop(fdt, "cpus", &instance->res.cpus);
+			ret = mk_resources_read(res, mk_dt_emit_cpus, fdt);
 	}
 	if (ret)
 		return ret;

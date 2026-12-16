@@ -63,6 +63,7 @@ static int mk_dtb_add_memory(void *fdt, struct mk_instance *instance)
 	char name[32];
 	int node, ret;
 
+	guard(mutex)(&mk_resources_lock);
 	list_for_each_entry(region, &instance->res.memory, list) {
 		u64 reg[2] = { region->res.start, resource_size(&region->res) };
 

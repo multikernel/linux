@@ -430,7 +430,11 @@ struct mk_chunk {
  * @platform_devices: struct mk_platform_device
  * @memory: struct mk_range
  *
- * The holders are the pool, each instance, and this kernel itself.
+ * The holders are the pool, each instance, and this kernel itself. Every
+ * change is made under mk_resources_lock, and so is every allocation from
+ * a range. A reader takes the lock too, unless it runs as part of
+ * starting, stopping or changing the instance it reads: those are the
+ * operations that change what an instance has, and they do not overlap.
  */
 struct mk_resources {
 	struct mk_cpu_set cpus;
@@ -438,6 +442,8 @@ struct mk_resources {
 	struct list_head platform_devices;
 	struct list_head memory;
 };
+
+extern struct mutex mk_resources_lock;
 
 /*
  * The park world's one lock: every CPU start and park confirmation.
@@ -591,8 +597,6 @@ struct mk_instance {
 	/* What it holds; its memory is the regions it was given */
 	struct mk_resources res;
 	unsigned int next_region;          /* Number the next region is named by */
-	/* The region list, and allocations against a region leaving it */
-	struct mutex pool_lock;
 
 	struct list_head virtio_devices;     /* struct mk_virtio_dev, served by the host */
 	int virtio_device_count;
