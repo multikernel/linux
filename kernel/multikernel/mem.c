@@ -161,12 +161,6 @@ struct resource *mk_pool_chunk_resource(phys_addr_t addr)
 	return chunk ? &chunk->res : NULL;
 }
 
-bool mk_pool_mem_empty(void)
-{
-	guard(mutex)(&mk_mem.lock);
-	return list_empty(&mk_mem.chunks);
-}
-
 /**
  * mk_pool_for_each_chunk() - Run a callback over every pool chunk
  * @fn: callback, stops the walk when it returns non-zero
@@ -799,6 +793,7 @@ int mk_pool_mem_claim(phys_addr_t start, size_t size, int node)
 	if (!chunk)
 		return -ENOMEM;
 	mk_chunk_init(chunk, MK_POOL_CHUNK_NAME, start, size, node);
+	chunk->claimed = true;
 	ret = request_resource(&iomem_resource, &chunk->res) ? -EBUSY : 0;
 	if (!ret) {
 		ret = mk_pool_chunk_add(chunk);
@@ -848,4 +843,43 @@ int mk_pool_mem_shrink(phys_addr_t start, size_t size)
 
 	mk_chunk_return(chunk);
 	return 0;
+}
+
+/**
+ * mk_pool_mem_undo() - Take every chunk out of the pool the way it came
+ *
+ * For a baseline that failed. A grown chunk goes back to this kernel. A
+ * claimed one was never this kernel's, so it is only let go, and can be
+ * claimed again.
+ *
+ * Return: 0 when the pool is empty, -EBUSY when a chunk holds an
+ * allocation and stays.
+ */
+int mk_pool_mem_undo(void)
+{
+	struct mk_chunk *chunk, *tmp;
+	LIST_HEAD(gone);
+	int ret = 0;
+
+	scoped_guard(mutex, &mk_mem.lock) {
+		list_for_each_entry_safe(chunk, tmp, &mk_mem.chunks, list) {
+			if (gen_pool_remove_chunk(mk_mem.node_pools[chunk->node],
+						  chunk->res.start,
+						  resource_size(&chunk->res)))
+				ret = -EBUSY;
+			else
+				list_move(&chunk->list, &gone);
+		}
+	}
+
+	list_for_each_entry_safe(chunk, tmp, &gone, list) {
+		list_del(&chunk->list);
+		if (chunk->claimed) {
+			release_resource(&chunk->res);
+			kfree(chunk);
+		} else {
+			mk_chunk_return(chunk);
+		}
+	}
+	return ret;
 }

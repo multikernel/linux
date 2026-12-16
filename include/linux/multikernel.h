@@ -396,12 +396,14 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn);
  * @list: link in the pool's chunk list, unused while the chunk is not pooled
  * @node: NUMA node the chunk was taken from
  * @movable: taken from ZONE_MOVABLE, and onlined there when it is returned
+ * @claimed: was never this kernel's RAM, see mk_pool_mem_claim()
  * @res: /proc/iomem resource, parent of every instance region carved out of it
  */
 struct mk_chunk {
 	struct list_head list;
 	int node;
 	bool movable;
+	bool claimed;
 	struct resource res;
 };
 
@@ -419,6 +421,7 @@ void mk_chunk_return(struct mk_chunk *chunk);
 int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base);
 int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_shrink(phys_addr_t start, size_t size);
+int mk_pool_mem_undo(void);
 int mk_chunk_map(phys_addr_t start, size_t size);
 void mk_chunk_unmap(phys_addr_t start, size_t size);
 phys_addr_t mk_pool_mem_zalloc(size_t size);
@@ -426,7 +429,6 @@ void mk_pool_mem_zfree(phys_addr_t phys, size_t size);
 phys_addr_t mk_pool_mem_alloc(size_t size, int node);
 void mk_pool_mem_free(phys_addr_t addr, size_t size);
 struct resource *mk_pool_chunk_resource(phys_addr_t addr);
-bool mk_pool_mem_empty(void);
 int mk_pool_for_each_chunk(int (*fn)(struct mk_chunk *, void *), void *data);
 
 

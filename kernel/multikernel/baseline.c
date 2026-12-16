@@ -171,23 +171,6 @@ static void mk_baseline_clear_resources(void)
 	mk_self->platform_devices_valid = false;
 }
 
-/* CPUs this kernel gave up; the ones it never booted are always there */
-static bool mk_baseline_pool_has_cpus(void)
-{
-	struct mk_cpu_set *free = mk_cpu_set_alloc();
-	mk_phys_cpu_t cpu_id;
-	bool given = false;
-	unsigned int i;
-
-	if (!free || mk_pool_cpus_snapshot(free))
-		given = true;
-
-	mk_cpu_set_for_each(i, cpu_id, free)
-		given |= !mk_arch_cpu_unclaimed(cpu_id);
-	mk_cpu_set_free(free);
-	return given;
-}
-
 static int mk_baseline_validate_cpus(const struct mk_cpu_set *requested)
 {
 	mk_phys_cpu_t phys_cpu_id;
@@ -475,29 +458,52 @@ static int mk_baseline_parse(const void *fdt, int resources_node,
 	return mk_baseline_validate_cpus(baseline->cpus);
 }
 
+/*
+ * Give back what a baseline that failed has moved, so that another can
+ * be tried. If some of it does not come back, this kernel has a pool
+ * after all, and an overlay has to sort it out.
+ */
+static void mk_baseline_undo(const struct mk_cpu_set *requested)
+{
+	mk_phys_cpu_t cpu_id;
+	bool undone = true;
+	unsigned int i;
+
+	mk_cpu_set_for_each(i, cpu_id, requested) {
+		if (mk_pool_cpu_is_free(cpu_id) &&
+		    mk_pool_cpu_remove(cpu_id, NUMA_NO_NODE, 0))
+			undone = false;
+	}
+	if (mk_pool_mem_undo())
+		undone = false;
+
+	if (!undone) {
+		pr_err("Baseline: not everything it moved came back, the rest stays in the pool\n");
+		mk_pool_activate();
+	}
+}
+
 /* The CPUs come last: they need somewhere to park */
 static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 {
 	int ret;
 
-	mk_pool_activate();
-
 	ret = mk_baseline_grow_pool(baseline->mem, baseline->nr_mem);
-	if (ret)
-		return ret;
-
-	ret = mk_arch_park_setup();
+	if (!ret) {
+		ret = mk_arch_park_setup();
+		if (ret)
+			pr_err("Baseline park setup failed: %d\n", ret);
+	}
+	if (!ret)
+		ret = mk_baseline_initialize_cpus(baseline->cpus);
 	if (ret) {
-		pr_err("Baseline park setup failed: %d\n", ret);
+		mk_baseline_undo(baseline->cpus);
 		return ret;
 	}
 
-	ret = mk_baseline_initialize_cpus(baseline->cpus);
-	if (ret)
-		return ret;
-
 	mk_baseline_discover_cpus();
 	mk_baseline_initialize_devices(&baseline->pci_devices);
+	mk_pool_activate();
 	return 0;
 }
 
@@ -513,8 +519,7 @@ int mk_baseline_apply(const void *fdt)
 		return -EINVAL;
 	}
 
-	if (!mk_pool_mem_empty() || mk_baseline_pool_has_cpus() ||
-	    mk_self->pci_device_count) {
+	if (mk_pool_active()) {
 		pr_err("Baseline already applied; change the pool with an overlay targeting /resources\n");
 		return -EBUSY;
 	}
