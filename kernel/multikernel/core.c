@@ -488,8 +488,8 @@ static int mk_instance_reserve_virtio_devices(struct mk_instance *instance,
 static int mk_instance_reserve_memory(struct mk_instance *instance,
 				      const struct mk_dt_config *config)
 {
-	return mk_instance_alloc_memory(instance, config->memory_size,
-					config->numa_node);
+	return mk_instance_alloc_memory(instance, config->mem.size,
+					config->mem.node);
 }
 
 /**
@@ -550,17 +550,17 @@ int mk_instance_reserve_resources(struct mk_instance *instance,
 		return ret;
 
 	/* None of these keeps the instance from being created */
-	ret = mk_instance_take_cpus(instance, config->cpus);
+	ret = mk_instance_take_cpus(instance, &config->res.cpus);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its CPUs: %d\n",
 			instance->id, instance->name, ret);
 
-	ret = mk_pci_move(pool, &instance->res, &config->pci_devices);
+	ret = mk_pci_move(pool, &instance->res, &config->res.pci_devices);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its PCI devices: %d\n",
 			instance->id, instance->name, ret);
 
-	ret = mk_platform_move(pool, &instance->res, &config->platform_devices);
+	ret = mk_platform_move(pool, &instance->res, &config->res.platform_devices);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its platform devices: %d\n",
 			instance->id, instance->name, ret);

@@ -42,7 +42,7 @@ void mk_resources_init(struct mk_resources *res)
 }
 
 /* Forget the devices; where they are bound is not changed */
-void mk_resources_free_devices(struct mk_resources *res)
+static void mk_resources_free_devices(struct mk_resources *res)
 {
 	struct mk_platform_device *plat_dev, *plat_tmp;
 	struct mk_pci_device *pci_dev, *pci_tmp;
@@ -472,13 +472,6 @@ static struct mk_platform_device *mk_platform_find(const struct list_head *devic
 			return dev;
 	}
 	return NULL;
-}
-
-/* @dev is the holder's from here on */
-void mk_platform_insert(struct mk_resources *res, struct mk_platform_device *dev)
-{
-	guard(mutex)(&mk_resources_lock);
-	list_add_tail(&dev->list, &res->platform_devices);
 }
 
 /**

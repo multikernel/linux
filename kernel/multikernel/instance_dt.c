@@ -126,14 +126,14 @@ static int __init mk_restore_instance_cpus(struct mk_dt_config *config)
 	unsigned int i;
 	cpumask_var_t new_present;
 
-	if (mk_cpu_set_empty(config->cpus))
+	if (mk_cpu_set_empty(&config->res.cpus))
 		return 0;
 
 	if (!alloc_cpumask_var(&new_present, GFP_KERNEL))
 		return -ENOMEM;
 
 	cpumask_clear(new_present);
-	mk_cpu_set_for_each(i, phys_cpu_id, config->cpus) {
+	mk_cpu_set_for_each(i, phys_cpu_id, &config->res.cpus) {
 		int logical_cpu = arch_cpu_from_physical_id(phys_cpu_id);
 
 		if (logical_cpu >= 0)
@@ -181,7 +181,7 @@ static int __init mk_copy_platform_devices(const struct mk_dt_config *config,
 {
 	struct mk_platform_device *src_dev, *dst_dev;
 
-	list_for_each_entry(src_dev, &config->platform_devices, list) {
+	list_for_each_entry(src_dev, &config->res.platform_devices, list) {
 		dst_dev = kmemdup(src_dev, sizeof(*src_dev), GFP_KERNEL);
 		if (!dst_dev)
 			return -ENOMEM;
@@ -308,11 +308,9 @@ static struct mk_instance * __init mk_self_from_config(int id, const char *name,
 	if (!instance)
 		return ERR_PTR(-ENOMEM);
 
-	if (config->cpus) {
-		ret = mk_cpu_set_copy(&instance->res.cpus, config->cpus);
-		if (ret)
-			goto err_free;
-	}
+	ret = mk_cpu_set_copy(&instance->res.cpus, &config->res.cpus);
+	if (ret)
+		goto err_free;
 
 	/* The tree is the record of this kernel's PCI devices; that list stays empty */
 	ret = mk_copy_platform_devices(config, instance);

@@ -28,37 +28,20 @@
 void mk_dt_config_init(struct mk_dt_config *config)
 {
 	memset(config, 0, sizeof(*config));
-	config->numa_node = NUMA_NO_NODE;
-	INIT_LIST_HEAD(&config->pci_devices);
-	INIT_LIST_HEAD(&config->platform_devices);
+	config->mem.node = NUMA_NO_NODE;
+	mk_resources_init(&config->res);
 	INIT_LIST_HEAD(&config->virtio_devices);
-
-	config->cpus = mk_cpu_set_alloc();
-	if (!config->cpus)
-		pr_warn("No memory for a CPU set, CPU assignment disabled\n");
 }
 
 void mk_dt_config_free(struct mk_dt_config *config)
 {
-	struct mk_pci_device *pci_dev, *tmp_pci;
-	struct mk_platform_device *plat_dev, *tmp_plat;
 	struct mk_virtio_dev *vdev, *tmp_vdev;
 
 	list_for_each_entry_safe(vdev, tmp_vdev, &config->virtio_devices, list) {
 		list_del(&vdev->list);
 		kfree(vdev);
 	}
-	list_for_each_entry_safe(pci_dev, tmp_pci, &config->pci_devices, list) {
-		list_del(&pci_dev->list);
-		kfree(pci_dev);
-	}
-	list_for_each_entry_safe(plat_dev, tmp_plat, &config->platform_devices, list) {
-		list_del(&plat_dev->list);
-		kfree(plat_dev);
-	}
-
-	mk_cpu_set_free(config->cpus);
-	config->cpus = NULL;
+	mk_resources_free(&config->res);
 }
 
 static int mk_dt_parse_memory(const void *fdt, int node,
@@ -85,7 +68,7 @@ static int mk_dt_parse_memory(const void *fdt, int node,
 		return -EINVAL;
 	}
 
-	config->memory_size = size;
+	config->mem.size = size;
 	return 0;
 }
 
@@ -113,7 +96,7 @@ static int mk_dt_parse_numa(const void *fdt, int node,
 		return -EINVAL;
 	}
 
-	config->numa_node = nid;
+	config->mem.node = nid;
 	return 0;
 }
 
@@ -122,9 +105,6 @@ static int mk_dt_parse_cpus(const void *fdt, int node,
 {
 	const fdt64_t *prop;
 	int len, i, ret;
-
-	if (!config->cpus)
-		return 0;
 
 	prop = fdt_getprop(fdt, node, MK_DT_RESOURCE_CPUS, &len);
 	if (!prop)
@@ -136,9 +116,9 @@ static int mk_dt_parse_cpus(const void *fdt, int node,
 		return -EINVAL;
 	}
 
-	mk_cpu_set_clear(config->cpus);
+	mk_cpu_set_clear(&config->res.cpus);
 	for (i = 0; i < len / sizeof(*prop); i++) {
-		ret = mk_cpu_set_add(config->cpus, fdt64_to_cpu(prop[i]));
+		ret = mk_cpu_set_add(&config->res.cpus, fdt64_to_cpu(prop[i]));
 		if (ret)
 			return ret;
 	}
@@ -173,7 +153,7 @@ static int mk_dt_add_pci_device(const void *fdt, int node,
 	pci_dev->slot = PCI_SLOT(devfn);
 	pci_dev->func = PCI_FUNC(devfn);
 
-	list_add_tail(&pci_dev->list, &config->pci_devices);
+	list_add_tail(&pci_dev->list, &config->res.pci_devices);
 	return 0;
 }
 
@@ -289,7 +269,7 @@ static int mk_dt_parse_platform_device(const void *fdt, int node,
 	if (name)
 		strscpy(plat_dev->name, name);
 
-	list_add_tail(&plat_dev->list, &config->platform_devices);
+	list_add_tail(&plat_dev->list, &config->res.platform_devices);
 	return 0;
 }
 

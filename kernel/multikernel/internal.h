@@ -114,7 +114,6 @@ static inline struct mk_range *mk_range_find(const struct list_head *ranges,
 
 /* resources.c */
 void mk_resources_init(struct mk_resources *res);
-void mk_resources_free_devices(struct mk_resources *res);
 void mk_resources_free(struct mk_resources *res);
 int mk_resources_read(const struct mk_resources *res,
 		      int (*fn)(const struct mk_resources *res, void *data),
@@ -134,7 +133,6 @@ int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 		const struct list_head *requested);
 int mk_pci_move_one(struct mk_resources *from, struct mk_resources *to,
 		    u16 domain, u8 bus, u8 devfn);
-void mk_platform_insert(struct mk_resources *res, struct mk_platform_device *dev);
 int mk_platform_move(struct mk_resources *from, struct mk_resources *to,
 		     const struct list_head *requested);
 
@@ -149,7 +147,6 @@ int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size);
 bool mk_baseline_applied(void);
 void mk_baseline_set_applied(void);
 struct mk_resources *mk_pool_resources(void);
-void mk_pool_devices_clear(void);
 
 /*
  * Move primitives between this kernel and the pool it manages. Valid

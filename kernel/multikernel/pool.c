@@ -50,13 +50,6 @@ struct mk_resources *mk_pool_resources(void)
 	return &mk_pool.res;
 }
 
-/* Forget the devices listed as free; where they are bound is not changed */
-void mk_pool_devices_clear(void)
-{
-	guard(mutex)(&mk_resources_lock);
-	mk_resources_free_devices(&mk_pool.res);
-}
-
 static struct mk_chunk *mk_pool_chunk_find(phys_addr_t addr)
 {
 	struct mk_range *range;

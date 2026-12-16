@@ -445,6 +445,20 @@ struct mk_resources {
 
 extern struct mutex mk_resources_lock;
 
+/**
+ * struct mk_mem_request - memory asked for, where a holder has ranges
+ * @base: the range to claim when @claim, else unused
+ * @size: bytes
+ * @node: NUMA node to take it from, NUMA_NO_NODE for any
+ * @claim: the memory is at @base and no kernel runs on it
+ */
+struct mk_mem_request {
+	u64 base;
+	u64 size;
+	int node;
+	bool claim;
+};
+
 /*
  * The park world's one lock: every CPU start and park confirmation.
  * Spawn, hotplug repark and parked-confirmation run from different
@@ -564,20 +578,9 @@ struct mk_virtio_dev {
  * parsed from device tree blobs.
  */
 struct mk_dt_config {
-	/* Memory requirements */
-	size_t memory_size;              /* Total memory size required */
-
-	/* CPU resources */
-	struct mk_cpu_set *cpus;         /* Set of physical CPU IDs */
-
-	/* NUMA node the instance memory comes from, NUMA_NO_NODE if any */
-	int numa_node;
-
-	/* PCI device resources */
-	struct list_head pci_devices;    /* List of struct mk_pci_device */
-
-	/* Platform device resources */
-	struct list_head platform_devices;   /* List of struct mk_platform_device */
+	/* The CPUs and devices asked for; memory is asked for by size */
+	struct mk_resources res;
+	struct mk_mem_request mem;
 
 	struct list_head virtio_devices;     /* List of struct mk_virtio_dev */
 	int virtio_device_count;

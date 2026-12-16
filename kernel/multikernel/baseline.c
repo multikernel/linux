@@ -26,19 +26,11 @@
 
 #define MK_BASELINE_MAX_MEM_REQS MAX_NUMNODES
 
-struct mk_baseline_mem_req {
-	u64 base;		/* a range to claim when @claim, else unused */
-	u64 size;
-	int node;
-	bool claim;
-};
-
 /* What a baseline asks for, parsed and checked before any of it is moved */
 struct mk_baseline {
-	struct mk_cpu_set *cpus;
-	struct mk_baseline_mem_req *mem;
+	struct mk_resources res;	/* CPUs and devices; no memory here */
+	struct mk_mem_request *mem;
 	int nr_mem;
-	struct list_head pci_devices;
 };
 
 static int mk_baseline_parse_cpus(const void *fdt, int resources_node,
@@ -72,7 +64,7 @@ static int mk_baseline_parse_cpus(const void *fdt, int resources_node,
 }
 
 static int mk_baseline_parse_memory(const void *fdt, int resources_node,
-				    struct mk_baseline_mem_req *reqs, int max)
+				    struct mk_mem_request *reqs, int max)
 {
 	int node, n = 0, len;
 
@@ -140,23 +132,6 @@ static int mk_baseline_parse_memory(const void *fdt, int resources_node,
 	}
 
 	return n;
-}
-
-static void mk_baseline_free_pci_list(struct list_head *pci_list)
-{
-	struct mk_pci_device *pci_dev, *tmp;
-
-	list_for_each_entry_safe(pci_dev, tmp, pci_list, list) {
-		list_del(&pci_dev->list);
-		kfree(pci_dev);
-	}
-}
-
-/* What a baseline that failed part of the way may have left on this kernel */
-static void mk_baseline_clear_resources(void)
-{
-	mk_instance_free_memory(mk_self);
-	mk_pool_devices_clear();
 }
 
 static int mk_baseline_validate_cpus(const struct mk_cpu_set *requested)
@@ -241,7 +216,8 @@ static int mk_baseline_parse_pci_device(const void *fdt, int dev_node,
 }
 
 static int mk_baseline_parse_platform_device(const void *fdt, int dev_node,
-					     const char *dev_name)
+					     const char *dev_name,
+					     struct list_head *platform_list)
 {
 	struct mk_platform_device *plat_dev;
 	const char *device_name;
@@ -253,12 +229,12 @@ static int mk_baseline_parse_platform_device(const void *fdt, int dev_node,
 	device_name = fdt_getprop(fdt, dev_node, "device-name", NULL);
 	strscpy(plat_dev->name, device_name ?: dev_name, sizeof(plat_dev->name));
 
-	mk_platform_insert(mk_pool_resources(), plat_dev);
+	list_add_tail(&plat_dev->list, platform_list);
 	return 0;
 }
 
 static int mk_baseline_parse_devices(const void *fdt, int resources_node,
-				     struct list_head *pci_list)
+				     struct mk_resources *res)
 {
 	int devices_node, dev_node, ret;
 
@@ -279,10 +255,11 @@ static int mk_baseline_parse_devices(const void *fdt, int resources_node,
 
 		if (!strcmp(device_type, "pci")) {
 			ret = mk_baseline_parse_pci_device(fdt, dev_node, dev_name,
-							   pci_list);
+							   &res->pci_devices);
 		} else if (!strcmp(device_type, "platform")) {
 			ret = mk_baseline_parse_platform_device(fdt, dev_node,
-								dev_name);
+								dev_name,
+								&res->platform_devices);
 		} else {
 			pr_warn("Unknown device-type '%s' for device '%s', skipping\n",
 				device_type, dev_name);
@@ -295,7 +272,7 @@ static int mk_baseline_parse_devices(const void *fdt, int resources_node,
 	return 0;
 }
 
-static int mk_baseline_grow_pool(const struct mk_baseline_mem_req *reqs, int n)
+static int mk_baseline_grow_pool(const struct mk_mem_request *reqs, int n)
 {
 	int i, ret;
 
@@ -402,23 +379,16 @@ static void mk_baseline_initialize_devices(struct list_head *pci_list)
 
 static int mk_baseline_alloc(struct mk_baseline *baseline)
 {
-	INIT_LIST_HEAD(&baseline->pci_devices);
+	mk_resources_init(&baseline->res);
 	baseline->nr_mem = 0;
 	baseline->mem = kcalloc(MK_BASELINE_MAX_MEM_REQS, sizeof(*baseline->mem),
 				GFP_KERNEL);
-	baseline->cpus = mk_cpu_set_alloc();
-	if (baseline->mem && baseline->cpus)
-		return 0;
-
-	mk_cpu_set_free(baseline->cpus);
-	kfree(baseline->mem);
-	return -ENOMEM;
+	return baseline->mem ? 0 : -ENOMEM;
 }
 
 static void mk_baseline_free(struct mk_baseline *baseline)
 {
-	mk_baseline_free_pci_list(&baseline->pci_devices);
-	mk_cpu_set_free(baseline->cpus);
+	mk_resources_free(&baseline->res);
 	kfree(baseline->mem);
 }
 
@@ -428,7 +398,7 @@ static int mk_baseline_parse(const void *fdt, int resources_node,
 {
 	int ret;
 
-	ret = mk_baseline_parse_cpus(fdt, resources_node, baseline->cpus);
+	ret = mk_baseline_parse_cpus(fdt, resources_node, &baseline->res.cpus);
 	if (ret)
 		return ret;
 
@@ -438,12 +408,11 @@ static int mk_baseline_parse(const void *fdt, int resources_node,
 		return ret;
 	baseline->nr_mem = ret;
 
-	ret = mk_baseline_parse_devices(fdt, resources_node,
-					&baseline->pci_devices);
+	ret = mk_baseline_parse_devices(fdt, resources_node, &baseline->res);
 	if (ret)
 		return ret;
 
-	return mk_baseline_validate_cpus(baseline->cpus);
+	return mk_baseline_validate_cpus(&baseline->res.cpus);
 }
 
 /*
@@ -489,14 +458,16 @@ static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 
 	ret = mk_baseline_grow_pool(baseline->mem, baseline->nr_mem);
 	if (!ret)
-		ret = mk_baseline_initialize_cpus(baseline->cpus);
+		ret = mk_baseline_initialize_cpus(&baseline->res.cpus);
 	if (ret) {
-		mk_baseline_undo(baseline->cpus);
+		mk_baseline_undo(&baseline->res.cpus);
 		return ret;
 	}
 
 	mk_baseline_discover_cpus();
-	mk_baseline_initialize_devices(&baseline->pci_devices);
+	mk_baseline_initialize_devices(&baseline->res.pci_devices);
+	/* They are not bound to anything here, so listing them is all it takes */
+	mk_platform_move(&baseline->res, mk_pool_resources(), NULL);
 	mk_baseline_set_applied();
 	return 0;
 }
@@ -527,8 +498,6 @@ int mk_baseline_apply(const void *fdt)
 	ret = mk_baseline_alloc(&baseline);
 	if (ret)
 		return ret;
-
-	mk_baseline_clear_resources();
 
 	ret = mk_baseline_parse(fdt, resources_node, &baseline);
 	if (!ret)
