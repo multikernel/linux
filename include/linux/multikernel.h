@@ -394,7 +394,7 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn);
 /**
  * struct mk_range - physically contiguous memory with an allocator over it
  * @res: /proc/iomem resource of the range
- * @pool: allocator over the range, NULL while nothing may be allocated
+ * @alloc: allocator over the range, NULL while nothing may be allocated
  * @list: link in the list of whoever the range belongs to
  *
  * Memory is handed down in two steps: the pool allocates from its chunks to
@@ -404,7 +404,7 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn);
  */
 struct mk_range {
 	struct resource res;
-	struct gen_pool *pool;
+	struct gen_pool *alloc;
 	struct list_head list;
 };
 

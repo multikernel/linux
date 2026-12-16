@@ -80,20 +80,20 @@ static inline int mk_range_open(struct mk_range *range, int node)
 		gen_pool_destroy(pool);
 		return -ENOMEM;
 	}
-	range->pool = pool;
+	range->alloc = pool;
 	return 0;
 }
 
 /* Take the allocator away again, unless something is allocated from it */
 static inline int mk_range_close(struct mk_range *range)
 {
-	if (!range->pool)
+	if (!range->alloc)
 		return 0;
-	if (gen_pool_avail(range->pool) != gen_pool_size(range->pool))
+	if (gen_pool_avail(range->alloc) != gen_pool_size(range->alloc))
 		return -EBUSY;
 
-	gen_pool_destroy(range->pool);
-	range->pool = NULL;
+	gen_pool_destroy(range->alloc);
+	range->alloc = NULL;
 	return 0;
 }
 
@@ -110,8 +110,8 @@ static inline struct mk_range *mk_range_find(const struct list_head *ranges,
 
 /* pool.c */
 int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size);
-bool mk_pool_active(void);
-void mk_pool_activate(void);
+bool mk_baseline_applied(void);
+void mk_baseline_set_applied(void);
 bool mk_pool_cpu_is_free(mk_phys_cpu_t cpu_id);
 int mk_pool_cpus_reserve(unsigned int nr);
 int mk_pool_cpu_insert(mk_phys_cpu_t cpu_id);
@@ -143,7 +143,7 @@ int mk_pool_read_devices(int (*fn)(const struct list_head *pci_devices,
 
 /*
  * Move primitives between this kernel and the pool it manages. Valid
- * only in a kernel that manages one, see mk_pool_active().
+ * only in a kernel that manages one, see mk_baseline_applied().
  */
 int mk_pool_cpu_add(mk_phys_cpu_t cpu_id);
 int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags);

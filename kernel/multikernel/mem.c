@@ -70,10 +70,10 @@ phys_addr_t mk_instance_pool_alloc(struct mk_instance *instance, size_t size,
 
 	guard(mutex)(&instance->pool_lock);
 	list_for_each_entry(region, &instance->memory_regions, list) {
-		if (!region->pool || region->res.end < min ||
+		if (!region->alloc || region->res.end < min ||
 		    region->res.start > max)
 			continue;
-		addr = gen_pool_alloc_algo(region->pool, size,
+		addr = gen_pool_alloc_algo(region->alloc, size,
 					   mk_region_algo_range, &r);
 		if (addr)
 			return addr;
@@ -88,8 +88,8 @@ void mk_instance_pool_free(struct mk_instance *instance, phys_addr_t phys,
 
 	guard(mutex)(&instance->pool_lock);
 	region = mk_range_find(&instance->memory_regions, phys);
-	if (region && region->pool)
-		gen_pool_free(region->pool, phys, size);
+	if (region && region->alloc)
+		gen_pool_free(region->alloc, phys, size);
 }
 
 static struct mk_range *mk_instance_find_region(struct mk_instance *instance,
@@ -316,7 +316,7 @@ void mk_instance_abort_memory_removal(struct mk_instance *instance,
 
 	guard(mutex)(&instance->pool_lock);
 	/* Still the instance's own and handed back with it, just not allocatable */
-	if (!region->pool && mk_range_open(region, NUMA_NO_NODE))
+	if (!region->alloc && mk_range_open(region, NUMA_NO_NODE))
 		pr_warn("instance %d (%s) keeps %pa-%pa without allocating from it\n",
 			instance->id, instance->name, &phys_addr, &end);
 }

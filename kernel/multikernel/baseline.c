@@ -465,7 +465,7 @@ static void mk_baseline_undo(const struct mk_cpu_set *requested)
 
 	if (!undone) {
 		pr_err("Baseline: not everything it moved came back, the rest stays in the pool\n");
-		mk_pool_activate();
+		mk_baseline_set_applied();
 	}
 }
 
@@ -495,7 +495,7 @@ static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 
 	mk_baseline_discover_cpus();
 	mk_baseline_initialize_devices(&baseline->pci_devices);
-	mk_pool_activate();
+	mk_baseline_set_applied();
 	return 0;
 }
 
@@ -511,7 +511,7 @@ int mk_baseline_apply(const void *fdt)
 		return -EINVAL;
 	}
 
-	if (mk_pool_active()) {
+	if (mk_baseline_applied()) {
 		pr_err("Baseline already applied; change the pool with an overlay targeting /resources\n");
 		return -EBUSY;
 	}

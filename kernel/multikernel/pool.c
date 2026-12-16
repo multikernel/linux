@@ -38,7 +38,7 @@
  * may be held, and those are serialised by mk_overlay_mutex.
  */
 static struct {
-	bool active;
+	bool baseline_applied;		/* Stays set when the pool empties */
 	struct mk_cpu_set cpus;		/* Parked, owned by nobody */
 	struct list_head pci_devices;	/* struct mk_pci_device */
 	struct list_head platform_devices; /* struct mk_platform_device */
@@ -51,14 +51,14 @@ static struct {
 	.lock = __MUTEX_INITIALIZER(mk_pool.lock),
 };
 
-bool mk_pool_active(void)
+bool mk_baseline_applied(void)
 {
-	return READ_ONCE(mk_pool.active);
+	return READ_ONCE(mk_pool.baseline_applied);
 }
 
-void mk_pool_activate(void)
+void mk_baseline_set_applied(void)
 {
-	WRITE_ONCE(mk_pool.active, true);
+	WRITE_ONCE(mk_pool.baseline_applied, true);
 }
 
 bool mk_pool_cpu_is_free(mk_phys_cpu_t cpu_id)
@@ -146,7 +146,7 @@ int mk_pool_cpus_lend(struct mk_instance *instance,
 	bool lendable = true;
 	int ret;
 
-	if (!cpus || !instance->cpus || !mk_pool_active())
+	if (!cpus || !instance->cpus)
 		return -EINVAL;
 	if (!nr)
 		return 0;
@@ -189,7 +189,7 @@ int mk_pool_cpus_return(struct mk_instance *instance,
 	bool owned = true;
 	int ret;
 
-	if (!cpus || !instance->cpus || !mk_pool_active())
+	if (!cpus || !instance->cpus)
 		return -EINVAL;
 	if (!nr)
 		return 0;
@@ -622,7 +622,7 @@ phys_addr_t mk_pool_mem_alloc(size_t size, int node)
 	list_for_each_entry(chunk, &mk_pool.chunks, range.list) {
 		if (node != NUMA_NO_NODE && chunk->node != node)
 			continue;
-		addr = gen_pool_alloc(chunk->range.pool, size);
+		addr = gen_pool_alloc(chunk->range.alloc, size);
 		if (addr)
 			return addr;
 	}
@@ -655,7 +655,7 @@ int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size)
 
 	guard(mutex)(&mk_pool.lock);
 	chunk = mk_pool_chunk_find(addr);
-	if (!chunk || gen_pool_alloc_algo(chunk->range.pool, size, mk_pool_algo_at,
+	if (!chunk || gen_pool_alloc_algo(chunk->range.alloc, size, mk_pool_algo_at,
 					  &start) != start)
 		return -EBUSY;
 	return chunk->node;
@@ -675,8 +675,8 @@ void mk_pool_mem_free(phys_addr_t addr, size_t size)
 
 	guard(mutex)(&mk_pool.lock);
 	chunk = mk_pool_chunk_find(addr);
-	if (chunk && gen_pool_has_addr(chunk->range.pool, addr, size))
-		gen_pool_free(chunk->range.pool, addr, size);
+	if (chunk && gen_pool_has_addr(chunk->range.alloc, addr, size))
+		gen_pool_free(chunk->range.alloc, addr, size);
 }
 
 /**

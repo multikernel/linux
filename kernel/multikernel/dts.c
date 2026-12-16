@@ -987,7 +987,7 @@ static int mk_dt_emit_pool_bridges(const struct list_head *pci_devices,
 int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		    int (*chosen)(void *fdt, void *data), void *data)
 {
-	bool pool = instance == mk_self && mk_pool_active();
+	bool pool = instance == mk_self && mk_baseline_applied();
 	int ret;
 
 	ret = fdt_create(fdt, size);
