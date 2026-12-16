@@ -173,7 +173,7 @@ static void mk_heap_release(struct dma_buf *dmabuf)
 	}
 
 	sg_free_table(&buffer->sg_table);
-	multikernel_free(buffer->phys_addr, buffer->len);
+	mk_pool_mem_free(buffer->phys_addr, buffer->len);
 	kfree(buffer);
 }
 
@@ -204,7 +204,7 @@ static struct dma_buf *mk_heap_allocate(struct dma_heap *heap,
 	len = PAGE_ALIGN(len);
 
 	/* Allocate from multikernel pool */
-	phys = multikernel_alloc(len, NUMA_NO_NODE);
+	phys = mk_pool_mem_alloc(len, NUMA_NO_NODE);
 	if (!phys)
 		return ERR_PTR(-ENOMEM);
 
@@ -266,7 +266,7 @@ err_free_sg:
 err_free_buffer:
 	kfree(buffer);
 err_free_mem:
-	multikernel_free(phys, len);
+	mk_pool_mem_free(phys, len);
 	return ERR_PTR(ret);
 }
 
@@ -283,7 +283,7 @@ static int __init mk_dma_heap_init(void)
 	/*
 	 * Register unconditionally: the pool is populated at runtime when
 	 * the baseline device tree is applied, long after initcalls run.
-	 * Allocations before that fail with -ENOMEM (multikernel_alloc()
+	 * Allocations before that fail with -ENOMEM (mk_pool_mem_alloc()
 	 * returns 0 while the pool is empty).
 	 */
 	exp_info.name = "multikernel";

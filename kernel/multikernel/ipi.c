@@ -92,7 +92,7 @@ int mk_instance_alloc_ring(struct mk_instance *instance)
 	if (instance->ipi_phys)
 		return 0;
 
-	ring = mk_pool_zalloc(sizeof(struct mk_shared_data));
+	ring = mk_pool_mem_zalloc(sizeof(struct mk_shared_data));
 	if (!ring)
 		return -ENOMEM;
 
@@ -116,7 +116,7 @@ void mk_instance_free_ring(struct mk_instance *instance)
 		instance->ipi_irq = 0;
 	}
 	mk_doorbell_destroy(instance);
-	mk_pool_zfree(instance->ipi_phys, sizeof(struct mk_shared_data));
+	mk_pool_mem_zfree(instance->ipi_phys, sizeof(struct mk_shared_data));
 	instance->ipi_data = NULL;
 	instance->ipi_phys = 0;
 }

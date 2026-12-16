@@ -170,7 +170,7 @@ int mk_instance_alloc_manifest(struct mk_instance *instance)
 	if (instance->manifest_phys)
 		return 0;
 
-	instance->manifest_phys = mk_pool_zalloc(MK_MANIFEST_SIZE);
+	instance->manifest_phys = mk_pool_mem_zalloc(MK_MANIFEST_SIZE);
 	return instance->manifest_phys ? 0 : -ENOMEM;
 }
 
@@ -179,7 +179,7 @@ static void mk_instance_free_manifest(struct mk_instance *instance)
 	if (!instance->manifest_phys)
 		return;
 
-	mk_pool_zfree(instance->manifest_phys, MK_MANIFEST_SIZE);
+	mk_pool_mem_zfree(instance->manifest_phys, MK_MANIFEST_SIZE);
 	instance->manifest_phys = 0;
 }
 

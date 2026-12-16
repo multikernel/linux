@@ -549,7 +549,7 @@ int mk_baseline_apply(const void *fdt)
 		return -EINVAL;
 	}
 
-	if (!mk_pool_empty() || mk_baseline_pool_has_cpus() ||
+	if (!mk_pool_mem_empty() || mk_baseline_pool_has_cpus() ||
 	    mk_self->pci_device_count) {
 		pr_err("Baseline already applied; change the pool with an overlay targeting /resources\n");
 		return -EBUSY;

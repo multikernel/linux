@@ -437,12 +437,12 @@ int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_shrink(phys_addr_t start, size_t size);
 int mk_chunk_map(phys_addr_t start, size_t size);
 void mk_chunk_unmap(phys_addr_t start, size_t size);
-phys_addr_t mk_pool_zalloc(size_t size);
-void mk_pool_zfree(phys_addr_t phys, size_t size);
-phys_addr_t multikernel_alloc(size_t size, int node);
-void multikernel_free(phys_addr_t addr, size_t size);
+phys_addr_t mk_pool_mem_zalloc(size_t size);
+void mk_pool_mem_zfree(phys_addr_t phys, size_t size);
+phys_addr_t mk_pool_mem_alloc(size_t size, int node);
+void mk_pool_mem_free(phys_addr_t addr, size_t size);
 struct resource *mk_pool_chunk_resource(phys_addr_t addr);
-bool mk_pool_empty(void);
+bool mk_pool_mem_empty(void);
 int mk_pool_for_each_chunk(int (*fn)(struct mk_chunk *, void *), void *data);
 
 phys_addr_t multikernel_instance_alloc(struct gen_pool *pool, size_t size,

@@ -33,13 +33,13 @@ static struct gen_pool *mk_node_pool_get(int node)
 }
 
 /**
- * multikernel_alloc() - Allocate memory from the multikernel pool
+ * mk_pool_mem_alloc() - Allocate memory from the multikernel pool
  * @size: size to allocate
  * @node: NUMA node to allocate from, or NUMA_NO_NODE for any node
  *
  * Return: physical address of the allocated memory, or 0 on failure.
  */
-phys_addr_t multikernel_alloc(size_t size, int node)
+phys_addr_t mk_pool_mem_alloc(size_t size, int node)
 {
 	unsigned long addr;
 	int nid;
@@ -82,7 +82,7 @@ static unsigned long mk_pool_algo_at(unsigned long *map, unsigned long size,
 	return bit;
 }
 
-static int multikernel_alloc_at(phys_addr_t addr, size_t size)
+static int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size)
 {
 	unsigned long start = addr;
 	int nid;
@@ -104,11 +104,11 @@ static int multikernel_alloc_at(phys_addr_t addr, size_t size)
 }
 
 /**
- * multikernel_free() - Free memory back to the multikernel pool
+ * mk_pool_mem_free() - Free memory back to the multikernel pool
  * @addr: physical address to free
  * @size: size to free
  */
-void multikernel_free(phys_addr_t addr, size_t size)
+void mk_pool_mem_free(phys_addr_t addr, size_t size)
 {
 	int nid;
 
@@ -159,7 +159,7 @@ struct resource *mk_pool_chunk_resource(phys_addr_t addr)
 	return chunk ? &chunk->res : NULL;
 }
 
-bool mk_pool_empty(void)
+bool mk_pool_mem_empty(void)
 {
 	if (!mk_pool)
 		return true;
@@ -321,7 +321,7 @@ static void mk_instance_del_region(struct mk_instance *instance,
 	list_del(&region->list);
 	if (region->res.parent)
 		remove_resource(&region->res);
-	multikernel_free(region->res.start, resource_size(&region->res));
+	mk_pool_mem_free(region->res.start, resource_size(&region->res));
 	kfree(region->res.name);
 	kfree(region);
 	instance->region_count--;
@@ -370,10 +370,10 @@ int mk_instance_alloc_memory(struct mk_instance *instance, size_t size, int node
 		 * more regions than the spawn's memory map can carry.
 		 */
 		chunk_size = size;
-		base = multikernel_alloc(chunk_size, node);
+		base = mk_pool_mem_alloc(chunk_size, node);
 		while (!base && chunk_size > PAGE_SIZE) {
 			chunk_size = ALIGN_DOWN(chunk_size / 2, PAGE_SIZE);
-			base = multikernel_alloc(chunk_size, node);
+			base = mk_pool_mem_alloc(chunk_size, node);
 		}
 		if (!base) {
 			pr_err("pool is short of %zu bytes for instance %d (%s)\n",
@@ -384,7 +384,7 @@ int mk_instance_alloc_memory(struct mk_instance *instance, size_t size, int node
 
 		ret = mk_instance_add_region(instance, base, chunk_size, node);
 		if (ret) {
-			multikernel_free(base, chunk_size);
+			mk_pool_mem_free(base, chunk_size);
 			goto err_free;
 		}
 		size -= chunk_size;
@@ -415,7 +415,7 @@ int mk_instance_add_memory_region(struct mk_instance *instance,
 	phys_addr_t end = phys_addr + size - 1;
 	int node, ret;
 
-	node = multikernel_alloc_at(phys_addr, size);
+	node = mk_pool_mem_alloc_at(phys_addr, size);
 	if (node < 0) {
 		pr_err("%pa-%pa is not free pool memory for instance %d: %d\n",
 		       &phys_addr, &end, instance->id, node);
@@ -424,7 +424,7 @@ int mk_instance_add_memory_region(struct mk_instance *instance,
 
 	ret = mk_instance_add_region(instance, phys_addr, size, node);
 	if (ret)
-		multikernel_free(phys_addr, size);
+		mk_pool_mem_free(phys_addr, size);
 	return ret;
 }
 
@@ -607,7 +607,7 @@ void mk_chunk_unmap(phys_addr_t start, size_t size)
 }
 
 /**
- * mk_pool_zalloc() - Zeroed pool memory for what this kernel shares with a spawn
+ * mk_pool_mem_zalloc() - Zeroed pool memory for what this kernel shares with a spawn
  * @size: bytes, rounded up to whole pages
  *
  * What a spawn keeps using once this kernel is gone must not lie in this
@@ -616,27 +616,27 @@ void mk_chunk_unmap(phys_addr_t start, size_t size)
  *
  * Return: the physical address, or 0 on failure.
  */
-phys_addr_t mk_pool_zalloc(size_t size)
+phys_addr_t mk_pool_mem_zalloc(size_t size)
 {
 	phys_addr_t phys;
 
 	size = PAGE_ALIGN(size);
-	phys = multikernel_alloc(size, NUMA_NO_NODE);
+	phys = mk_pool_mem_alloc(size, NUMA_NO_NODE);
 	if (!phys)
 		return 0;
 	if (mk_chunk_map(phys, size)) {
-		multikernel_free(phys, size);
+		mk_pool_mem_free(phys, size);
 		return 0;
 	}
 	memset(phys_to_virt(phys), 0, size);
 	return phys;
 }
 
-void mk_pool_zfree(phys_addr_t phys, size_t size)
+void mk_pool_mem_zfree(phys_addr_t phys, size_t size)
 {
 	size = PAGE_ALIGN(size);
 	mk_chunk_unmap(phys, size);
-	multikernel_free(phys, size);
+	mk_pool_mem_free(phys, size);
 }
 
 static void mk_chunk_init(struct mk_chunk *chunk, const char *name,
