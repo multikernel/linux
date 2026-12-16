@@ -451,13 +451,13 @@ int mk_start_from_cell(u32 apicid, unsigned int cpu)
 				ARRAY_SIZE(args));
 }
 
-int mk_arch_pool_map(phys_addr_t start, size_t size)
+int mk_arch_chunk_map(phys_addr_t start, size_t size)
 {
 	init_memory_mapping(start, start + size, PAGE_KERNEL);
 	return 0;
 }
 
-void mk_arch_pool_unmap(phys_addr_t start, size_t size)
+void mk_arch_chunk_unmap(phys_addr_t start, size_t size)
 {
 	kernel_physical_mapping_remove(start, start + size);
 }

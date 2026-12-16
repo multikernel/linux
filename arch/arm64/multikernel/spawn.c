@@ -213,12 +213,12 @@ void mk_arch_release_instance(struct mk_instance *instance)
 {
 }
 
-int mk_arch_pool_map(phys_addr_t start, size_t size)
+int mk_arch_chunk_map(phys_addr_t start, size_t size)
 {
 	return map_linear_range(start, size);
 }
 
-void mk_arch_pool_unmap(phys_addr_t start, size_t size)
+void mk_arch_chunk_unmap(phys_addr_t start, size_t size)
 {
 	unmap_linear_range(start, size);
 }

@@ -260,13 +260,13 @@ int mk_arch_confirm_parked(mk_phys_cpu_t phys_cpu)
 	return mk_wait_hart_stopped(phys_cpu);
 }
 
-int mk_arch_pool_map(phys_addr_t start, size_t size)
+int mk_arch_chunk_map(phys_addr_t start, size_t size)
 {
 	map_linear_range(start, size);
 	return 0;
 }
 
-void mk_arch_pool_unmap(phys_addr_t start, size_t size)
+void mk_arch_chunk_unmap(phys_addr_t start, size_t size)
 {
 	unmap_linear_range(start, size);
 }

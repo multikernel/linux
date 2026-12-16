@@ -1123,7 +1123,7 @@ void mk_instance_free_memory(struct mk_instance *instance)
 	if (instance->instance_pool)
 		mk_instance_release_spawn_state(instance);
 	if (instance->ctrl_va) {
-		mk_pool_unmap(instance->ctrl_phys, MK_CTRL_BLOCK_SIZE);
+		mk_chunk_unmap(instance->ctrl_phys, MK_CTRL_BLOCK_SIZE);
 		mk_instance_mem_free(instance, instance->ctrl_va, MK_CTRL_BLOCK_SIZE);
 		instance->ctrl_va = NULL;
 		instance->ctrl_phys = 0;
@@ -1213,7 +1213,7 @@ void *mk_instance_ctrl_alloc(struct mk_instance *instance, size_t size,
 			       instance->id);
 			return NULL;
 		}
-		if (mk_pool_map(virt_to_phys(va), MK_CTRL_BLOCK_SIZE)) {
+		if (mk_chunk_map(virt_to_phys(va), MK_CTRL_BLOCK_SIZE)) {
 			mk_instance_mem_free(instance, va, MK_CTRL_BLOCK_SIZE);
 			return NULL;
 		}

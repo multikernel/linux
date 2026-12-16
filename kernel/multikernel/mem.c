@@ -126,9 +126,9 @@ void multikernel_free(phys_addr_t addr, size_t size)
 	}
 }
 
-static struct mk_pool_chunk *mk_pool_chunk_find(phys_addr_t addr)
+static struct mk_chunk *mk_pool_chunk_find(phys_addr_t addr)
 {
-	struct mk_pool_chunk *chunk;
+	struct mk_chunk *chunk;
 
 	lockdep_assert_held(&mk_pool->mem_lock);
 	list_for_each_entry(chunk, &mk_pool->chunks, list)
@@ -149,7 +149,7 @@ static struct mk_pool_chunk *mk_pool_chunk_find(phys_addr_t addr)
  */
 struct resource *mk_pool_chunk_resource(phys_addr_t addr)
 {
-	struct mk_pool_chunk *chunk;
+	struct mk_chunk *chunk;
 
 	if (!mk_pool)
 		return NULL;
@@ -177,9 +177,9 @@ bool mk_pool_empty(void)
  *
  * Return: 0 or the first non-zero callback return value.
  */
-int mk_pool_for_each_chunk(int (*fn)(struct mk_pool_chunk *, void *), void *data)
+int mk_pool_for_each_chunk(int (*fn)(struct mk_chunk *, void *), void *data)
 {
-	struct mk_pool_chunk *chunk;
+	struct mk_chunk *chunk;
 	int ret;
 
 	if (!mk_pool)
@@ -573,36 +573,36 @@ static int mk_take_memory(u64 size, int node, phys_addr_t *start, int *nid,
 	return -ENOMEM;
 }
 
-static DEFINE_MUTEX(mk_pool_map_lock);
+static DEFINE_MUTEX(mk_chunk_map_lock);
 
 /**
- * mk_pool_map() - Map part of the pool back at its direct-map address
+ * mk_chunk_map() - Map part of a chunk back at its direct-map address
  * @start: physical base, page aligned
  * @size: bytes, page aligned
  *
- * The pool is hot-removed from this kernel, and so is the chunk an
- * architecture parks CPUs in. What this kernel keeps there for itself, the
- * park area and each instance's control block, it reads, writes and
- * executes through __va(), so exactly those pages come back.
+ * A chunk is hot-removed from this kernel, be it one of the pool or the
+ * one an architecture parks CPUs in. What this kernel keeps there for
+ * itself, the park area and each instance's control block, it reads,
+ * writes and executes through __va(), so exactly those pages come back.
  * The lock keeps two mappers from populating the same page table page,
  * and holding the online memory stable keeps memory hotplug out of it.
  */
-int mk_pool_map(phys_addr_t start, size_t size)
+int mk_chunk_map(phys_addr_t start, size_t size)
 {
 	int ret;
 
-	guard(mutex)(&mk_pool_map_lock);
+	guard(mutex)(&mk_chunk_map_lock);
 	get_online_mems();
-	ret = mk_arch_pool_map(start, size);
+	ret = mk_arch_chunk_map(start, size);
 	put_online_mems();
 	return ret;
 }
 
-void mk_pool_unmap(phys_addr_t start, size_t size)
+void mk_chunk_unmap(phys_addr_t start, size_t size)
 {
-	guard(mutex)(&mk_pool_map_lock);
+	guard(mutex)(&mk_chunk_map_lock);
 	get_online_mems();
-	mk_arch_pool_unmap(start, size);
+	mk_arch_chunk_unmap(start, size);
 	put_online_mems();
 }
 
@@ -624,7 +624,7 @@ phys_addr_t mk_pool_zalloc(size_t size)
 	phys = multikernel_alloc(size, NUMA_NO_NODE);
 	if (!phys)
 		return 0;
-	if (mk_pool_map(phys, size)) {
+	if (mk_chunk_map(phys, size)) {
 		multikernel_free(phys, size);
 		return 0;
 	}
@@ -635,11 +635,11 @@ phys_addr_t mk_pool_zalloc(size_t size)
 void mk_pool_zfree(phys_addr_t phys, size_t size)
 {
 	size = PAGE_ALIGN(size);
-	mk_pool_unmap(phys, size);
+	mk_chunk_unmap(phys, size);
 	multikernel_free(phys, size);
 }
 
-static void mk_pool_chunk_init(struct mk_pool_chunk *chunk, const char *name,
+static void mk_chunk_init(struct mk_chunk *chunk, const char *name,
 			       phys_addr_t start, size_t size, int node)
 {
 	chunk->node = node;
@@ -651,7 +651,7 @@ static void mk_pool_chunk_init(struct mk_pool_chunk *chunk, const char *name,
 }
 
 /* On failure @chunk is still the caller's; on success it is the pool's. */
-static int mk_pool_chunk_add(struct mk_pool_chunk *chunk)
+static int mk_pool_chunk_add(struct mk_chunk *chunk)
 {
 	struct gen_pool *pool;
 	int ret;
@@ -679,9 +679,9 @@ static int mk_pool_chunk_add(struct mk_pool_chunk *chunk)
  *
  * Return: the chunk, or an ERR_PTR().
  */
-struct mk_pool_chunk *mk_chunk_take(size_t size, int node, const char *name)
+struct mk_chunk *mk_chunk_take(size_t size, int node, const char *name)
 {
-	struct mk_pool_chunk *chunk;
+	struct mk_chunk *chunk;
 	phys_addr_t start;
 	int nid, ret;
 
@@ -702,7 +702,7 @@ struct mk_pool_chunk *mk_chunk_take(size_t size, int node, const char *name)
 		return ERR_PTR(ret);
 	}
 
-	mk_pool_chunk_init(chunk, name, start, size, nid);
+	mk_chunk_init(chunk, name, start, size, nid);
 	if (insert_resource(&iomem_resource, &chunk->res))
 		pr_warn("chunk %pa not registered in /proc/iomem\n",
 			&chunk->res.start);
@@ -713,7 +713,7 @@ struct mk_pool_chunk *mk_chunk_take(size_t size, int node, const char *name)
  * mk_chunk_return() - Give a chunk back to this kernel
  * @chunk: what mk_chunk_take() returned, freed here
  */
-void mk_chunk_return(struct mk_pool_chunk *chunk)
+void mk_chunk_return(struct mk_chunk *chunk)
 {
 	int online_type = chunk->movable ? MMOP_ONLINE_MOVABLE : MMOP_ONLINE_KERNEL;
 	int ret;
@@ -738,13 +738,13 @@ void mk_chunk_return(struct mk_pool_chunk *chunk)
  *
  * The chunk is hot-removed until mk_pool_mem_shrink() returns it: spawn
  * kernels execute out of it, and this kernel keeps no mapping of it
- * beyond what mk_pool_map() brings back.
+ * beyond what mk_chunk_map() brings back.
  *
  * Return: 0 on success, negative error code on failure.
  */
 int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base)
 {
-	struct mk_pool_chunk *chunk;
+	struct mk_chunk *chunk;
 	int ret;
 
 	if (!mk_pool)
@@ -780,7 +780,7 @@ int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base)
  */
 int mk_pool_mem_claim(phys_addr_t start, size_t size, int node)
 {
-	struct mk_pool_chunk *chunk;
+	struct mk_chunk *chunk;
 	int ret;
 
 	if (!size || !IS_ALIGNED(start | size, MHP_SUBSECTIONS_ALIGN))
@@ -795,7 +795,7 @@ int mk_pool_mem_claim(phys_addr_t start, size_t size, int node)
 	chunk = kzalloc_obj(*chunk, GFP_KERNEL);
 	if (!chunk)
 		return -ENOMEM;
-	mk_pool_chunk_init(chunk, MK_POOL_CHUNK_NAME, start, size, node);
+	mk_chunk_init(chunk, MK_POOL_CHUNK_NAME, start, size, node);
 	ret = request_resource(&iomem_resource, &chunk->res) ? -EBUSY : 0;
 	if (!ret) {
 		ret = mk_pool_chunk_add(chunk);
@@ -808,9 +808,9 @@ int mk_pool_mem_claim(phys_addr_t start, size_t size, int node)
 }
 
 /* Out of the pool, if it is a whole chunk with nothing allocated from it */
-static struct mk_pool_chunk *mk_pool_chunk_del(phys_addr_t start, size_t size)
+static struct mk_chunk *mk_pool_chunk_del(phys_addr_t start, size_t size)
 {
-	struct mk_pool_chunk *chunk;
+	struct mk_chunk *chunk;
 	int ret;
 
 	guard(mutex)(&mk_pool->mem_lock);
@@ -837,7 +837,7 @@ static struct mk_pool_chunk *mk_pool_chunk_del(phys_addr_t start, size_t size)
  */
 int mk_pool_mem_shrink(phys_addr_t start, size_t size)
 {
-	struct mk_pool_chunk *chunk;
+	struct mk_chunk *chunk;
 
 	if (!mk_pool)
 		return -ENOENT;

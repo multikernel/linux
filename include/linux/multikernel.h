@@ -392,17 +392,16 @@ int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn);
 
 /**
- * struct mk_pool_chunk - one physically contiguous piece of the memory pool
- * @list: link in the global chunk list
- * @pages: head page of the contiguous allocation backing the chunk
- * @nr_pages: number of pages in @pages
- * @node: NUMA node the chunk was allocated on
+ * struct mk_chunk - physically contiguous memory taken out of this kernel
+ * @list: link in the pool's chunk list, unused while the chunk is not pooled
+ * @node: NUMA node the chunk was taken from
+ * @movable: taken from ZONE_MOVABLE, and onlined there when it is returned
  * @res: /proc/iomem resource, parent of every instance region carved out of it
  */
-struct mk_pool_chunk {
+struct mk_chunk {
 	struct list_head list;
 	int node;
-	bool movable;			/* taken from ZONE_MOVABLE */
+	bool movable;
 	struct resource res;
 };
 
@@ -414,7 +413,7 @@ struct mk_pool_chunk {
  */
 struct mk_pool {
 	struct mk_cpu_set *cpus;	/* Parked CPUs free to assign */
-	struct list_head chunks;	/* Donated memory (struct mk_pool_chunk) */
+	struct list_head chunks;	/* Donated memory (struct mk_chunk) */
 	struct gen_pool *node_pools[MAX_NUMNODES];
 	struct mutex mem_lock;		/* Protects chunks and node_pools */
 };
@@ -431,20 +430,20 @@ extern struct mk_pool *mk_pool;
  */
 extern struct mutex mk_park_lock;
 
-struct mk_pool_chunk *mk_chunk_take(size_t size, int node, const char *name);
-void mk_chunk_return(struct mk_pool_chunk *chunk);
+struct mk_chunk *mk_chunk_take(size_t size, int node, const char *name);
+void mk_chunk_return(struct mk_chunk *chunk);
 int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base);
 int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_shrink(phys_addr_t start, size_t size);
-int mk_pool_map(phys_addr_t start, size_t size);
-void mk_pool_unmap(phys_addr_t start, size_t size);
+int mk_chunk_map(phys_addr_t start, size_t size);
+void mk_chunk_unmap(phys_addr_t start, size_t size);
 phys_addr_t mk_pool_zalloc(size_t size);
 void mk_pool_zfree(phys_addr_t phys, size_t size);
 phys_addr_t multikernel_alloc(size_t size, int node);
 void multikernel_free(phys_addr_t addr, size_t size);
 struct resource *mk_pool_chunk_resource(phys_addr_t addr);
 bool mk_pool_empty(void);
-int mk_pool_for_each_chunk(int (*fn)(struct mk_pool_chunk *, void *), void *data);
+int mk_pool_for_each_chunk(int (*fn)(struct mk_chunk *, void *), void *data);
 
 phys_addr_t multikernel_instance_alloc(struct gen_pool *pool, size_t size,
 				       size_t align, phys_addr_t min,
@@ -1206,11 +1205,11 @@ void mk_arch_release_instance(struct mk_instance *instance);
 int mk_arch_confirm_parked(mk_phys_cpu_t phys_cpu);
 
 /*
- * Map part of the pool, which is hot-removed from this kernel, back at
- * its direct-map address, and unmap it again. See mk_pool_map().
+ * Map part of a chunk, which is hot-removed from this kernel, back at
+ * its direct-map address, and unmap it again. See mk_chunk_map().
  */
-int mk_arch_pool_map(phys_addr_t start, size_t size);
-void mk_arch_pool_unmap(phys_addr_t start, size_t size);
+int mk_arch_chunk_map(phys_addr_t start, size_t size);
+void mk_arch_chunk_unmap(phys_addr_t start, size_t size);
 
 /*
  * Optional, with the defaults of kernel/multikernel/arch.c

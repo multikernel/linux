@@ -544,7 +544,7 @@ out:
 	return ret;
 }
 
-static int mk_dt_emit_pool_chunk(struct mk_pool_chunk *chunk, void *data)
+static int mk_dt_emit_pool_chunk(struct mk_chunk *chunk, void *data)
 {
 	u64 base = chunk->res.start;
 	u64 size = resource_size(&chunk->res);

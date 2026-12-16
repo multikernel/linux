@@ -151,7 +151,7 @@ static int mk_park_table_adopt(struct mk_park_table *t)
 static int mk_park_table_create(void)
 {
 	unsigned int nr = num_possible_cpus();
-	struct mk_pool_chunk *chunk;
+	struct mk_chunk *chunk;
 	struct mk_park_table *t;
 	phys_addr_t phys;
 	size_t size;
@@ -167,7 +167,7 @@ static int mk_park_table_create(void)
 	phys = chunk->res.start;
 	size = resource_size(&chunk->res);
 
-	ret = mk_pool_map(phys, size);
+	ret = mk_chunk_map(phys, size);
 	if (ret)
 		goto err_return;
 
@@ -182,7 +182,7 @@ static int mk_park_table_create(void)
 	return 0;
 
 err_unmap:
-	mk_pool_unmap(phys, size);
+	mk_chunk_unmap(phys, size);
 err_return:
 	mk_chunk_return(chunk);
 	return ret;
@@ -222,7 +222,7 @@ static int __init mk_park_table_attach(void)
 		return 0;
 
 	/* The first page says how large the table is */
-	ret = mk_pool_map(phys, size);
+	ret = mk_chunk_map(phys, size);
 	if (ret)
 		return ret;
 
@@ -235,7 +235,7 @@ static int __init mk_park_table_attach(void)
 	}
 
 	size = t->size;
-	ret = mk_pool_map(phys, size) ?: mk_park_table_adopt(t);
+	ret = mk_chunk_map(phys, size) ?: mk_park_table_adopt(t);
 	if (ret)
 		goto err_unmap;
 
@@ -244,7 +244,7 @@ static int __init mk_park_table_attach(void)
 	return 0;
 
 err_unmap:
-	mk_pool_unmap(phys, size);
+	mk_chunk_unmap(phys, size);
 	return ret;
 }
 early_initcall(mk_park_table_attach);
