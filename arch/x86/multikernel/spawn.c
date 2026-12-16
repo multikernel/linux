@@ -63,7 +63,7 @@ static size_t mk_trampoline_size(void)
 static int mk_spawn_ident_pgtable(struct mk_instance *instance)
 {
 	phys_addr_t code_phys = mk_park_code_phys();
-	struct mk_memory_region *region;
+	struct mk_range *region;
 	struct mk_ident_pgtable *pgt;
 	int ret;
 

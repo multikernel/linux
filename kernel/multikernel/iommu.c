@@ -223,7 +223,7 @@ static int mk_iommu_check_member(struct device *dev, void *data)
 static struct iommu_domain *mk_iommu_domain_alloc(struct mk_instance *instance,
 						  struct pci_dev *pdev)
 {
-	struct mk_memory_region *region;
+	struct mk_range *region;
 	struct iommu_domain *domain;
 	int ret;
 

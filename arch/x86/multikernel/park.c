@@ -164,8 +164,8 @@ static int mk_park_table_create(void)
 			      "Multikernel Park Table");
 	if (IS_ERR(chunk))
 		return PTR_ERR(chunk);
-	phys = chunk->res.start;
-	size = resource_size(&chunk->res);
+	phys = chunk->range.res.start;
+	size = resource_size(&chunk->range.res);
 
 	ret = mk_chunk_map(phys, size);
 	if (ret)

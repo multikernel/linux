@@ -620,13 +620,11 @@ int mk_pool_read_devices(int (*fn)(const struct list_head *pci_devices,
 
 static struct mk_chunk *mk_pool_chunk_find(phys_addr_t addr)
 {
-	struct mk_chunk *chunk;
+	struct mk_range *range;
 
 	lockdep_assert_held(&mk_pool.lock);
-	list_for_each_entry(chunk, &mk_pool.chunks, list)
-		if (addr >= chunk->res.start && addr <= chunk->res.end)
-			return chunk;
-	return NULL;
+	range = mk_range_find(&mk_pool.chunks, addr);
+	return range ? container_of(range, struct mk_chunk, range) : NULL;
 }
 
 /**
@@ -645,10 +643,10 @@ phys_addr_t mk_pool_mem_alloc(size_t size, int node)
 		return 0;
 
 	guard(mutex)(&mk_pool.lock);
-	list_for_each_entry(chunk, &mk_pool.chunks, list) {
+	list_for_each_entry(chunk, &mk_pool.chunks, range.list) {
 		if (node != NUMA_NO_NODE && chunk->node != node)
 			continue;
-		addr = gen_pool_alloc(chunk->pool, size);
+		addr = gen_pool_alloc(chunk->range.pool, size);
 		if (addr)
 			return addr;
 	}
@@ -681,7 +679,7 @@ int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size)
 
 	guard(mutex)(&mk_pool.lock);
 	chunk = mk_pool_chunk_find(addr);
-	if (!chunk || gen_pool_alloc_algo(chunk->pool, size, mk_pool_algo_at,
+	if (!chunk || gen_pool_alloc_algo(chunk->range.pool, size, mk_pool_algo_at,
 					  &start) != start)
 		return -EBUSY;
 	return chunk->node;
@@ -701,8 +699,8 @@ void mk_pool_mem_free(phys_addr_t addr, size_t size)
 
 	guard(mutex)(&mk_pool.lock);
 	chunk = mk_pool_chunk_find(addr);
-	if (chunk && gen_pool_has_addr(chunk->pool, addr, size))
-		gen_pool_free(chunk->pool, addr, size);
+	if (chunk && gen_pool_has_addr(chunk->range.pool, addr, size))
+		gen_pool_free(chunk->range.pool, addr, size);
 }
 
 /**
@@ -721,7 +719,7 @@ struct resource *mk_pool_chunk_resource(phys_addr_t addr)
 
 	guard(mutex)(&mk_pool.lock);
 	chunk = mk_pool_chunk_find(addr);
-	return chunk ? &chunk->res : NULL;
+	return chunk ? &chunk->range.res : NULL;
 }
 
 /**
@@ -739,7 +737,7 @@ int mk_pool_walk_chunks(int (*fn)(struct mk_chunk *, void *), void *data)
 	int ret;
 
 	guard(mutex)(&mk_pool.lock);
-	list_for_each_entry(chunk, &mk_pool.chunks, list) {
+	list_for_each_entry(chunk, &mk_pool.chunks, range.list) {
 		ret = fn(chunk, data);
 		if (ret)
 			return ret;
@@ -783,28 +781,26 @@ void mk_pool_mem_zfree(phys_addr_t phys, size_t size)
 /* On failure @chunk is still the caller's; on success it is the pool's. */
 static int mk_pool_chunk_add(struct mk_chunk *chunk)
 {
-	chunk->pool = mk_range_pool_create(chunk->res.start,
-					   resource_size(&chunk->res),
-					   chunk->node);
-	if (!chunk->pool)
-		return -ENOMEM;
+	int ret = mk_range_open(&chunk->range, chunk->node);
+
+	if (ret)
+		return ret;
 
 	guard(mutex)(&mk_pool.lock);
-	list_add_tail(&chunk->list, &mk_pool.chunks);
+	list_add_tail(&chunk->range.list, &mk_pool.chunks);
 	return 0;
 }
 
 /* Out of the pool, unless something is allocated from it */
 static int mk_pool_chunk_unlink(struct mk_chunk *chunk)
 {
-	lockdep_assert_held(&mk_pool.lock);
-	if (!mk_range_pool_unused(chunk->pool))
-		return -EBUSY;
+	int ret;
 
-	gen_pool_destroy(chunk->pool);
-	chunk->pool = NULL;
-	list_del(&chunk->list);
-	return 0;
+	lockdep_assert_held(&mk_pool.lock);
+	ret = mk_range_close(&chunk->range);
+	if (!ret)
+		list_del(&chunk->range.list);
+	return ret;
 }
 
 /**
@@ -834,7 +830,7 @@ int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base)
 		return ret;
 	}
 	if (out_base)
-		*out_base = chunk->res.start;
+		*out_base = chunk->range.res.start;
 	return 0;
 }
 
@@ -882,8 +878,8 @@ static struct mk_chunk *mk_pool_chunk_del(phys_addr_t start, size_t size)
 
 	guard(mutex)(&mk_pool.lock);
 	chunk = mk_pool_chunk_find(start);
-	if (!chunk || chunk->res.start != start ||
-	    resource_size(&chunk->res) != size)
+	if (!chunk || chunk->range.res.start != start ||
+	    resource_size(&chunk->range.res) != size)
 		return ERR_PTR(-ENOENT);
 
 	ret = mk_pool_chunk_unlink(chunk);
@@ -927,16 +923,16 @@ int mk_pool_mem_undo(void)
 	int ret = 0;
 
 	scoped_guard(mutex, &mk_pool.lock) {
-		list_for_each_entry_safe(chunk, tmp, &mk_pool.chunks, list) {
+		list_for_each_entry_safe(chunk, tmp, &mk_pool.chunks, range.list) {
 			if (mk_pool_chunk_unlink(chunk))
 				ret = -EBUSY;
 			else
-				list_add(&chunk->list, &gone);
+				list_add(&chunk->range.list, &gone);
 		}
 	}
 
-	list_for_each_entry_safe(chunk, tmp, &gone, list) {
-		list_del(&chunk->list);
+	list_for_each_entry_safe(chunk, tmp, &gone, range.list) {
+		list_del(&chunk->range.list);
 		if (chunk->claimed)
 			mk_chunk_drop(chunk);
 		else

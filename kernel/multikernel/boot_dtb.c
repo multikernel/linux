@@ -59,7 +59,7 @@ int mk_dtb_set_reg(void *fdt, int node, const u64 *pairs, int nr)
 
 static int mk_dtb_add_memory(void *fdt, struct mk_instance *instance)
 {
-	struct mk_memory_region *region;
+	struct mk_range *region;
 	char name[32];
 	int node, ret;
 

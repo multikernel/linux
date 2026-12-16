@@ -68,22 +68,44 @@ static inline void mk_fault_publish(void) { }
 int mk_hotplug_init(void);
 void mk_hotplug_cleanup(void);
 
-/* A page allocator over one physically contiguous range */
-static inline struct gen_pool *mk_range_pool_create(phys_addr_t start,
-						    size_t size, int node)
+/* Give a range its page allocator */
+static inline int mk_range_open(struct mk_range *range, int node)
 {
 	struct gen_pool *pool = gen_pool_create(PAGE_SHIFT, node);
 
-	if (pool && gen_pool_add(pool, start, size, node)) {
+	if (!pool)
+		return -ENOMEM;
+	if (gen_pool_add(pool, range->res.start, resource_size(&range->res),
+			 node)) {
 		gen_pool_destroy(pool);
-		return NULL;
+		return -ENOMEM;
 	}
-	return pool;
+	range->pool = pool;
+	return 0;
 }
 
-static inline bool mk_range_pool_unused(struct gen_pool *pool)
+/* Take the allocator away again, unless something is allocated from it */
+static inline int mk_range_close(struct mk_range *range)
 {
-	return gen_pool_avail(pool) == gen_pool_size(pool);
+	if (!range->pool)
+		return 0;
+	if (gen_pool_avail(range->pool) != gen_pool_size(range->pool))
+		return -EBUSY;
+
+	gen_pool_destroy(range->pool);
+	range->pool = NULL;
+	return 0;
+}
+
+static inline struct mk_range *mk_range_find(const struct list_head *ranges,
+					     phys_addr_t addr)
+{
+	struct mk_range *range;
+
+	list_for_each_entry(range, ranges, list)
+		if (addr >= range->res.start && addr <= range->res.end)
+			return range;
+	return NULL;
 }
 
 /* pool.c */

@@ -392,21 +392,35 @@ int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn);
 
 /**
+ * struct mk_range - physically contiguous memory with an allocator over it
+ * @res: /proc/iomem resource of the range
+ * @pool: allocator over the range, NULL while nothing may be allocated
+ * @list: link in the list of whoever the range belongs to
+ *
+ * Memory is handed down in two steps: the pool allocates from its chunks to
+ * give an instance its regions, and the instance allocates from those for
+ * its kernel image and what goes with it. A region is a range, and a chunk
+ * has one.
+ */
+struct mk_range {
+	struct resource res;
+	struct gen_pool *pool;
+	struct list_head list;
+};
+
+/**
  * struct mk_chunk - physically contiguous memory taken out of this kernel
- * @list: link in the pool's chunk list, unused while the chunk is not pooled
+ * @range: the memory; listed and allocated from only while in the pool,
+ *	   where its resource is the parent of every region carved out of it
  * @node: NUMA node the chunk was taken from
  * @movable: taken from ZONE_MOVABLE, and onlined there when it is returned
  * @claimed: was never this kernel's RAM, see mk_pool_mem_claim()
- * @pool: allocator over the chunk while it is in the pool
- * @res: /proc/iomem resource, parent of every instance region carved out of it
  */
 struct mk_chunk {
-	struct list_head list;
+	struct mk_range range;
 	int node;
 	bool movable;
 	bool claimed;
-	struct gen_pool *pool;
-	struct resource res;
 };
 
 /*
@@ -464,18 +478,6 @@ extern struct mk_instance *mk_self;
  * namespace, and the record only tracks its parked CPUs.
  */
 extern struct mk_instance *host_instance;
-
-/**
- * Memory region wrapper
- *
- * A range of pool memory an instance was given, with the resource that
- * shows it in /proc/iomem and the allocator its kernel image comes from.
- */
-struct mk_memory_region {
-	struct resource res;            /* The actual resource */
-	struct gen_pool *pool;          /* Allocator, NULL while the region is leaving */
-	struct list_head list;          /* List entry for management */
-};
 
 /**
  * PCI device specification
@@ -573,7 +575,7 @@ struct mk_instance {
 	enum mk_instance_state state;   /* Current state */
 
 	/* Resource management - list of reserved memory regions */
-	struct list_head memory_regions;  /* List of struct mk_memory_region */
+	struct list_head memory_regions;  /* List of struct mk_range */
 	int region_count;                  /* Number of memory regions */
 	/* The region list, and allocations against a region leaving it */
 	struct mutex pool_lock;

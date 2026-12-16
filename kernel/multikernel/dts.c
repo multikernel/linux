@@ -559,8 +559,8 @@ static int mk_dt_emit_pool_free_cpus(void *fdt)
 
 static int mk_dt_emit_pool_chunk(struct mk_chunk *chunk, void *data)
 {
-	u64 base = chunk->res.start;
-	u64 size = resource_size(&chunk->res);
+	u64 base = chunk->range.res.start;
+	u64 size = resource_size(&chunk->range.res);
 	void *fdt = data;
 	char name[32];
 	fdt64_t reg[2];
@@ -585,7 +585,7 @@ static int mk_dt_emit_pool_chunk(struct mk_chunk *chunk, void *data)
 
 static int mk_dt_emit_instance_memory(struct mk_instance *instance, void *fdt)
 {
-	struct mk_memory_region *region;
+	struct mk_range *region;
 	u64 total_size = 0;
 	int ret;
 
@@ -596,7 +596,7 @@ static int mk_dt_emit_instance_memory(struct mk_instance *instance, void *fdt)
 		total_size += resource_size(&region->res);
 
 	region = list_first_entry(&instance->memory_regions,
-				  struct mk_memory_region, list);
+				  struct mk_range, list);
 	ret = fdt_property_u64(fdt, "memory-base", region->res.start);
 	if (ret)
 		return ret;

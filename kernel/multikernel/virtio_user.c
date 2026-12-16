@@ -112,7 +112,7 @@ static void mk_vu_snapshot_regions(struct mk_vu_file *f)
 	struct mk_instance *instance = f->hdev->instance;
 	u64 ctrl_start = instance->ctrl_phys;
 	u64 ctrl_end = ctrl_start + MK_CTRL_BLOCK_SIZE;
-	struct mk_memory_region *region;
+	struct mk_range *region;
 
 	lockdep_assert_held(&f->lock);
 	f->num_regions = 0;

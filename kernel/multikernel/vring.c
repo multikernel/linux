@@ -29,7 +29,7 @@ struct mk_vring_range {
 
 static int mk_vring_snapshot_ranges(struct mk_vring *r, struct mk_instance *instance)
 {
-	struct mk_memory_region *region;
+	struct mk_range *region;
 	unsigned int n = 0;
 
 	mutex_lock(&mk_instance_mutex);

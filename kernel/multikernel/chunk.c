@@ -75,12 +75,14 @@ static int mk_take_memory(u64 size, int node, phys_addr_t *start, int *nid,
 static void mk_chunk_init(struct mk_chunk *chunk, const char *name,
 			       phys_addr_t start, size_t size, int node)
 {
+	struct resource *res = &chunk->range.res;
+
 	chunk->node = node;
-	chunk->res.name = name;
-	chunk->res.start = start;
-	chunk->res.end = start + size - 1;
-	chunk->res.flags = IORESOURCE_BUSY | IORESOURCE_MEM;
-	chunk->res.desc = IORES_DESC_RESERVED;
+	res->name = name;
+	res->start = start;
+	res->end = start + size - 1;
+	res->flags = IORESOURCE_BUSY | IORESOURCE_MEM;
+	res->desc = IORES_DESC_RESERVED;
 }
 
 /**
@@ -119,9 +121,9 @@ struct mk_chunk *mk_chunk_take(size_t size, int node, const char *name)
 	}
 
 	mk_chunk_init(chunk, name, start, size, nid);
-	if (insert_resource(&iomem_resource, &chunk->res))
+	if (insert_resource(&iomem_resource, &chunk->range.res))
 		pr_warn("chunk %pa not registered in /proc/iomem\n",
-			&chunk->res.start);
+			&chunk->range.res.start);
 	return chunk;
 }
 
@@ -132,17 +134,18 @@ struct mk_chunk *mk_chunk_take(size_t size, int node, const char *name)
 void mk_chunk_return(struct mk_chunk *chunk)
 {
 	int online_type = chunk->movable ? MMOP_ONLINE_MOVABLE : MMOP_ONLINE_KERNEL;
+	struct resource *res = &chunk->range.res;
 	int ret;
 
-	if (chunk->res.parent)
-		remove_resource(&chunk->res);
+	if (res->parent)
+		remove_resource(res);
 
-	ret = add_and_online_subsections(chunk->node, chunk->res.start,
-					 resource_size(&chunk->res),
-					 online_type, "System RAM");
+	ret = add_and_online_subsections(chunk->node, res->start,
+					 resource_size(res), online_type,
+					 "System RAM");
 	if (ret)
 		pr_err("%pa-%pa could not be given back to the kernel: %d\n",
-		       &chunk->res.start, &chunk->res.end, ret);
+		       &res->start, &res->end, ret);
 	kfree(chunk);
 }
 
@@ -171,7 +174,7 @@ struct mk_chunk *mk_chunk_claim(phys_addr_t start, size_t size, int node,
 
 	mk_chunk_init(chunk, name, start, size, node);
 	chunk->claimed = true;
-	if (request_resource(&iomem_resource, &chunk->res)) {
+	if (request_resource(&iomem_resource, &chunk->range.res)) {
 		kfree(chunk);
 		return ERR_PTR(-EBUSY);
 	}
@@ -184,7 +187,7 @@ struct mk_chunk *mk_chunk_claim(phys_addr_t start, size_t size, int node,
  */
 void mk_chunk_drop(struct mk_chunk *chunk)
 {
-	release_resource(&chunk->res);
+	release_resource(&chunk->range.res);
 	kfree(chunk);
 }
 

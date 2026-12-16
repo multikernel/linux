@@ -28,7 +28,7 @@
  */
 int mk_e820_fill(struct mk_instance *instance, struct boot_params *params)
 {
-	struct mk_memory_region *region;
+	struct mk_range *region;
 	unsigned int nr = 0;
 	u64 total = 0;
 
