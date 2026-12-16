@@ -138,11 +138,9 @@ static int mk_manifest_collect_cpus(struct mk_instance *target,
 			if (ret)
 				return ret;
 		}
-		if (mk_pool) {
-			ret = mk_cpu_set_add_all(pool, mk_pool->cpus);
-			if (ret)
-				return ret;
-		}
+		ret = mk_pool_cpus_snapshot(pool);
+		if (ret)
+			return ret;
 	}
 
 	/*

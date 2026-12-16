@@ -47,7 +47,7 @@ static void mk_instance_return_all_cpus(struct mk_instance *instance)
 	if (instance == mk_self || instance == host_instance)
 		return;
 
-	mk_instance_return_cpus(instance, instance->cpus);
+	mk_pool_cpus_return(instance, instance->cpus);
 }
 
 static void mk_instance_return_pci_devices(struct mk_instance *instance)
@@ -511,134 +511,13 @@ static int mk_instance_confirm_parked(struct mk_instance *instance)
 	return failed ? -EBUSY : 0;
 }
 
-/**
- * mk_instance_transfer_cpus() - Transfer CPUs from root to instance
- * @instance: Target instance
- * @cpus: Set of physical CPU IDs to transfer
- *
- * Transfers CPUs from self instance to the target instance.
- * Validates that CPUs are available in root.
- *
- * Returns: 0 on success, negative error code on failure
- */
-int mk_instance_transfer_cpus(struct mk_instance *instance,
-			       const struct mk_cpu_set *cpus)
-{
-	unsigned int i, requested_count;
-	mk_phys_cpu_t phys_cpu, kind;
-	int unavailable = 0;
-	int ret;
-
-	if (!cpus || !instance->cpus || !mk_pool)
-		return -EINVAL;
-
-	requested_count = mk_cpu_set_count(cpus);
-	if (requested_count == 0)
-		return 0;
-
-	kind = mk_cpu_set_first(mk_cpu_set_empty(instance->cpus) ?
-				cpus : instance->cpus);
-
-	mk_cpu_set_for_each(i, phys_cpu, cpus) {
-		if (!mk_cpu_set_contains(mk_pool->cpus, phys_cpu)) {
-			pr_err("CPU %llu not available in the pool\n",
-			       phys_cpu);
-			unavailable++;
-			continue;
-		}
-
-		if (!mk_arch_cpu_unclaimed(phys_cpu) &&
-		    arch_cpu_from_physical_id(phys_cpu) < 0) {
-			pr_err("Physical CPU %llu not found in logical CPU map\n",
-			       phys_cpu);
-			unavailable++;
-			continue;
-		}
-
-		if (!mk_cpus_same_kind(phys_cpu, kind)) {
-			pr_err("CPU %llu is not of the same kind as CPU %llu\n",
-			       phys_cpu, kind);
-			unavailable++;
-		}
-	}
-
-	if (unavailable > 0)
-		return -EBUSY;
-
-	ret = mk_cpu_set_reserve(instance->cpus, requested_count);
-	if (ret)
-		return ret;
-
-	mk_cpu_set_for_each(i, phys_cpu, cpus) {
-		mk_cpu_set_del(mk_pool->cpus, phys_cpu);
-		mk_cpu_set_add(instance->cpus, phys_cpu);
-	}
-
-	return 0;
-}
-
-/**
- * mk_instance_return_cpus() - Return CPUs from instance back to root
- * @instance: Source instance
- * @cpus: Set of physical CPU IDs to return (may be instance->cpus itself)
- *
- * Transfers CPUs from the instance back to self instance.
- * Validates that CPUs are assigned to the source instance.
- *
- * Returns: 0 on success, negative error code on failure
- */
-int mk_instance_return_cpus(struct mk_instance *instance,
-			     const struct mk_cpu_set *cpus)
-{
-	unsigned int i, requested_count;
-	mk_phys_cpu_t phys_cpu;
-	int not_found = 0;
-	int ret;
-
-	if (!cpus || !instance->cpus || !mk_pool)
-		return -EINVAL;
-
-	requested_count = mk_cpu_set_count(cpus);
-	if (requested_count == 0)
-		return 0;
-
-	/* Validate all CPUs are assigned to this instance */
-	mk_cpu_set_for_each(i, phys_cpu, cpus) {
-		if (!mk_cpu_set_contains(instance->cpus, phys_cpu)) {
-			pr_err("CPU %llu not assigned to instance %d (%s)\n",
-			       phys_cpu, instance->id, instance->name);
-			not_found++;
-		}
-	}
-
-	if (not_found > 0)
-		return -EINVAL;
-
-	ret = mk_cpu_set_reserve(mk_pool->cpus, requested_count);
-	if (ret)
-		return ret;
-
-	/*
-	 * @cpus may alias instance->cpus (returning everything on
-	 * teardown), so walk it back-to-front: a deletion then never
-	 * shifts entries the walk has yet to visit.
-	 */
-	for (i = requested_count; i-- > 0; ) {
-		phys_cpu = cpus->ids[i];
-		mk_cpu_set_add(mk_pool->cpus, phys_cpu);
-		mk_cpu_set_del(instance->cpus, phys_cpu);
-	}
-
-	return 0;
-}
-
 static int mk_instance_reserve_cpus(struct mk_instance *instance,
 				    const struct mk_dt_config *config)
 {
 	if (!config->cpus)
 		return 0;
 
-	return mk_instance_transfer_cpus(instance, config->cpus);
+	return mk_pool_cpus_lend(instance, config->cpus);
 }
 
 static int mk_instance_transfer_pci_devices(struct mk_instance *instance,

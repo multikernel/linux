@@ -49,7 +49,7 @@ int mk_instance_start_boot_cpu(struct mk_instance *instance,
 	unsigned int i;
 	int ret;
 
-	if (!mk_pool)
+	if (!mk_pool_active())
 		return -ENODEV;
 
 	/* Make the adds below infallible before anything runs */

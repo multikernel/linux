@@ -406,19 +406,6 @@ struct mk_chunk {
 };
 
 /*
- * The resource pool a kernel manages: what it can assign to child
- * instances. Holds the assignable CPUs; the donated memory is mem.c's.
- * Managing a pool is a role, not an identity: any kernel given a baseline
- * becomes a parent, which is what allows spawn kernels to spawn in turn.
- */
-struct mk_pool {
-	struct mk_cpu_set *cpus;	/* Parked CPUs free to assign */
-};
-
-/* The pool this kernel manages; NULL until a baseline creates it */
-extern struct mk_pool *mk_pool;
-
-/*
  * The park world's one lock: every CPU start and park confirmation.
  * Spawn, hotplug repark and parked-confirmation run from different
  * syscall paths with no common lock, and who counts as started must not
@@ -775,10 +762,6 @@ int mk_instance_reserve_resources(struct mk_instance *instance,
 void mk_instance_free_memory(struct mk_instance *instance);
 
 
-int mk_instance_transfer_cpus(struct mk_instance *instance,
-			       const struct mk_cpu_set *cpus);
-int mk_instance_return_cpus(struct mk_instance *instance,
-			     const struct mk_cpu_set *cpus);
 int mk_instance_alloc_memory(struct mk_instance *instance, size_t size, int node);
 void mk_instance_free_regions(struct mk_instance *instance);
 phys_addr_t mk_instance_pool_alloc(struct mk_instance *instance, size_t size,

@@ -455,12 +455,11 @@ static int mk_dt_pool_members(struct mk_cpu_set *members)
 	/*
 	 * The root device tree is only generated from kernfs reads, which
 	 * hold no instance lock; instance creation generates a device tree
-	 * for the new instance, never for the root. The pool set itself is
-	 * mutated under no lock, so a concurrent move can still make this
-	 * snapshot stale.
+	 * for the new instance, never for the root. A move between the
+	 * two copies below can still make this snapshot stale.
 	 */
 	guard(mutex)(&mk_instance_mutex);
-	ret = mk_cpu_set_copy(members, mk_pool->cpus);
+	ret = mk_pool_cpus_snapshot(members);
 	list_for_each_entry(instance, &mk_instance_list, list) {
 		if (ret)
 			break;
@@ -541,6 +540,20 @@ static int mk_dt_emit_cpu_kinds(void *fdt)
 out:
 	mk_cpu_set_free(kind_cpus);
 	mk_cpu_set_free(cpus);
+	return ret;
+}
+
+static int mk_dt_emit_pool_free_cpus(void *fdt)
+{
+	struct mk_cpu_set *free = mk_cpu_set_alloc();
+	int ret;
+
+	if (!free)
+		return -ENOMEM;
+
+	ret = mk_pool_cpus_snapshot(free) ?:
+	      mk_dt_emit_cpu_prop(fdt, "cpus-available", free);
+	mk_cpu_set_free(free);
 	return ret;
 }
 
@@ -963,7 +976,7 @@ static int mk_dt_emit_own_devices(void *fdt)
 int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		    int (*chosen)(void *fdt, void *data), void *data)
 {
-	bool pool = instance == mk_self && mk_pool;
+	bool pool = instance == mk_self && mk_pool_active();
 	int ret;
 
 	ret = fdt_create(fdt, size);
@@ -993,8 +1006,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 	if (pool) {
 		ret = mk_dt_emit_pool_members(fdt);
 		if (!ret)
-			ret = mk_dt_emit_cpu_prop(fdt, "cpus-available",
-						  mk_pool->cpus);
+			ret = mk_dt_emit_pool_free_cpus(fdt);
 	} else {
 		ret = mk_dt_emit_instance_memory(instance, fdt);
 		if (!ret)

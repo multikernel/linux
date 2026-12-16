@@ -35,7 +35,7 @@ static const char mk_mem_resource_name[] = "System RAM (multikernel)";
 /*
  * Ownership tracking for this kernel's own hotplug: mk_self->cpus
  * is the set of CPUs this kernel owns, in the host and in spawn kernels
- * alike. The assignable-pool bookkeeping (mk_pool) is not done here;
+ * alike. The assignable-pool bookkeeping (pool.c) is not done here;
  * it belongs to the mk_send_cpu_* initiator paths of the kernel that
  * manages the pool.
  */
@@ -695,7 +695,7 @@ void mk_hotplug_cleanup(void)
  * mk_pool_cpu_add - Move a CPU of this kernel into its assignable pool
  * @cpu_id: Physical CPU ID
  *
- * Only meaningful in a kernel that manages a pool (mk_pool non-NULL).
+ * Only meaningful in a kernel that manages a pool.
  *
  * Returns: 0 on success, negative error code on failure
  */
@@ -724,7 +724,7 @@ int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
 	 * below must not be able to fail: grow it while the CPU is still
 	 * ours to keep.
 	 */
-	ret = mk_cpu_set_reserve(mk_pool->cpus, 1);
+	ret = mk_pool_cpus_reserve(1);
 	if (ret)
 		return ret;
 
@@ -733,7 +733,7 @@ int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
 		return ret;
 
 	/* The CPU parked and is assignable again */
-	mk_cpu_set_add(mk_pool->cpus, cpu_id);
+	mk_pool_cpu_insert(cpu_id);
 
 	return 0;
 }
@@ -750,7 +750,7 @@ int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 {
 	int ret;
 
-	if (!mk_cpu_set_contains(mk_pool->cpus, cpu_id)) {
+	if (!mk_pool_cpu_is_free(cpu_id)) {
 		pr_err("CPU %llu is not free in the pool\n",
 		       cpu_id);
 		return -EBUSY;
@@ -767,7 +767,7 @@ int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 		return ret;
 
 	/* From here on it is an ordinary CPU of this kernel */
-	mk_cpu_set_del(mk_pool->cpus, cpu_id);
+	mk_pool_cpu_erase(cpu_id);
 
 	return 0;
 }
@@ -903,23 +903,24 @@ static int mk_stopped_cpu_remove(struct mk_instance *instance,
 		return ret;
 	}
 
-	return mk_instance_return_cpus(instance, &cpus);
+	return mk_pool_cpus_return(instance, &cpus);
 }
 
 static int mk_running_cpu_remove(struct mk_instance *instance,
 				 mk_phys_cpu_t cpu_id)
 {
+	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
 	struct mk_cpu_resource_payload payload = {
 		.cpu_id = cpu_id,
 		.sender_instance_id = mk_self->id,
 	};
 	int ret;
 
-	if (!mk_pool)
+	if (!mk_pool_active())
 		return -ENODEV;
 
 	/* The pool set must be able to take the CPU once it parks */
-	ret = mk_cpu_set_reserve(mk_pool->cpus, 1);
+	ret = mk_pool_cpus_reserve(1);
 	if (ret)
 		return ret;
 
@@ -944,9 +945,7 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 	}
 
 	mk_instance_forbid_cpu_msi(instance, cpu_id);
-	mk_cpu_set_del(instance->cpus, cpu_id);
-	mk_cpu_set_add(mk_pool->cpus, cpu_id);
-	return 0;
+	return mk_pool_cpus_return(instance, &cpus);
 }
 
 /**
@@ -962,7 +961,8 @@ int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id)
 	int ret;
 
 	if (instance_id == mk_self->id)
-		return mk_pool ? mk_pool_cpu_add(cpu_id) : mk_do_cpu_remove(cpu_id);
+		return mk_pool_active() ? mk_pool_cpu_add(cpu_id) :
+					  mk_do_cpu_remove(cpu_id);
 
 	instance = mk_instance_find(instance_id);
 	if (!instance)
@@ -980,6 +980,7 @@ int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id)
 static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id,
 			      u32 numa_node, u32 flags)
 {
+	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
 	struct mk_cpu_resource_payload payload = {
 		.cpu_id = cpu_id,
 		.numa_node = numa_node,
@@ -992,7 +993,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 	 * Only a CPU from the assignable pool is parked on the host slot;
 	 * publishing a wakeup for any other CPU can only time out.
 	 */
-	if (!mk_cpu_set_contains(mk_pool->cpus, cpu_id)) {
+	if (!mk_pool_cpu_is_free(cpu_id)) {
 		pr_err("CPU %llu is not in this kernel's pool\n",
 		       cpu_id);
 		return -EBUSY;
@@ -1036,10 +1037,9 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 		goto forbid;
 	}
 
-	if (mk_cpu_set_add(instance->cpus, cpu_id))
+	if (mk_pool_cpus_lend(instance, &cpus))
 		pr_warn("Failed to track CPU %llu in instance %d\n",
 			cpu_id, instance->id);
-	mk_cpu_set_del(mk_pool->cpus, cpu_id);
 	return 0;
 
 forbid:
@@ -1063,7 +1063,7 @@ int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 fl
 	int ret;
 
 	if (instance_id == mk_self->id) {
-		if (mk_pool)
+		if (mk_pool_active())
 			return mk_pool_cpu_remove(cpu_id, numa_node, flags);
 		return mk_do_cpu_add(cpu_id, numa_node, flags);
 	}
@@ -1075,7 +1075,7 @@ int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 fl
 	if (instance->state == MK_STATE_ACTIVE)
 		ret = mk_running_cpu_add(instance, cpu_id, numa_node, flags);
 	else
-		ret = mk_instance_transfer_cpus(instance, &cpus);
+		ret = mk_pool_cpus_lend(instance, &cpus);
 
 	mk_instance_put(instance);
 	return ret;
@@ -1218,7 +1218,7 @@ static int mk_self_device_add(u16 domain, u8 bus, u8 devfn,
 {
 	int ret;
 
-	if (mk_pool)
+	if (mk_pool_active())
 		return mk_pool_device_remove(domain, bus, devfn, driver_override,
 					     flags);
 
@@ -1392,7 +1392,7 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
 	int ret;
 
 	if (instance_id == mk_self->id) {
-		if (mk_pool)
+		if (mk_pool_active())
 			return mk_pool_device_add(domain, bus, devfn, NULL);
 		return mk_do_device_remove(domain, bus, devfn);
 	}

@@ -68,9 +68,22 @@ static inline void mk_fault_publish(void) { }
 int mk_hotplug_init(void);
 void mk_hotplug_cleanup(void);
 
+/* pool.c */
+bool mk_pool_active(void);
+void mk_pool_activate(void);
+bool mk_pool_cpu_is_free(mk_phys_cpu_t cpu_id);
+int mk_pool_cpus_reserve(unsigned int nr);
+int mk_pool_cpu_insert(mk_phys_cpu_t cpu_id);
+void mk_pool_cpu_erase(mk_phys_cpu_t cpu_id);
+int mk_pool_cpus_snapshot(struct mk_cpu_set *dst);
+int mk_pool_cpus_lend(struct mk_instance *instance,
+		      const struct mk_cpu_set *cpus);
+int mk_pool_cpus_return(struct mk_instance *instance,
+			const struct mk_cpu_set *cpus);
+
 /*
  * Move primitives between this kernel and the pool it manages. Valid
- * only while mk_pool is non-NULL.
+ * only in a kernel that manages one, see mk_pool_active().
  */
 int mk_pool_cpu_add(mk_phys_cpu_t cpu_id);
 int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags);

@@ -41,15 +41,6 @@ struct mk_baseline {
 	struct list_head pci_devices;
 };
 
-/*
- * The pool this kernel manages. The baseline creates it, so it exists
- * exactly in a kernel acting as a parent; it stays NULL until a
- * baseline is applied. instance->cpus, mk_self's included, always
- * means "CPUs that kernel instance owns"; the pool's set holds what
- * is owned by nobody and free to assign.
- */
-struct mk_pool *mk_pool;
-
 static int mk_baseline_parse_cpus(const void *fdt, int resources_node,
 				  struct mk_cpu_set *requested)
 {
@@ -183,17 +174,18 @@ static void mk_baseline_clear_resources(void)
 /* CPUs this kernel gave up; the ones it never booted are always there */
 static bool mk_baseline_pool_has_cpus(void)
 {
+	struct mk_cpu_set *free = mk_cpu_set_alloc();
 	mk_phys_cpu_t cpu_id;
+	bool given = false;
 	unsigned int i;
 
-	if (!mk_pool)
-		return false;
+	if (!free || mk_pool_cpus_snapshot(free))
+		given = true;
 
-	mk_cpu_set_for_each(i, cpu_id, mk_pool->cpus) {
-		if (!mk_arch_cpu_unclaimed(cpu_id))
-			return true;
-	}
-	return false;
+	mk_cpu_set_for_each(i, cpu_id, free)
+		given |= !mk_arch_cpu_unclaimed(cpu_id);
+	mk_cpu_set_free(free);
+	return given;
 }
 
 static int mk_baseline_validate_cpus(const struct mk_cpu_set *requested)
@@ -377,7 +369,7 @@ static int mk_baseline_initialize_cpus(const struct mk_cpu_set *requested)
 static bool mk_baseline_pool_holds(mk_phys_cpu_t cpu_id)
 {
 	struct mk_instance *instance;
-	bool holds = mk_cpu_set_contains(mk_pool->cpus, cpu_id);
+	bool holds = mk_pool_cpu_is_free(cpu_id);
 
 	mutex_lock(&mk_instance_mutex);
 	list_for_each_entry(instance, &mk_instance_list, list) {
@@ -412,7 +404,7 @@ static void mk_baseline_discover_cpus(void)
 		if (mk_baseline_pool_holds(cpu_id))
 			continue;
 		ret = mk_arch_confirm_parked(cpu_id) ?:
-		      mk_cpu_set_add(mk_pool->cpus, cpu_id);
+		      mk_pool_cpu_insert(cpu_id);
 		if (ret)
 			pr_err("Baseline: unclaimed CPU %llu stays out of the pool: %d\n",
 			       cpu_id, ret);
@@ -483,38 +475,12 @@ static int mk_baseline_parse(const void *fdt, int resources_node,
 	return mk_baseline_validate_cpus(baseline->cpus);
 }
 
-/*
- * The move primitives only track a resource in the pool once the pool
- * exists, so it has to be there before the first move.
- */
-static int mk_baseline_create_pool(void)
-{
-	struct mk_pool *pool;
-
-	if (mk_pool)
-		return 0;
-
-	pool = kzalloc_obj(*pool, GFP_KERNEL);
-	if (!pool)
-		return -ENOMEM;
-
-	pool->cpus = mk_cpu_set_alloc();
-	if (!pool->cpus) {
-		kfree(pool);
-		return -ENOMEM;
-	}
-	mk_pool = pool;
-	return 0;
-}
-
 /* The CPUs come last: they need somewhere to park */
 static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 {
 	int ret;
 
-	ret = mk_baseline_create_pool();
-	if (ret)
-		return ret;
+	mk_pool_activate();
 
 	ret = mk_baseline_grow_pool(baseline->mem, baseline->nr_mem);
 	if (ret)
