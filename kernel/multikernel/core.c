@@ -99,17 +99,16 @@ static void mk_instance_free_manifest(struct mk_instance *instance)
 static void mk_instance_release(struct kref *kref)
 {
 	struct mk_instance *instance = container_of(kref, struct mk_instance, refcount);
-	struct mk_resources *pool = mk_pool_resources();
 	bool borrows = mk_instance_borrows(instance);
 
 	if (borrows) {
-		mk_cpus_move(&instance->res, pool, &instance->res.cpus);
-		mk_platform_move(&instance->res, pool, NULL);
+		mk_cpus_move(&instance->res, &mk_pool, &instance->res.cpus);
+		mk_platform_move(&instance->res, &mk_pool, NULL);
 	}
 	mk_virtio_devices_free(instance);
 	mk_instance_free_memory(instance);
 	if (borrows)
-		mk_pci_move(&instance->res, pool, NULL);
+		mk_pci_move(&instance->res, &mk_pool, NULL);
 	mk_instance_free_manifest(instance);
 	mk_instance_free_ring(instance);
 
@@ -458,7 +457,7 @@ int mk_instance_take_cpus(struct mk_instance *instance,
 	if (!suit)
 		return -EBUSY;
 
-	ret = mk_cpus_move(mk_pool_resources(), &instance->res, cpus);
+	ret = mk_cpus_move(&mk_pool, &instance->res, cpus);
 	return ret == -ENOENT ? -EBUSY : ret;
 }
 
@@ -537,7 +536,6 @@ void mk_instance_free_memory(struct mk_instance *instance)
 int mk_instance_reserve_resources(struct mk_instance *instance,
 				       const struct mk_dt_config *config)
 {
-	struct mk_resources *pool = mk_pool_resources();
 	int ret;
 
 	if (!config || !instance)
@@ -555,12 +553,12 @@ int mk_instance_reserve_resources(struct mk_instance *instance,
 		pr_warn("Instance %d (%s): created without its CPUs: %d\n",
 			instance->id, instance->name, ret);
 
-	ret = mk_pci_move(pool, &instance->res, &config->res.pci_devices);
+	ret = mk_pci_move(&mk_pool, &instance->res, &config->res.pci_devices);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its PCI devices: %d\n",
 			instance->id, instance->name, ret);
 
-	ret = mk_platform_move(pool, &instance->res, &config->res.platform_devices);
+	ret = mk_platform_move(&mk_pool, &instance->res, &config->res.platform_devices);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its platform devices: %d\n",
 			instance->id, instance->name, ret);

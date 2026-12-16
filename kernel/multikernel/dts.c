@@ -437,7 +437,7 @@ static int mk_dt_pool_members(struct mk_cpu_set *members)
 	 * two copies below can still make this snapshot stale.
 	 */
 	guard(mutex)(&mk_instance_mutex);
-	ret = mk_cpus_snapshot(mk_pool_resources(), members);
+	ret = mk_cpus_snapshot(&mk_pool, members);
 	list_for_each_entry(instance, &mk_instance_list, list) {
 		if (ret)
 			break;
@@ -529,7 +529,7 @@ static int mk_dt_emit_pool_free_cpus(void *fdt)
 	if (!free)
 		return -ENOMEM;
 
-	ret = mk_cpus_snapshot(mk_pool_resources(), free) ?:
+	ret = mk_cpus_snapshot(&mk_pool, free) ?:
 	      mk_dt_emit_cpu_prop(fdt, "cpus-available", free);
 	mk_cpu_set_free(free);
 	return ret;
@@ -970,7 +970,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		    int (*chosen)(void *fdt, void *data), void *data)
 {
 	bool pool = instance == mk_self && mk_baseline_applied();
-	struct mk_resources *res = pool ? mk_pool_resources() : &instance->res;
+	struct mk_resources *res = pool ? &mk_pool : &instance->res;
 	int ret;
 
 	ret = fdt_create(fdt, size);

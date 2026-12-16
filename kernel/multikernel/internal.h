@@ -144,9 +144,7 @@ int mk_platform_move(struct mk_resources *from, struct mk_resources *to,
 
 /* pool.c */
 int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size);
-bool mk_baseline_applied(void);
-void mk_baseline_set_applied(void);
-struct mk_resources *mk_pool_resources(void);
+extern struct mk_resources mk_pool;
 
 /*
  * Move primitives between this kernel and the pool it manages. Valid
@@ -159,6 +157,7 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 			  const char *driver_override, u32 flags);
 
 /* baseline.c */
+bool mk_baseline_applied(void);
 int mk_baseline_apply(const void *fdt);
 
 /* of_devices.c: a spawn's devices are the nodes of its tree */

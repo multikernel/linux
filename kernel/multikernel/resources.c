@@ -68,7 +68,7 @@ void mk_resources_free(struct mk_resources *res)
 
 static const char *mk_holder(const struct mk_resources *res)
 {
-	if (res == mk_pool_resources())
+	if (res == &mk_pool)
 		return "the pool";
 	return res == &mk_self->res ? "this kernel" : "the instance";
 }
@@ -182,7 +182,7 @@ int mk_cpus_move(struct mk_resources *from, struct mk_resources *to,
 
 static bool mk_pci_in_tree(const struct mk_resources *res)
 {
-	return res == mk_pool_resources() && mk_manifest_phys();
+	return res == &mk_pool && mk_manifest_phys();
 }
 
 static struct mk_pci_device *mk_pci_find(const struct list_head *devices,
@@ -334,7 +334,7 @@ static int mk_pci_move_from_tree(struct mk_resources *to,
 		u8 devfn = PCI_DEVFN(req->slot, req->func);
 
 		if (!mk_of_pci_free(req->domain, req->bus, devfn)) {
-			mk_pci_not_held(mk_pool_resources(), req->domain,
+			mk_pci_not_held(&mk_pool, req->domain,
 					req->bus, devfn);
 			free = false;
 		}

@@ -138,7 +138,7 @@ static int mk_manifest_collect_cpus(struct mk_instance *target,
 			if (ret)
 				return ret;
 		}
-		ret = mk_cpus_snapshot(mk_pool_resources(), pool);
+		ret = mk_cpus_snapshot(&mk_pool, pool);
 		if (ret)
 			return ret;
 	}

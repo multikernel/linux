@@ -28,34 +28,14 @@
 #define MK_POOL_CHUNK_NAME	"Multikernel Memory Pool"
 
 /* Free to assign: its CPUs are parked, and its memory is a list of chunks */
-static struct {
-	bool baseline_applied;		/* Stays set when the pool empties */
-	struct mk_resources res;
-} mk_pool = {
-	.res = MK_RESOURCES_INIT(mk_pool.res),
-};
-
-bool mk_baseline_applied(void)
-{
-	return READ_ONCE(mk_pool.baseline_applied);
-}
-
-void mk_baseline_set_applied(void)
-{
-	WRITE_ONCE(mk_pool.baseline_applied, true);
-}
-
-struct mk_resources *mk_pool_resources(void)
-{
-	return &mk_pool.res;
-}
+struct mk_resources mk_pool = MK_RESOURCES_INIT(mk_pool);
 
 static struct mk_chunk *mk_pool_chunk_find(phys_addr_t addr)
 {
 	struct mk_range *range;
 
 	lockdep_assert_held(&mk_resources_lock);
-	range = mk_range_find(&mk_pool.res.memory, addr);
+	range = mk_range_find(&mk_pool.memory, addr);
 	return range ? container_of(range, struct mk_chunk, range) : NULL;
 }
 
@@ -75,7 +55,7 @@ phys_addr_t mk_pool_mem_alloc(size_t size, int node)
 		return 0;
 
 	guard(mutex)(&mk_resources_lock);
-	list_for_each_entry(chunk, &mk_pool.res.memory, range.list) {
+	list_for_each_entry(chunk, &mk_pool.memory, range.list) {
 		if (node != NUMA_NO_NODE && chunk->node != node)
 			continue;
 		addr = gen_pool_alloc(chunk->range.alloc, size);
@@ -169,7 +149,7 @@ int mk_pool_walk_chunks(int (*fn)(struct mk_chunk *, void *), void *data)
 	int ret;
 
 	guard(mutex)(&mk_resources_lock);
-	list_for_each_entry(chunk, &mk_pool.res.memory, range.list) {
+	list_for_each_entry(chunk, &mk_pool.memory, range.list) {
 		ret = fn(chunk, data);
 		if (ret)
 			return ret;
@@ -219,7 +199,7 @@ static int mk_pool_chunk_add(struct mk_chunk *chunk)
 		return ret;
 
 	guard(mutex)(&mk_resources_lock);
-	list_add_tail(&chunk->range.list, &mk_pool.res.memory);
+	list_add_tail(&chunk->range.list, &mk_pool.memory);
 	return 0;
 }
 
@@ -355,7 +335,7 @@ int mk_pool_mem_undo(void)
 	int ret = 0;
 
 	scoped_guard(mutex, &mk_resources_lock) {
-		list_for_each_entry_safe(chunk, tmp, &mk_pool.res.memory, range.list) {
+		list_for_each_entry_safe(chunk, tmp, &mk_pool.memory, range.list) {
 			if (mk_pool_chunk_unlink(chunk))
 				ret = -EBUSY;
 			else

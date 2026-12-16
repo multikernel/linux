@@ -26,6 +26,17 @@
 
 #define MK_BASELINE_MAX_MEM_REQS MAX_NUMNODES
 
+/*
+ * This kernel manages a pool. It still does when overlays have emptied
+ * the pool, so what the pool holds cannot say so.
+ */
+static bool mk_baseline_done;
+
+bool mk_baseline_applied(void)
+{
+	return READ_ONCE(mk_baseline_done);
+}
+
 /* What a baseline asks for, parsed and checked before any of it is moved */
 struct mk_baseline {
 	struct mk_resources res;	/* CPUs and devices; no memory here */
@@ -315,7 +326,7 @@ static int mk_baseline_initialize_cpus(const struct mk_cpu_set *requested)
 static bool mk_baseline_pool_holds(mk_phys_cpu_t cpu_id)
 {
 	struct mk_instance *instance;
-	bool holds = mk_cpus_held(mk_pool_resources(), cpu_id);
+	bool holds = mk_cpus_held(&mk_pool, cpu_id);
 
 	mutex_lock(&mk_instance_mutex);
 	list_for_each_entry(instance, &mk_instance_list, list) {
@@ -352,7 +363,7 @@ static void mk_baseline_discover_cpus(void)
 		if (mk_baseline_pool_holds(cpu_id))
 			continue;
 		ret = mk_arch_confirm_parked(cpu_id) ?:
-		      mk_cpus_move(NULL, mk_pool_resources(), &cpu);
+		      mk_cpus_move(NULL, &mk_pool, &cpu);
 		if (ret)
 			pr_err("Baseline: unclaimed CPU %llu stays out of the pool: %d\n",
 			       cpu_id, ret);
@@ -427,7 +438,7 @@ static void mk_baseline_undo(const struct mk_cpu_set *requested)
 	unsigned int i;
 
 	mk_cpu_set_for_each(i, cpu_id, requested) {
-		if (mk_cpus_held(mk_pool_resources(), cpu_id) &&
+		if (mk_cpus_held(&mk_pool, cpu_id) &&
 		    mk_pool_cpu_remove(cpu_id, NUMA_NO_NODE, 0))
 			undone = false;
 	}
@@ -436,7 +447,7 @@ static void mk_baseline_undo(const struct mk_cpu_set *requested)
 
 	if (!undone) {
 		pr_err("Baseline: not everything it moved came back, the rest stays in the pool\n");
-		mk_baseline_set_applied();
+		WRITE_ONCE(mk_baseline_done, true);
 	}
 }
 
@@ -467,8 +478,8 @@ static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 	mk_baseline_discover_cpus();
 	mk_baseline_initialize_devices(&baseline->res.pci_devices);
 	/* They are not bound to anything here, so listing them is all it takes */
-	mk_platform_move(&baseline->res, mk_pool_resources(), NULL);
-	mk_baseline_set_applied();
+	mk_platform_move(&baseline->res, &mk_pool, NULL);
+	WRITE_ONCE(mk_baseline_done, true);
 	return 0;
 }
 
