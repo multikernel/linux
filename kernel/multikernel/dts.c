@@ -174,7 +174,6 @@ static int mk_dt_add_pci_device(const void *fdt, int node,
 	pci_dev->func = PCI_FUNC(devfn);
 
 	list_add_tail(&pci_dev->list, &config->pci_devices);
-	config->pci_device_count++;
 	return 0;
 }
 
@@ -291,7 +290,6 @@ static int mk_dt_parse_platform_device(const void *fdt, int node,
 		strscpy(plat_dev->name, name);
 
 	list_add_tail(&plat_dev->list, &config->platform_devices);
-	config->platform_device_count++;
 	return 0;
 }
 

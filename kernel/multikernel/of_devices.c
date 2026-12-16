@@ -228,8 +228,6 @@ int mk_of_pci_lend(struct mk_instance *instance, u16 domain, u8 bus, u8 devfn)
 	of_node_put(np);
 
 	list_add_tail(&dev->list, &instance->pci_devices);
-	instance->pci_device_count++;
-	instance->pci_devices_valid = true;
 	return 0;
 }
 

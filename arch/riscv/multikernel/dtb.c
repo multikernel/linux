@@ -155,8 +155,7 @@ static int mk_dtb_add_cpus(void *fdt, struct mk_instance *instance)
  */
 static int mk_dtb_check_devices(struct mk_instance *instance)
 {
-	if (instance->platform_devices_valid &&
-	    !list_empty(&instance->platform_devices)) {
+	if (!list_empty(&instance->platform_devices)) {
 		pr_err("Instance %d: platform devices cannot be given to an instance on RISC-V\n",
 		       instance->id);
 		return -FDT_ERR_BADSTATE;

@@ -311,9 +311,6 @@ int mk_instance_grant_devices(struct mk_instance *instance)
 	struct mk_pci_device *mine;
 	int ret = 0;
 
-	if (!instance->pci_devices_valid)
-		return 0;
-
 	list_for_each_entry(mine, &instance->pci_devices, list) {
 		struct pci_dev *pdev = mk_lease_find_pdev(mine);
 
@@ -346,9 +343,6 @@ int mk_instance_grant_devices(struct mk_instance *instance)
 void mk_instance_fence_devices(struct mk_instance *instance)
 {
 	struct mk_pci_device *mine;
-
-	if (!instance->pci_devices_valid)
-		return;
 
 	list_for_each_entry(mine, &instance->pci_devices, list) {
 		struct pci_dev *pdev = mk_lease_find_pdev(mine);

@@ -440,24 +440,12 @@ static int mk_instance_reserve_cpus(struct mk_instance *instance,
 static int mk_instance_reserve_pci_devices(struct mk_instance *instance,
 					   const struct mk_dt_config *config)
 {
-	if (config->pci_device_count == 0) {
-		instance->pci_devices_valid = true;
-		instance->pci_device_count = 0;
-		return 0;
-	}
-
 	return mk_pool_pci_lend(instance, &config->pci_devices);
 }
 
 static int mk_instance_reserve_platform_devices(struct mk_instance *instance,
 						const struct mk_dt_config *config)
 {
-	if (config->platform_device_count == 0) {
-		instance->platform_devices_valid = true;
-		instance->platform_device_count = 0;
-		return 0;
-	}
-
 	return mk_pool_platform_lend(instance, &config->platform_devices);
 }
 

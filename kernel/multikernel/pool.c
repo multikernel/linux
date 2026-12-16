@@ -385,15 +385,9 @@ int mk_pool_pci_lend(struct mk_instance *instance,
 {
 	struct mk_pci_device *req, *dev;
 	bool free = true;
-	int ret;
 
-	if (mk_manifest_phys()) {
-		ret = mk_pool_pci_lend_of(instance, requested);
-		if (ret)
-			return ret;
-		instance->pci_devices_valid = true;
-		return 0;
-	}
+	if (mk_manifest_phys())
+		return mk_pool_pci_lend_of(instance, requested);
 
 	guard(mutex)(&mk_pool.lock);
 	list_for_each_entry(req, requested, list) {
@@ -409,12 +403,9 @@ int mk_pool_pci_lend(struct mk_instance *instance,
 
 	list_for_each_entry(req, requested, list) {
 		dev = mk_pool_pci_find_req(req);
-		if (!dev)
-			continue;
-		list_move_tail(&dev->list, &instance->pci_devices);
-		instance->pci_device_count++;
+		if (dev)
+			list_move_tail(&dev->list, &instance->pci_devices);
 	}
-	instance->pci_devices_valid = true;
 	return 0;
 }
 
@@ -450,8 +441,6 @@ int mk_pool_pci_lend_one(struct mk_instance *instance,
 	}
 
 	list_move_tail(&dev->list, &instance->pci_devices);
-	instance->pci_device_count++;
-	instance->pci_devices_valid = true;
 	return 0;
 }
 
@@ -484,11 +473,6 @@ int mk_pool_pci_return_one(struct mk_instance *instance,
 {
 	struct mk_pci_device *dev;
 
-	if (!instance->pci_devices_valid) {
-		pr_err("Instance %d PCI devices not initialized\n", instance->id);
-		return -EINVAL;
-	}
-
 	dev = mk_pci_device_find(&instance->pci_devices, domain, bus, devfn);
 	if (!dev) {
 		pr_err("PCI device %04x:%02x:%02x.%x not found in instance %d\n",
@@ -498,7 +482,6 @@ int mk_pool_pci_return_one(struct mk_instance *instance,
 	}
 
 	mk_pool_pci_take_back(dev);
-	instance->pci_device_count--;
 	return 0;
 }
 
@@ -512,8 +495,6 @@ void mk_pool_pci_return(struct mk_instance *instance)
 
 	list_for_each_entry_safe(dev, tmp, &instance->pci_devices, list)
 		mk_pool_pci_take_back(dev);
-	instance->pci_device_count = 0;
-	instance->pci_devices_valid = false;
 }
 
 static struct mk_platform_device *mk_pool_platform_find(const char *name)
@@ -560,12 +541,9 @@ int mk_pool_platform_lend(struct mk_instance *instance,
 
 	list_for_each_entry(req, requested, list) {
 		dev = mk_pool_platform_find(req->name);
-		if (!dev)
-			continue;
-		list_move_tail(&dev->list, &instance->platform_devices);
-		instance->platform_device_count++;
+		if (dev)
+			list_move_tail(&dev->list, &instance->platform_devices);
 	}
-	instance->platform_devices_valid = true;
 	return 0;
 }
 
@@ -575,11 +553,9 @@ int mk_pool_platform_lend(struct mk_instance *instance,
  */
 void mk_pool_platform_return(struct mk_instance *instance)
 {
-	scoped_guard(mutex, &mk_pool.lock)
-		list_splice_tail_init(&instance->platform_devices,
-				      &mk_pool.platform_devices);
-	instance->platform_device_count = 0;
-	instance->platform_devices_valid = false;
+	guard(mutex)(&mk_pool.lock);
+	list_splice_tail_init(&instance->platform_devices,
+			      &mk_pool.platform_devices);
 }
 
 /* Forget the devices listed as free; where they are bound is not changed */

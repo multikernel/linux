@@ -553,11 +553,9 @@ struct mk_dt_config {
 
 	/* PCI device resources */
 	struct list_head pci_devices;    /* List of struct mk_pci_device */
-	int pci_device_count;            /* Number of PCI devices */
 
 	/* Platform device resources */
 	struct list_head platform_devices;   /* List of struct mk_platform_device */
-	int platform_device_count;           /* Number of platform devices */
 
 	struct list_head virtio_devices;     /* List of struct mk_virtio_dev */
 	int virtio_device_count;
@@ -585,13 +583,9 @@ struct mk_instance {
 
 	/* PCI device resources */
 	struct list_head pci_devices;    /* List of struct mk_pci_device */
-	int pci_device_count;            /* Number of PCI devices */
-	bool pci_devices_valid;          /* Whether PCI device list is valid */
 
 	/* Platform device resources */
 	struct list_head platform_devices;   /* List of struct mk_platform_device */
-	int platform_device_count;           /* Number of platform devices */
-	bool platform_devices_valid;         /* Whether platform device list is valid */
 
 	struct list_head virtio_devices;     /* struct mk_virtio_dev, served by the host */
 	int virtio_device_count;

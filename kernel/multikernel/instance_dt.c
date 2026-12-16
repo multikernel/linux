@@ -185,12 +185,8 @@ static int __init mk_copy_platform_devices(const struct mk_dt_config *config,
 		dst_dev = kmemdup(src_dev, sizeof(*src_dev), GFP_KERNEL);
 		if (!dst_dev)
 			return -ENOMEM;
-
 		list_add_tail(&dst_dev->list, &instance->platform_devices);
-		instance->platform_device_count++;
 	}
-
-	instance->platform_devices_valid = instance->platform_device_count > 0;
 	return 0;
 }
 
@@ -318,9 +314,7 @@ static struct mk_instance * __init mk_self_from_config(int id, const char *name,
 			goto err_free;
 	}
 
-	/* The tree is the record of this kernel's PCI devices; the list stays empty */
-	instance->pci_devices_valid = true;
-
+	/* The tree is the record of this kernel's PCI devices; that list stays empty */
 	ret = mk_copy_platform_devices(config, instance);
 	if (ret)
 		goto err_free;

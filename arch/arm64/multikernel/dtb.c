@@ -28,8 +28,7 @@ static int mk_dtb_add_tenancy(void *fdt, struct mk_instance *instance)
 {
 	int node;
 
-	if (instance->platform_devices_valid &&
-	    !list_empty(&instance->platform_devices)) {
+	if (!list_empty(&instance->platform_devices)) {
 		pr_err("Instance %d: platform devices cannot be given to an instance on arm64\n",
 		       instance->id);
 		return -FDT_ERR_BADSTATE;
