@@ -510,7 +510,7 @@ void mk_instance_free_memory(struct mk_instance *instance)
 	 * individually. Freeing them piecemeal would punch holes in the
 	 * block's bitmap and leave the rest of it allocated.
 	 */
-	if (instance->instance_pool)
+	if (!list_empty(&instance->memory_regions))
 		mk_instance_release_spawn_state(instance);
 	if (instance->ctrl_va) {
 		mk_chunk_unmap(instance->ctrl_phys, MK_CTRL_BLOCK_SIZE);

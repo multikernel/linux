@@ -397,6 +397,7 @@ int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn);
  * @node: NUMA node the chunk was taken from
  * @movable: taken from ZONE_MOVABLE, and onlined there when it is returned
  * @claimed: was never this kernel's RAM, see mk_pool_mem_claim()
+ * @pool: allocator over the chunk while it is in the pool
  * @res: /proc/iomem resource, parent of every instance region carved out of it
  */
 struct mk_chunk {
@@ -404,6 +405,7 @@ struct mk_chunk {
 	int node;
 	bool movable;
 	bool claimed;
+	struct gen_pool *pool;
 	struct resource res;
 };
 
@@ -463,11 +465,12 @@ extern struct mk_instance *host_instance;
 /**
  * Memory region wrapper
  *
- * This wraps a struct resource with gen_pool_chunk for memory pool management.
- * Used by instance management to track both resource hierarchy and pool chunks.
+ * A range of pool memory an instance was given, with the resource that
+ * shows it in /proc/iomem and the allocator its kernel image comes from.
  */
 struct mk_memory_region {
-	struct resource res;            /* The actual resource, one instance pool chunk */
+	struct resource res;            /* The actual resource */
+	struct gen_pool *pool;          /* Allocator, NULL while the region is leaving */
 	struct list_head list;          /* List entry for management */
 };
 
@@ -569,10 +572,7 @@ struct mk_instance {
 	/* Resource management - list of reserved memory regions */
 	struct list_head memory_regions;  /* List of struct mk_memory_region */
 	int region_count;                  /* Number of memory regions */
-	/* Memory pool for this instance */
-	struct gen_pool *instance_pool; /* One chunk per memory region */
-	size_t pool_size;               /* Size of the instance pool */
-	/* Allocations from instance_pool against chunks leaving it */
+	/* The region list, and allocations against a region leaving it */
 	struct mutex pool_lock;
 
 	/* CPU resources */
