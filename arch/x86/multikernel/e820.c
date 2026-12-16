@@ -45,7 +45,7 @@ int mk_e820_fill(struct mk_instance *instance, struct boot_params *params)
 	params->e820_table[nr].type = E820_TYPE_RESERVED;
 	nr++;
 
-	list_for_each_entry(region, &instance->memory_regions, list) {
+	list_for_each_entry(region, &instance->res.memory, list) {
 		if (nr >= E820_MAX_ENTRIES_ZEROPAGE) {
 			pr_err("mk_e820: instance %d has more memory regions than the E820 table can carry (%d); refusing a truncated map\n",
 			       instance->id, E820_MAX_ENTRIES_ZEROPAGE);

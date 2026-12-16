@@ -260,7 +260,7 @@ int mk_amd_vi_irte_apply(struct mk_instance *instance,
 
 	if (segment < 0 || req->mask || req->high > 0xffff)
 		return -EINVAL;
-	if (vector && !mk_cpu_set_contains(instance->cpus, apicid))
+	if (vector && !mk_cpu_set_contains(&instance->res.cpus, apicid))
 		return -EPERM;
 
 	pdev = pci_get_domain_bus_and_slot(segment, PCI_BUS_NUM(req->high),

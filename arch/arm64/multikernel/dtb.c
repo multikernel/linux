@@ -28,7 +28,7 @@ static int mk_dtb_add_tenancy(void *fdt, struct mk_instance *instance)
 {
 	int node;
 
-	if (!list_empty(&instance->platform_devices)) {
+	if (!list_empty(&instance->res.platform_devices)) {
 		pr_err("Instance %d: platform devices cannot be given to an instance on arm64\n",
 		       instance->id);
 		return -FDT_ERR_BADSTATE;
@@ -62,7 +62,7 @@ static int mk_dtb_add_cpu(void *fdt, int cpus, mk_phys_cpu_t mpidr)
 
 /*
  * The instance's own CPUs come first, the boot CPU leading as it does in
- * instance->cpus, so they get the low logical numbers. Every other CPU
+ * its set, so they get the low logical numbers. Every other CPU
  * of the machine follows: a kernel can only ever online a CPU it
  * enumerated at boot, and the generic code prunes the ones the instance
  * does not own from the present mask.
@@ -90,15 +90,15 @@ static int mk_dtb_add_cpus(void *fdt, struct mk_instance *instance)
 			continue;
 		mpidr = arch_cpu_physical_id(cpu);
 		if (mpidr == INVALID_HWID ||
-		    mk_cpu_set_contains(instance->cpus, mpidr))
+		    mk_cpu_set_contains(&instance->res.cpus, mpidr))
 			continue;
 		ret = mk_dtb_add_cpu(fdt, cpus, mpidr);
 		if (ret)
 			return ret;
 	}
 
-	for (i = mk_cpu_set_count(instance->cpus); i-- > 0; ) {
-		ret = mk_dtb_add_cpu(fdt, cpus, instance->cpus->ids[i]);
+	for (i = mk_cpu_set_count(&instance->res.cpus); i-- > 0; ) {
+		ret = mk_dtb_add_cpu(fdt, cpus, instance->res.cpus.ids[i]);
 		if (ret)
 			return ret;
 	}

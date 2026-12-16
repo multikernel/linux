@@ -227,7 +227,7 @@ int mk_of_pci_lend(struct mk_instance *instance, u16 domain, u8 bus, u8 devfn)
 	mk_of_pci_describe(np, domain, bus, devfn, dev);
 	of_node_put(np);
 
-	list_add_tail(&dev->list, &instance->pci_devices);
+	list_add_tail(&dev->list, &instance->res.pci_devices);
 	return 0;
 }
 

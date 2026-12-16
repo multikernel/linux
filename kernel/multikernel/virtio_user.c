@@ -116,7 +116,7 @@ static void mk_vu_snapshot_regions(struct mk_vu_file *f)
 
 	lockdep_assert_held(&f->lock);
 	f->num_regions = 0;
-	list_for_each_entry(region, &instance->memory_regions, list) {
+	list_for_each_entry(region, &instance->res.memory, list) {
 		u64 start = region->res.start;
 		u64 end = region->res.end + 1;
 

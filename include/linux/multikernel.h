@@ -588,20 +588,11 @@ struct mk_instance {
 	char *name;                     /* User-provided instance name */
 	enum mk_instance_state state;   /* Current state */
 
-	/* Resource management - list of reserved memory regions */
-	struct list_head memory_regions;  /* List of struct mk_range */
+	/* What it holds; its memory is the regions it was given */
+	struct mk_resources res;
 	unsigned int next_region;          /* Number the next region is named by */
 	/* The region list, and allocations against a region leaving it */
 	struct mutex pool_lock;
-
-	/* CPU resources */
-	struct mk_cpu_set *cpus;         /* Set of assigned physical CPU IDs */
-
-	/* PCI device resources */
-	struct list_head pci_devices;    /* List of struct mk_pci_device */
-
-	/* Platform device resources */
-	struct list_head platform_devices;   /* List of struct mk_platform_device */
 
 	struct list_head virtio_devices;     /* struct mk_virtio_dev, served by the host */
 	int virtio_device_count;

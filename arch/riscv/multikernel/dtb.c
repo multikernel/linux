@@ -84,7 +84,7 @@ static int mk_dtb_copy_hart(void *fdt, int parent, struct device_node *np,
 
 /*
  * The instance's own harts come first, the boot hart leading as it does
- * in instance->cpus, so they get the low logical numbers. Every other
+ * in its set, so they get the low logical numbers. Every other
  * hart of the machine follows: a kernel can only ever online a hart it
  * enumerated at boot, and the generic code prunes the ones the instance
  * does not own from the present mask. A hart of another kind than the
@@ -102,7 +102,7 @@ static int mk_dtb_copy_hart(void *fdt, int parent, struct device_node *np,
  */
 static int mk_dtb_add_cpus(void *fdt, struct mk_instance *instance)
 {
-	mk_phys_cpu_t boot = mk_cpu_set_first(instance->cpus);
+	mk_phys_cpu_t boot = mk_cpu_set_first(&instance->res.cpus);
 	struct device_node *cpus, *np;
 	unsigned int i;
 	int node, ret;
@@ -122,7 +122,7 @@ static int mk_dtb_add_cpus(void *fdt, struct mk_instance *instance)
 	for_each_of_cpu_node(np) {
 		mk_phys_cpu_t hartid = of_get_cpu_hwid(np, 0);
 
-		if (mk_cpu_set_contains(instance->cpus, hartid))
+		if (mk_cpu_set_contains(&instance->res.cpus, hartid))
 			continue;
 		ret = mk_dtb_copy_hart(fdt, node, np,
 				       mk_cpus_same_kind(hartid, boot));
@@ -132,8 +132,8 @@ static int mk_dtb_add_cpus(void *fdt, struct mk_instance *instance)
 		}
 	}
 
-	for (i = mk_cpu_set_count(instance->cpus); i-- > 0; ) {
-		mk_phys_cpu_t hartid = instance->cpus->ids[i];
+	for (i = mk_cpu_set_count(&instance->res.cpus); i-- > 0; ) {
+		mk_phys_cpu_t hartid = instance->res.cpus.ids[i];
 
 		np = mk_of_hart_node(hartid);
 		if (!np) {
@@ -155,7 +155,7 @@ static int mk_dtb_add_cpus(void *fdt, struct mk_instance *instance)
  */
 static int mk_dtb_check_devices(struct mk_instance *instance)
 {
-	if (!list_empty(&instance->platform_devices)) {
+	if (!list_empty(&instance->res.platform_devices)) {
 		pr_err("Instance %d: platform devices cannot be given to an instance on RISC-V\n",
 		       instance->id);
 		return -FDT_ERR_BADSTATE;

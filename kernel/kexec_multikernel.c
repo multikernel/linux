@@ -198,13 +198,13 @@ static int kimage_start_multikernel(struct mk_instance *instance,
 	if (READ_ONCE(instance->state) == MK_STATE_ACTIVE)
 		return -EBUSY;
 
-	if (mk_cpu_set_empty(instance->cpus)) {
+	if (mk_cpu_set_empty(&instance->res.cpus)) {
 		pr_err("Instance %d has no CPU to start on\n", instance->id);
 		return -EINVAL;
 	}
 
 	/* Only a CPU this kernel booted has a logical number */
-	phys_cpu = mk_cpu_set_first(instance->cpus);
+	phys_cpu = mk_cpu_set_first(&instance->res.cpus);
 	if (arch_cpu_from_physical_id(phys_cpu) < 0 &&
 	    !mk_arch_cpu_unclaimed(phys_cpu)) {
 		pr_err("Instance %d: this kernel does not know physical CPU %llu\n",

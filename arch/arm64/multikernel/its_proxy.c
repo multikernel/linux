@@ -197,7 +197,7 @@ static int mk_msi_map_for(struct mk_instance *instance,
 	int cpu, lpi, ret;
 	u32 dev_id;
 
-	if (!mk_cpu_set_contains(instance->cpus, req->phys_cpu))
+	if (!mk_cpu_set_contains(&instance->res.cpus, req->phys_cpu))
 		return -EPERM;
 
 	cpu = arch_cpu_from_physical_id(req->phys_cpu);
@@ -277,7 +277,7 @@ static void mk_msi_move(struct mk_instance *from,
 		route = mk_msi_find_route(from, req->domain, req->rid);
 		if (!route)
 			ack.result = -ENOENT;
-		else if (cpu < 0 || !mk_cpu_set_contains(from->cpus, req->phys_cpu))
+		else if (cpu < 0 || !mk_cpu_set_contains(&from->res.cpus, req->phys_cpu))
 			ack.result = -EPERM;
 		else
 			ack.result = its_foreign_move(route->lease, route->msi_domain,

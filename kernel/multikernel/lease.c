@@ -311,7 +311,7 @@ int mk_instance_grant_devices(struct mk_instance *instance)
 	struct mk_pci_device *mine;
 	int ret = 0;
 
-	list_for_each_entry(mine, &instance->pci_devices, list) {
+	list_for_each_entry(mine, &instance->res.pci_devices, list) {
 		struct pci_dev *pdev = mk_lease_find_pdev(mine);
 
 		if (!pdev) {
@@ -344,7 +344,7 @@ void mk_instance_fence_devices(struct mk_instance *instance)
 {
 	struct mk_pci_device *mine;
 
-	list_for_each_entry(mine, &instance->pci_devices, list) {
+	list_for_each_entry(mine, &instance->res.pci_devices, list) {
 		struct pci_dev *pdev = mk_lease_find_pdev(mine);
 
 		if (pdev) {
@@ -366,7 +366,7 @@ void mk_instance_unmap_devices(struct mk_instance *instance,
 {
 	struct mk_pci_device *mine;
 
-	list_for_each_entry(mine, &instance->pci_devices, list) {
+	list_for_each_entry(mine, &instance->res.pci_devices, list) {
 		struct pci_dev *pdev = mk_lease_find_pdev(mine);
 		struct mk_lease *lease;
 
@@ -392,7 +392,7 @@ static int mk_instance_map_leased(struct mk_instance *instance,
 	struct mk_pci_device *mine;
 	int ret = 0;
 
-	list_for_each_entry(mine, &instance->pci_devices, list) {
+	list_for_each_entry(mine, &instance->res.pci_devices, list) {
 		struct pci_dev *pdev = mk_lease_find_pdev(mine);
 		struct mk_lease *lease;
 

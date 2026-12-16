@@ -47,10 +47,9 @@ void mk_resources_free_devices(struct mk_resources *res)
 	}
 }
 
-/* The memory is not this function's to give back: it must be gone already */
+/* The memory is not this function's to give back */
 void mk_resources_free(struct mk_resources *res)
 {
-	WARN_ON(!list_empty(&res->memory));
 	mk_resources_free_devices(res);
 	kfree(res->cpus.ids);
 	memset(&res->cpus, 0, sizeof(res->cpus));

@@ -134,13 +134,11 @@ int mk_pool_cpus_lend(struct mk_instance *instance,
 	bool lendable = true;
 	int ret;
 
-	if (!cpus || !instance->cpus)
-		return -EINVAL;
 	if (!nr)
 		return 0;
 
-	kind = mk_cpu_set_first(mk_cpu_set_empty(instance->cpus) ?
-				cpus : instance->cpus);
+	kind = mk_cpu_set_first(mk_cpu_set_empty(&instance->res.cpus) ?
+				cpus : &instance->res.cpus);
 
 	guard(mutex)(&mk_resources_lock);
 	mk_cpu_set_for_each(i, phys_cpu, cpus)
@@ -148,13 +146,13 @@ int mk_pool_cpus_lend(struct mk_instance *instance,
 	if (!lendable)
 		return -EBUSY;
 
-	ret = mk_cpu_set_reserve(instance->cpus, nr);
+	ret = mk_cpu_set_reserve(&instance->res.cpus, nr);
 	if (ret)
 		return ret;
 
 	mk_cpu_set_for_each(i, phys_cpu, cpus) {
 		mk_cpu_set_del(&mk_pool.res.cpus, phys_cpu);
-		mk_cpu_set_add(instance->cpus, phys_cpu);
+		mk_cpu_set_add(&instance->res.cpus, phys_cpu);
 	}
 	return 0;
 }
@@ -162,7 +160,7 @@ int mk_pool_cpus_lend(struct mk_instance *instance,
 /**
  * mk_pool_cpus_return() - Move CPUs from an instance back to the pool
  * @instance: Source instance
- * @cpus: Set of physical CPU IDs to return (may be instance->cpus itself)
+ * @cpus: Set of physical CPU IDs to return (may be the instance's own set)
  *
  * All of them move or none does.
  *
@@ -177,13 +175,11 @@ int mk_pool_cpus_return(struct mk_instance *instance,
 	bool owned = true;
 	int ret;
 
-	if (!cpus || !instance->cpus)
-		return -EINVAL;
 	if (!nr)
 		return 0;
 
 	mk_cpu_set_for_each(i, phys_cpu, cpus) {
-		if (!mk_cpu_set_contains(instance->cpus, phys_cpu)) {
+		if (!mk_cpu_set_contains(&instance->res.cpus, phys_cpu)) {
 			pr_err("CPU %llu not assigned to instance %d (%s)\n",
 			       phys_cpu, instance->id, instance->name);
 			owned = false;
@@ -198,14 +194,14 @@ int mk_pool_cpus_return(struct mk_instance *instance,
 		return ret;
 
 	/*
-	 * @cpus may alias instance->cpus (returning everything on
+	 * @cpus may alias the instance's set (returning everything on
 	 * teardown), so walk it back-to-front: a deletion then never
 	 * shifts entries the walk has yet to visit.
 	 */
 	for (i = nr; i-- > 0; ) {
 		phys_cpu = cpus->ids[i];
 		mk_cpu_set_add(&mk_pool.res.cpus, phys_cpu);
-		mk_cpu_set_del(instance->cpus, phys_cpu);
+		mk_cpu_set_del(&instance->res.cpus, phys_cpu);
 	}
 	return 0;
 }
@@ -393,7 +389,7 @@ int mk_pool_pci_lend(struct mk_instance *instance,
 	list_for_each_entry(req, requested, list) {
 		dev = mk_pool_pci_find_req(req);
 		if (dev)
-			list_move_tail(&dev->list, &instance->pci_devices);
+			list_move_tail(&dev->list, &instance->res.pci_devices);
 	}
 	return 0;
 }
@@ -429,7 +425,7 @@ int mk_pool_pci_lend_one(struct mk_instance *instance,
 		return -ENOENT;
 	}
 
-	list_move_tail(&dev->list, &instance->pci_devices);
+	list_move_tail(&dev->list, &instance->res.pci_devices);
 	return 0;
 }
 
@@ -462,7 +458,7 @@ int mk_pool_pci_return_one(struct mk_instance *instance,
 {
 	struct mk_pci_device *dev;
 
-	dev = mk_pci_device_find(&instance->pci_devices, domain, bus, devfn);
+	dev = mk_pci_device_find(&instance->res.pci_devices, domain, bus, devfn);
 	if (!dev) {
 		pr_err("PCI device %04x:%02x:%02x.%x not found in instance %d\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn),
@@ -482,7 +478,7 @@ void mk_pool_pci_return(struct mk_instance *instance)
 {
 	struct mk_pci_device *dev, *tmp;
 
-	list_for_each_entry_safe(dev, tmp, &instance->pci_devices, list)
+	list_for_each_entry_safe(dev, tmp, &instance->res.pci_devices, list)
 		mk_pool_pci_take_back(dev);
 }
 
@@ -531,7 +527,7 @@ int mk_pool_platform_lend(struct mk_instance *instance,
 	list_for_each_entry(req, requested, list) {
 		dev = mk_pool_platform_find(req->name);
 		if (dev)
-			list_move_tail(&dev->list, &instance->platform_devices);
+			list_move_tail(&dev->list, &instance->res.platform_devices);
 	}
 	return 0;
 }
@@ -543,7 +539,7 @@ int mk_pool_platform_lend(struct mk_instance *instance,
 void mk_pool_platform_return(struct mk_instance *instance)
 {
 	guard(mutex)(&mk_resources_lock);
-	list_splice_tail_init(&instance->platform_devices,
+	list_splice_tail_init(&instance->res.platform_devices,
 			      &mk_pool.res.platform_devices);
 }
 

@@ -211,7 +211,7 @@ static int mk_iommu_check_member(struct device *dev, void *data)
 	if (!mk_lease_held(pdev))
 		return 0;
 
-	list_for_each_entry(mine, &grant->instance->pci_devices, list) {
+	list_for_each_entry(mine, &grant->instance->res.pci_devices, list) {
 		if (mine->domain == pci_domain_nr(pdev->bus) &&
 		    mine->bus == pdev->bus->number &&
 		    PCI_DEVFN(mine->slot, mine->func) == pdev->devfn)
@@ -231,7 +231,7 @@ static struct iommu_domain *mk_iommu_domain_alloc(struct mk_instance *instance,
 	if (IS_ERR(domain))
 		return domain;
 
-	list_for_each_entry(region, &instance->memory_regions, list) {
+	list_for_each_entry(region, &instance->res.memory, list) {
 		ret = iommu_map(domain, region->res.start, region->res.start,
 				resource_size(&region->res), mk_iommu_prot(pdev),
 				GFP_KERNEL);
@@ -331,7 +331,7 @@ int mk_iommu_confine(struct mk_instance *instance, struct pci_dev *pdev)
 	if (ret)
 		return ret;
 
-	mk_cpu_set_for_each(i, cpu, instance->cpus) {
+	mk_cpu_set_for_each(i, cpu, &instance->res.cpus) {
 		doorbell = mk_arch_cpu_msi_doorbell(cpu);
 		if (!doorbell)
 			continue;

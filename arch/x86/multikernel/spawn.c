@@ -78,7 +78,7 @@ static int mk_spawn_ident_pgtable(struct mk_instance *instance)
 	if (ret)
 		goto err_free;
 
-	list_for_each_entry(region, &instance->memory_regions, list) {
+	list_for_each_entry(region, &instance->res.memory, list) {
 		ret = mk_pgtable_map_ident(pgt, region->res.start,
 					   region->res.end + 1);
 		if (ret)
@@ -223,7 +223,7 @@ static void mk_spawn_calibration(struct mk_spawn_context *ctx, int cpu)
  */
 int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance)
 {
-	u32 apic_id = mk_cpu_set_first(instance->cpus);
+	u32 apic_id = mk_cpu_set_first(&instance->res.cpus);
 	int cpu = arch_cpu_from_physical_id(apic_id);
 	struct mk_spawn_context *ctx;
 	u64 args[4];

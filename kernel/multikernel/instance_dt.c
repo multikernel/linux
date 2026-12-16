@@ -185,7 +185,7 @@ static int __init mk_copy_platform_devices(const struct mk_dt_config *config,
 		dst_dev = kmemdup(src_dev, sizeof(*src_dev), GFP_KERNEL);
 		if (!dst_dev)
 			return -ENOMEM;
-		list_add_tail(&dst_dev->list, &instance->platform_devices);
+		list_add_tail(&dst_dev->list, &instance->res.platform_devices);
 	}
 	return 0;
 }
@@ -276,7 +276,7 @@ static int __init mk_self_init_host(void)
 		return -ENOMEM;
 
 	for_each_online_cpu(cpu) {
-		if (mk_cpu_set_add(instance->cpus, arch_cpu_physical_id(cpu)))
+		if (mk_cpu_set_add(&instance->res.cpus, arch_cpu_physical_id(cpu)))
 			pr_warn("Failed to add CPU %d to the self instance\n",
 				cpu);
 	}
@@ -309,7 +309,7 @@ static struct mk_instance * __init mk_self_from_config(int id, const char *name,
 		return ERR_PTR(-ENOMEM);
 
 	if (config->cpus) {
-		ret = mk_cpu_set_copy(instance->cpus, config->cpus);
+		ret = mk_cpu_set_copy(&instance->res.cpus, config->cpus);
 		if (ret)
 			goto err_free;
 	}

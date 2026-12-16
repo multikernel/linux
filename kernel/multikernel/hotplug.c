@@ -33,7 +33,7 @@ static const char mk_mem_resource_name[] = "System RAM (multikernel)";
  * CPU Hotplug Operations
  */
 /*
- * Ownership tracking for this kernel's own hotplug: mk_self->cpus
+ * Ownership tracking for this kernel's own hotplug: mk_self->res.cpus
  * is the set of CPUs this kernel owns, in the host and in spawn kernels
  * alike. The assignable-pool bookkeeping (pool.c) is not done here;
  * it belongs to the mk_send_cpu_* initiator paths of the kernel that
@@ -41,14 +41,14 @@ static const char mk_mem_resource_name[] = "System RAM (multikernel)";
  */
 static void mk_account_cpu_online(mk_phys_cpu_t cpu_id)
 {
-	if (mk_self->cpus && mk_cpu_set_add(mk_self->cpus, cpu_id))
+	if (mk_cpu_set_add(&mk_self->res.cpus, cpu_id))
 		pr_warn("Failed to track CPU %llu\n",
 			cpu_id);
 }
 
 static void mk_account_cpu_offline(mk_phys_cpu_t cpu_id)
 {
-	mk_cpu_set_del(mk_self->cpus, cpu_id);
+	mk_cpu_set_del(&mk_self->res.cpus, cpu_id);
 }
 
 /**
@@ -997,8 +997,8 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 	}
 
 	/* The instance's kernel has that CPU disabled, and cannot say why */
-	if (!mk_cpu_set_empty(instance->cpus) &&
-	    !mk_cpus_same_kind(cpu_id, mk_cpu_set_first(instance->cpus))) {
+	if (!mk_cpu_set_empty(&instance->res.cpus) &&
+	    !mk_cpus_same_kind(cpu_id, mk_cpu_set_first(&instance->res.cpus))) {
 		pr_err("CPU %llu is not of the same kind as the CPUs of instance %d\n",
 		       cpu_id, instance->id);
 		return -EINVAL;

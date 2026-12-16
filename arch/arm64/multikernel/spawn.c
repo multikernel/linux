@@ -189,7 +189,7 @@ static int mk_clean_image_to_poc(struct kimage *image)
  */
 int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance)
 {
-	mk_phys_cpu_t mpidr = mk_cpu_set_first(instance->cpus);
+	mk_phys_cpu_t mpidr = mk_cpu_set_first(&instance->res.cpus);
 	int ret;
 
 	ret = mk_build_boot_dtb(image, instance, image->arch.dtb_mem,

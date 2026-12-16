@@ -462,7 +462,7 @@ static int mk_dt_pool_members(struct mk_cpu_set *members)
 		if (ret)
 			break;
 		if (instance != mk_self)
-			ret = mk_cpu_set_add_all(members, instance->cpus);
+			ret = mk_cpu_set_add_all(members, &instance->res.cpus);
 	}
 	return ret;
 }
@@ -587,13 +587,13 @@ static int mk_dt_emit_instance_memory(struct mk_instance *instance, void *fdt)
 	u64 total_size = 0;
 	int ret;
 
-	if (list_empty(&instance->memory_regions))
+	if (list_empty(&instance->res.memory))
 		return 0;
 
-	list_for_each_entry(region, &instance->memory_regions, list)
+	list_for_each_entry(region, &instance->res.memory, list)
 		total_size += resource_size(&region->res);
 
-	region = list_first_entry(&instance->memory_regions,
+	region = list_first_entry(&instance->res.memory,
 				  struct mk_range, list);
 	ret = fdt_property_u64(fdt, "memory-base", region->res.start);
 	if (ret)
@@ -1021,7 +1021,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 	} else {
 		ret = mk_dt_emit_instance_memory(instance, fdt);
 		if (!ret)
-			ret = mk_dt_emit_cpu_prop(fdt, "cpus", instance->cpus);
+			ret = mk_dt_emit_cpu_prop(fdt, "cpus", &instance->res.cpus);
 	}
 	if (ret)
 		return ret;
@@ -1035,7 +1035,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 	if (pool)
 		ret = mk_pool_read_devices(mk_dt_emit_pool_devices, fdt);
 	else
-		ret = mk_dt_emit_devices(&instance->platform_devices, fdt);
+		ret = mk_dt_emit_devices(&instance->res.platform_devices, fdt);
 	if (!ret)
 		ret = fdt_end_node(fdt);	/* /resources */
 	if (!ret && pool)
@@ -1048,7 +1048,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 				ret = mk_pool_read_devices(mk_dt_emit_pool_bridges,
 							   fdt);
 			else
-				ret = mk_dt_emit_host_bridges(&instance->pci_devices,
+				ret = mk_dt_emit_host_bridges(&instance->res.pci_devices,
 							      fdt);
 			if (!ret)
 				ret = mk_virtio_emit_nodes(instance, fdt);

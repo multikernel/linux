@@ -312,7 +312,7 @@ int mk_dmar_irte_apply(struct mk_instance *instance,
 	if (!req->low && !req->high)
 		return mk_irte_apply(instance, req);
 	if (intel_irq_remap_msi_dest(req->low, &apicid) ||
-	    !mk_cpu_set_contains(instance->cpus, apicid))
+	    !mk_cpu_set_contains(&instance->res.cpus, apicid))
 		return -EPERM;
 
 	pdev = intel_irq_remap_msi_device(req->unit, req->high);

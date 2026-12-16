@@ -134,7 +134,7 @@ static int mk_manifest_collect_cpus(struct mk_instance *target,
 		list_for_each_entry(other, &mk_instance_list, list) {
 			if (other == target)
 				continue;
-			ret = mk_cpu_set_add_all(pool, other->cpus);
+			ret = mk_cpu_set_add_all(pool, &other->res.cpus);
 			if (ret)
 				return ret;
 		}

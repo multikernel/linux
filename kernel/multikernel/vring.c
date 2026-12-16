@@ -33,11 +33,11 @@ static int mk_vring_snapshot_ranges(struct mk_vring *r, struct mk_instance *inst
 	unsigned int n = 0;
 
 	mutex_lock(&mk_instance_mutex);
-	list_for_each_entry(region, &instance->memory_regions, list)
+	list_for_each_entry(region, &instance->res.memory, list)
 		n++;
 	r->ranges = kcalloc(n, sizeof(*r->ranges), GFP_KERNEL);
 	if (r->ranges) {
-		list_for_each_entry(region, &instance->memory_regions, list) {
+		list_for_each_entry(region, &instance->res.memory, list) {
 			r->ranges[r->nranges].start = region->res.start;
 			r->ranges[r->nranges].end = region->res.end;
 			r->nranges++;

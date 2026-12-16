@@ -343,7 +343,7 @@ static bool mk_baseline_pool_holds(mk_phys_cpu_t cpu_id)
 	mutex_lock(&mk_instance_mutex);
 	list_for_each_entry(instance, &mk_instance_list, list) {
 		if (instance != mk_self &&
-		    mk_cpu_set_contains(instance->cpus, cpu_id))
+		    mk_cpu_set_contains(&instance->res.cpus, cpu_id))
 			holds = true;
 	}
 	mutex_unlock(&mk_instance_mutex);

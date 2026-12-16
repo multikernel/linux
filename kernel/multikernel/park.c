@@ -52,7 +52,7 @@ int mk_instance_start_boot_cpu(struct mk_instance *instance,
 	/* Make the adds below infallible before anything runs */
 	if (!started)
 		return -ENOMEM;
-	ret = mk_cpu_set_reserve(started, mk_cpu_set_count(instance->cpus));
+	ret = mk_cpu_set_reserve(started, mk_cpu_set_count(&instance->res.cpus));
 	if (ret)
 		return ret;
 
@@ -62,7 +62,7 @@ int mk_instance_start_boot_cpu(struct mk_instance *instance,
 	if (ret)
 		return ret;
 
-	mk_cpu_set_for_each(i, phys_cpu, instance->cpus)
+	mk_cpu_set_for_each(i, phys_cpu, &instance->res.cpus)
 		mk_cpu_set_add(started, phys_cpu);
 	return 0;
 }

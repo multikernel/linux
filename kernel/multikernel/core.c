@@ -102,7 +102,7 @@ static void mk_instance_release(struct kref *kref)
 	bool borrows = mk_instance_borrows(instance);
 
 	if (borrows) {
-		mk_pool_cpus_return(instance, instance->cpus);
+		mk_pool_cpus_return(instance, &instance->res.cpus);
 		mk_pool_platform_return(instance);
 	}
 	mk_virtio_devices_free(instance);
@@ -116,7 +116,7 @@ static void mk_instance_release(struct kref *kref)
 	kfree(instance->host_tree);
 	kfree(instance->framebuffer);
 	kfree(instance->cmdline);
-	mk_cpu_set_free(instance->cpus);
+	mk_resources_free(&instance->res);
 	kfree(instance->name);
 	kfree(instance);
 }
@@ -162,24 +162,16 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 	if (!instance->name)
 		goto err_free_instance;
 
-	instance->cpus = mk_cpu_set_alloc();
-	if (!instance->cpus)
-		goto err_free_name;
-
 	instance->state = MK_STATE_READY;
-	INIT_LIST_HEAD(&instance->memory_regions);
+	mk_resources_init(&instance->res);
 	mutex_init(&instance->pool_lock);
 	mutex_init(&instance->image_lock);
 	INIT_LIST_HEAD(&instance->list);
-	INIT_LIST_HEAD(&instance->pci_devices);
-	INIT_LIST_HEAD(&instance->platform_devices);
 	INIT_LIST_HEAD(&instance->virtio_devices);
 	kref_init(&instance->refcount);
 
 	return instance;
 
-err_free_name:
-	kfree(instance->name);
 err_free_instance:
 	kfree(instance);
 	return NULL;
@@ -222,25 +214,14 @@ int mk_instance_publish(struct mk_instance *instance)
  */
 void mk_instance_free(struct mk_instance *instance)
 {
-	struct mk_pci_device *pci_dev, *pci_tmp;
-	struct mk_platform_device *plat_dev, *plat_tmp;
-
 	if (!instance)
 		return;
 
-	list_for_each_entry_safe(pci_dev, pci_tmp, &instance->pci_devices, list) {
-		list_del(&pci_dev->list);
-		kfree(pci_dev);
-	}
-	list_for_each_entry_safe(plat_dev, plat_tmp, &instance->platform_devices, list) {
-		list_del(&plat_dev->list);
-		kfree(plat_dev);
-	}
 	mk_virtio_devices_free(instance);
 	mk_instance_free_ring(instance);
 	kfree(instance->host_tree);
 	kfree(instance->framebuffer);
-	mk_cpu_set_free(instance->cpus);
+	mk_resources_free(&instance->res);
 	kfree(instance->name);
 	kfree(instance);
 }
@@ -498,7 +479,7 @@ void mk_instance_free_memory(struct mk_instance *instance)
 	 * individually. Freeing them piecemeal would punch holes in the
 	 * block's bitmap and leave the rest of it allocated.
 	 */
-	if (!list_empty(&instance->memory_regions))
+	if (!list_empty(&instance->res.memory))
 		mk_instance_release_spawn_state(instance);
 	if (instance->ctrl_va) {
 		mk_chunk_unmap(instance->ctrl_phys, MK_CTRL_BLOCK_SIZE);
@@ -1046,7 +1027,7 @@ static int mk_fence_targets(struct mk_cpu_set *targets)
 		mk_phys_cpu_t phys = arch_cpu_physical_id(cpu);
 		int ret;
 
-		if (mk_cpu_set_contains(mk_self->cpus, phys))
+		if (mk_cpu_set_contains(&mk_self->res.cpus, phys))
 			continue;
 		ret = mk_cpu_set_add(targets, phys);
 		if (ret)
@@ -1162,7 +1143,7 @@ int mk_instance_force_halt(struct mk_instance *instance)
 	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE)
 		return 0;
 
-	if (mk_cpu_set_empty(instance->cpus)) {
+	if (mk_cpu_set_empty(&instance->res.cpus)) {
 		pr_err("Instance %d: no force-halt targets\n", mk_id);
 		return -EINVAL;
 	}
@@ -1171,7 +1152,7 @@ int mk_instance_force_halt(struct mk_instance *instance)
 
 	mk_arm_force_halt(instance);
 
-	ret = mk_fence_cpus(instance, instance->cpus);
+	ret = mk_fence_cpus(instance, &instance->res.cpus);
 	mk_instance_cut_off(instance);
 	/* With a CPU left it stays active, to be force halted again */
 	if (!ret)

@@ -69,7 +69,7 @@ phys_addr_t mk_instance_pool_alloc(struct mk_instance *instance, size_t size,
 	r.align = roundup_pow_of_two(max_t(size_t, align, PAGE_SIZE));
 
 	guard(mutex)(&instance->pool_lock);
-	list_for_each_entry(region, &instance->memory_regions, list) {
+	list_for_each_entry(region, &instance->res.memory, list) {
 		if (!region->alloc || region->res.end < min ||
 		    region->res.start > max)
 			continue;
@@ -87,7 +87,7 @@ void mk_instance_pool_free(struct mk_instance *instance, phys_addr_t phys,
 	struct mk_range *region;
 
 	guard(mutex)(&instance->pool_lock);
-	region = mk_range_find(&instance->memory_regions, phys);
+	region = mk_range_find(&instance->res.memory, phys);
 	if (region && region->alloc)
 		gen_pool_free(region->alloc, phys, size);
 }
@@ -97,7 +97,7 @@ static struct mk_range *mk_instance_find_region(struct mk_instance *instance,
 {
 	struct mk_range *region;
 
-	region = mk_range_find(&instance->memory_regions, phys_addr);
+	region = mk_range_find(&instance->res.memory, phys_addr);
 	if (region && region->res.start == phys_addr &&
 	    resource_size(&region->res) == size)
 		return region;
@@ -140,7 +140,7 @@ static int mk_instance_add_region(struct mk_instance *instance,
 		goto err_remove;
 
 	scoped_guard(mutex, &instance->pool_lock)
-		list_add_tail(&region->list, &instance->memory_regions);
+		list_add_tail(&region->list, &instance->res.memory);
 	instance->next_region++;
 	return 0;
 
@@ -177,7 +177,7 @@ void mk_instance_free_regions(struct mk_instance *instance)
 {
 	struct mk_range *region, *tmp;
 
-	list_for_each_entry_safe(region, tmp, &instance->memory_regions, list)
+	list_for_each_entry_safe(region, tmp, &instance->res.memory, list)
 		mk_instance_del_region(instance, region);
 }
 
@@ -238,7 +238,7 @@ err_free:
  * @size: Size of the region, page aligned
  *
  * Takes the region out of the main multikernel pool and adds it to the
- * instance's memory_regions list. The region is the one the instance's
+ * instance's list of them. The region is the one the instance's
  * kernel is told to add, so no other instance can be given it.
  *
  * Return: 0 on success, -EBUSY if the region is not free pool memory, or
