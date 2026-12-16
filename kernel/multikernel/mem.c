@@ -116,10 +116,13 @@ static int mk_instance_add_region(struct mk_instance *instance,
 	if (!region)
 		return -ENOMEM;
 
-	/* User space finds the instance's memory by this name in /proc/iomem */
-	region->res.name = kasprintf(GFP_KERNEL, "mk-instance-%d-%s-region-%d",
+	/*
+	 * User space finds the instance's memory by this name in /proc/iomem,
+	 * so the number is never one a removed region had.
+	 */
+	region->res.name = kasprintf(GFP_KERNEL, "mk-instance-%d-%s-region-%u",
 				     instance->id, instance->name,
-				     instance->region_count);
+				     instance->next_region);
 	if (!region->res.name)
 		goto err_free;
 
@@ -138,7 +141,7 @@ static int mk_instance_add_region(struct mk_instance *instance,
 
 	scoped_guard(mutex, &instance->pool_lock)
 		list_add_tail(&region->list, &instance->memory_regions);
-	instance->region_count++;
+	instance->next_region++;
 	return 0;
 
 err_remove:
@@ -162,7 +165,6 @@ static void mk_instance_del_region(struct mk_instance *instance,
 	mk_pool_mem_free(region->res.start, resource_size(&region->res));
 	kfree(region->res.name);
 	kfree(region);
-	instance->region_count--;
 }
 
 /**

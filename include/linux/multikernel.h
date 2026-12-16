@@ -574,7 +574,7 @@ struct mk_instance {
 
 	/* Resource management - list of reserved memory regions */
 	struct list_head memory_regions;  /* List of struct mk_range */
-	int region_count;                  /* Number of memory regions */
+	unsigned int next_region;          /* Number the next region is named by */
 	/* The region list, and allocations against a region leaving it */
 	struct mutex pool_lock;
 
