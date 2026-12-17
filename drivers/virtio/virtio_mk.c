@@ -4,7 +4,7 @@
  *
  * Virtio transport over a multikernel shared device table. The table
  * entry is plain memory shared with the device-side kernel. Kicks, calls,
- * status requests and config changes are doorbell lines of the link to
+ * status requests and config changes are doorbell lines of the channel to
  * that kernel, so each call is an interrupt of its own.
  */
 #include <linux/dma-mapping.h>

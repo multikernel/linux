@@ -55,7 +55,7 @@ SYM_CODE_START(mk_sse_stop)
 .Lno_ring:
 	bnez	a6, .Lstop
 
-	/* Only a kernel with a link to this one can have set the marker */
+	/* Only a kernel with a channel to this one can have set the marker */
 .Lignore:
 	li	a7, SBI_EXT_SSE
 	li	a6, SBI_SSE_EVENT_COMPLETE

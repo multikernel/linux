@@ -123,7 +123,7 @@ void mk_handle_doorbell(void)
 	/*
 	 * First, as a hart that is told to stop has no business in the
 	 * handler of a line. The marker is in a ring area only a
-	 * kernel this one has a link with can write.
+	 * kernel this one has a channel with can write.
 	 */
 	if (mk_force_halt_armed()) {
 		pr_emerg("CPU%u: forcibly stopped by another kernel\n",

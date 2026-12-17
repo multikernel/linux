@@ -340,7 +340,7 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 	/* A previous run that died without a word left its leases */
 	mk_instance_fence_devices(instance);
 	/* Whatever the last run did not answer, this one may */
-	WRITE_ONCE(instance->silent, false);
+	WRITE_ONCE(instance->chan.silent, false);
 
 	ret = mk_instance_grant_devices(instance);
 	if (ret) {
@@ -813,7 +813,7 @@ static void mk_shutdown_work_fn(struct work_struct *work)
  */
 static void mk_instance_cut_off(struct mk_instance *instance)
 {
-	WRITE_ONCE(instance->silent, true);
+	WRITE_ONCE(instance->chan.silent, true);
 	mk_ipi_rx_del(instance);
 	/* Not at the next boot: a backend may set its device up again before then */
 	mk_virtio_table_reset(instance);
@@ -1184,7 +1184,7 @@ int mk_fence_host(struct mk_instance *host)
 	 * The host hears nothing more from here on, this line included: a
 	 * doorbell interrupts a host CPU that is about to be stopped.
 	 */
-	WRITE_ONCE(host->silent, true);
+	WRITE_ONCE(host->chan.silent, true);
 
 	pr_info("Fencing the host via NMI\n");
 

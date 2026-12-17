@@ -2,10 +2,10 @@
 /*
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved
  *
- * Doorbell lines between two kernels that share a link. A line is a
+ * Doorbell lines between two kernels that share a channel. A line is a
  * pending bit the sender sets and a route the receiver writes, both in
- * the link's shared memory; the multikernel IPI only says "look". On the
- * receiving side every line is an interrupt of the link's irq domain.
+ * the channel's shared memory; the multikernel IPI only says "look". On the
+ * receiving side every line is an interrupt of the channel's irq domain.
  */
 #include <linux/interrupt.h>
 #include <linux/irq.h>
@@ -38,14 +38,6 @@ struct mk_doorbell_rx {
 static LIST_HEAD(mk_doorbell_rx_list);
 static DEFINE_MUTEX(mk_doorbell_mutex);
 
-/* The link to the parent is this kernel's own, the one to a child is the child's */
-static struct mk_shared_data *mk_doorbell_link(struct mk_instance *peer)
-{
-	if (peer == READ_ONCE(host_instance))
-		return READ_ONCE(mk_self->ipi_data);
-	return peer->ipi_phys ? phys_to_virt(peer->ipi_phys) : NULL;
-}
-
 static unsigned long *mk_doorbell_word(struct mk_doorbell_dir *dir, unsigned int line)
 {
 	return (unsigned long *)&dir->pending[line / MK_DOORBELL_BLOCK].bits;
@@ -58,7 +50,7 @@ static bool mk_doorbell_pending(struct mk_doorbell_dir *dir, unsigned int line)
 
 /**
  * mk_doorbell_ring() - Raise a doorbell line of another kernel
- * @peer: The kernel at the other end of the link
+ * @peer: The kernel at the other end of the channel
  * @line: The line, as that kernel requested it with mk_doorbell_irq()
  *
  * The pending bit is the event. Whoever sets it owes the interrupt: this
@@ -67,17 +59,15 @@ static bool mk_doorbell_pending(struct mk_doorbell_dir *dir, unsigned int line)
  */
 void mk_doorbell_ring(struct mk_instance *peer, unsigned int line)
 {
-	struct mk_shared_data *link;
 	struct mk_doorbell_dir *dir;
 	mk_phys_cpu_t cpu;
 
 	if (line >= MK_DOORBELL_LINES || READ_ONCE(peer->state) != MK_STATE_ACTIVE ||
-	    READ_ONCE(peer->silent))
+	    READ_ONCE(peer->chan.silent))
 		return;
-	link = mk_doorbell_link(peer);
-	if (!link)
+	dir = READ_ONCE(peer->chan.db_tx);
+	if (!dir)
 		return;
-	dir = peer == READ_ONCE(host_instance) ? &link->db_to_parent : &link->db_to_child;
 
 	if (test_and_set_bit(line % MK_DOORBELL_BLOCK, mk_doorbell_word(dir, line)))
 		return;
@@ -114,7 +104,7 @@ void mk_doorbell_handle(void)
 
 /**
  * mk_doorbell_poll() - Take a line without waiting for its interrupt
- * @peer: The kernel at the other end of the link
+ * @peer: The kernel at the other end of the channel
  * @line: A line whose interrupt is requested
  *
  * For a caller that waits for the line where its interrupt cannot be
@@ -132,7 +122,7 @@ void mk_doorbell_poll(struct mk_instance *peer, unsigned int line)
 	if (line >= MK_DOORBELL_LINES)
 		return;
 	guard(rcu)();
-	rx = READ_ONCE(peer->doorbell);
+	rx = READ_ONCE(peer->chan.doorbell);
 	if (!rx)
 		return;
 	irq = irq_find_mapping(rx->domain, line);
@@ -259,11 +249,10 @@ static const struct irq_domain_ops mk_doorbell_irq_ops = {
 	.unmap = mk_doorbell_irq_unmap,
 };
 
-/* What the parent keeps in a link, written again after the link was wiped */
+/* What the parent keeps in a channel, written again after its area was wiped */
 static void mk_doorbell_publish(struct mk_doorbell_rx *rx)
 {
-	struct mk_shared_data *link = container_of(rx->dir, struct mk_shared_data,
-						   db_to_parent);
+	struct mk_channel *chan = &rx->peer->chan;
 	unsigned int nblocks = find_last_bit(rx->blocks, MK_DOORBELL_BLOCKS) + 1;
 	unsigned int line;
 
@@ -275,26 +264,25 @@ static void mk_doorbell_publish(struct mk_doorbell_rx *rx)
 		WRITE_ONCE(rx->dir->route[line],
 			   cpu >= 0 ? arch_cpu_physical_id(cpu) : MK_PHYS_CPU_INVALID);
 	}
-	WRITE_ONCE(link->db_to_parent.nblocks, nblocks);
-	WRITE_ONCE(link->db_to_child.nblocks, nblocks);
+	WRITE_ONCE(chan->db_rx->nblocks, nblocks);
+	WRITE_ONCE(chan->db_tx->nblocks, nblocks);
 }
 
 static struct mk_doorbell_rx *mk_doorbell_rx_get(struct mk_instance *peer)
 {
-	bool parent = peer == READ_ONCE(host_instance);
-	struct mk_shared_data *link = mk_doorbell_link(peer);
-	struct mk_doorbell_rx *rx = peer->doorbell;
+	struct mk_channel *chan = &peer->chan;
+	struct mk_doorbell_rx *rx = chan->doorbell;
 	unsigned int line;
 
 	lockdep_assert_held(&mk_doorbell_mutex);
-	if (rx || !link)
+	if (rx || !chan->db_rx)
 		return rx;
 
 	rx = kvzalloc_obj(*rx, GFP_KERNEL);
 	if (!rx)
 		return NULL;
 	rx->peer = peer;
-	rx->dir = parent ? &link->db_to_child : &link->db_to_parent;
+	rx->dir = chan->db_rx;
 	raw_spin_lock_init(&rx->lock);
 	for (line = 0; line < MK_DOORBELL_LINES; line++)
 		rx->cpu[line] = -1;
@@ -311,13 +299,9 @@ static struct mk_doorbell_rx *mk_doorbell_rx_get(struct mk_instance *peer)
 	if (!rx->domain)
 		goto free_fwnode;
 
-	if (!parent) {
-		/* The link's own block */
-		__set_bit(0, rx->blocks);
-		memset64(link->db_to_child.route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
-		mk_doorbell_publish(rx);
-	}
-	WRITE_ONCE(peer->doorbell, rx);
+	/* The channel's own block */
+	__set_bit(0, rx->blocks);
+	WRITE_ONCE(chan->doorbell, rx);
 	list_add_tail_rcu(&rx->list, &mk_doorbell_rx_list);
 	return rx;
 
@@ -332,14 +316,14 @@ free:
 
 /**
  * mk_doorbell_irq() - The interrupt of a line another kernel rings
- * @peer: The kernel at the other end of the link
+ * @peer: The kernel at the other end of the channel
  * @line: The line
  * @affinity: Managed affinity for it, or NULL
  *
  * The line is delivered once the interrupt is requested. Undone with
  * irq_dispose_mapping().
  *
- * Returns: the interrupt, or 0 if there is no link to @peer or no memory.
+ * Returns: the interrupt, or 0 if there is no channel to @peer or no memory.
  */
 unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 			     const struct irq_affinity_desc *affinity)
@@ -354,7 +338,7 @@ unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 }
 
 /**
- * mk_doorbell_block_alloc() - Take a block of lines of the link to a child
+ * mk_doorbell_block_alloc() - Take a block of lines of the channel to a child
  * @child: The child, not running
  *
  * A block is MK_DOORBELL_BLOCK lines with the same numbers in both
@@ -387,22 +371,26 @@ int mk_doorbell_block_alloc(struct mk_instance *child)
 }
 
 /*
- * A child is about to run on a link that was wiped. Its routes are its
- * own to write, the ones towards this kernel are still valid.
+ * The area of a child's channel is new, or was wiped for the child to run
+ * on. The child's routes are its own to write, the ones towards this
+ * kernel are still valid where it takes lines already, and a channel
+ * always has its own block.
  */
 void mk_doorbell_reset(struct mk_instance *child)
 {
-	struct mk_shared_data *link = mk_doorbell_link(child);
+	struct mk_channel *chan = &child->chan;
 	struct mk_doorbell_rx *rx;
 	unsigned long flags;
 
-	if (!link)
+	if (!chan->db_tx)
 		return;
-	memset64(link->db_to_child.route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
-	memset64(link->db_to_parent.route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
+	memset64(chan->db_tx->route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
+	memset64(chan->db_rx->route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
+	WRITE_ONCE(chan->db_tx->nblocks, 1);
+	WRITE_ONCE(chan->db_rx->nblocks, 1);
 
 	guard(mutex)(&mk_doorbell_mutex);
-	rx = child->doorbell;
+	rx = chan->doorbell;
 	if (!rx)
 		return;
 	raw_spin_lock_irqsave(&rx->lock, flags);
@@ -410,16 +398,16 @@ void mk_doorbell_reset(struct mk_instance *child)
 	raw_spin_unlock_irqrestore(&rx->lock, flags);
 }
 
-/* Every interrupt of the link has been disposed of by its user */
+/* Every interrupt of the channel has been disposed of by its user */
 void mk_doorbell_destroy(struct mk_instance *peer)
 {
 	struct mk_doorbell_rx *rx;
 
 	scoped_guard(mutex, &mk_doorbell_mutex) {
-		rx = peer->doorbell;
+		rx = peer->chan.doorbell;
 		if (!rx)
 			return;
-		WRITE_ONCE(peer->doorbell, NULL);
+		WRITE_ONCE(peer->chan.doorbell, NULL);
 		list_del_rcu(&rx->list);
 	}
 	synchronize_rcu();

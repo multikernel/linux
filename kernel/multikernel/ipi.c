@@ -46,10 +46,10 @@ static inline unsigned int mk_ring_idx(unsigned int i)
 }
 
 /**
- * mk_ipi_rx_add - Start draining a child's to_parent ring
+ * mk_ipi_rx_add - Start draining the ring a child produces on
  * @instance: Child about to run, with its rings freshly cleared
  *
- * Return: 0, or a negative error code if the message line of the link
+ * Return: 0, or a negative error code if the message line of the channel
  * cannot be had.
  */
 int mk_ipi_rx_add(struct mk_instance *instance)
@@ -58,21 +58,61 @@ int mk_ipi_rx_add(struct mk_instance *instance)
 
 	ret = mk_ipi_request_irq(instance);
 	if (!ret)
-		WRITE_ONCE(instance->ipi_rx, true);
+		WRITE_ONCE(instance->chan.rx_on, true);
 	return ret;
 }
 
 /**
- * mk_ipi_rx_del - Stop draining a child's to_parent ring
+ * mk_ipi_rx_del - Stop draining the ring a child produces on
  * @instance: Child that is no longer running
  *
  * Once this returns, no drain is looking at the instance's ring.
  */
 void mk_ipi_rx_del(struct mk_instance *instance)
 {
-	WRITE_ONCE(instance->ipi_rx, false);
-	if (instance->ipi_irq)
-		synchronize_hardirq(instance->ipi_irq);
+	WRITE_ONCE(instance->chan.rx_on, false);
+	if (instance->chan.irq)
+		synchronize_hardirq(instance->chan.irq);
+}
+
+/**
+ * mk_channel_to_child - Open the channel to a child
+ * @chan: The channel of the child's record
+ * @area: The child's shared area
+ *
+ * Nothing is taken from the child until mk_ipi_rx_add().
+ */
+static void mk_channel_to_child(struct mk_channel *chan,
+				struct mk_shared_data *area)
+{
+	WRITE_ONCE(chan->tx, &area->to_child);
+	WRITE_ONCE(chan->rx, &area->to_parent);
+	WRITE_ONCE(chan->db_tx, &area->db_to_child);
+	WRITE_ONCE(chan->db_rx, &area->db_to_parent);
+}
+
+/**
+ * mk_channel_to_parent - Open the channel to the kernel that spawned this one
+ * @chan: The channel of the parent's record
+ * @area: This kernel's own shared area
+ *
+ * The parent is running, so what it sends is taken from the start.
+ */
+void mk_channel_to_parent(struct mk_channel *chan, struct mk_shared_data *area)
+{
+	WRITE_ONCE(chan->tx, &area->to_parent);
+	WRITE_ONCE(chan->rx, &area->to_child);
+	WRITE_ONCE(chan->db_tx, &area->db_to_parent);
+	WRITE_ONCE(chan->db_rx, &area->db_to_child);
+	WRITE_ONCE(chan->rx_on, true);
+}
+
+static void mk_channel_close(struct mk_channel *chan)
+{
+	WRITE_ONCE(chan->tx, NULL);
+	WRITE_ONCE(chan->rx, NULL);
+	WRITE_ONCE(chan->db_tx, NULL);
+	WRITE_ONCE(chan->db_rx, NULL);
 }
 
 /**
@@ -98,6 +138,8 @@ int mk_instance_alloc_ring(struct mk_instance *instance)
 
 	instance->ipi_phys = ring;
 	instance->ipi_pages = PAGE_ALIGN(sizeof(struct mk_shared_data)) >> PAGE_SHIFT;
+	mk_channel_to_child(&instance->chan, phys_to_virt(ring));
+	mk_doorbell_reset(instance);
 	return 0;
 }
 
@@ -110,12 +152,13 @@ void mk_instance_free_ring(struct mk_instance *instance)
 	if (!instance->ipi_phys)
 		return;
 
-	if (instance->ipi_irq) {
-		free_irq(instance->ipi_irq, instance);
-		irq_dispose_mapping(instance->ipi_irq);
-		instance->ipi_irq = 0;
+	if (instance->chan.irq) {
+		free_irq(instance->chan.irq, instance);
+		irq_dispose_mapping(instance->chan.irq);
+		instance->chan.irq = 0;
 	}
 	mk_doorbell_destroy(instance);
+	mk_channel_close(&instance->chan);
 	mk_pool_mem_zfree(instance->ipi_phys, sizeof(struct mk_shared_data));
 	instance->ipi_data = NULL;
 	instance->ipi_phys = 0;
@@ -221,18 +264,6 @@ int mk_ipi_send_by_id(int instance_id, void *data, size_t data_size, unsigned lo
 	return ret;
 }
 
-static struct mk_ipi_ring *mk_ipi_tx_ring(struct mk_instance *peer)
-{
-	struct mk_shared_data *ipi_data;
-
-	if (peer == host_instance) {
-		ipi_data = READ_ONCE(mk_self->ipi_data);
-		return ipi_data ? &ipi_data->to_parent : NULL;
-	}
-	ipi_data = READ_ONCE(peer->ipi_data);
-	return ipi_data ? &ipi_data->to_child : NULL;
-}
-
 /**
  * mk_ipi_send - Queue data on the ring to an instance and ring its doorbell
  * @instance: Target instance, a reference held by the caller
@@ -252,15 +283,13 @@ int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
 	struct mk_ipi_data *slot;
 	unsigned int head, next_head, tail;
 
-	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE || READ_ONCE(instance->silent))
+	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE ||
+	    READ_ONCE(instance->chan.silent))
 		return -EHOSTDOWN;
 	if (data_size > MK_MAX_DATA_SIZE)
 		return -EINVAL;
 
-	if (instance == mk_self)
-		return -EINVAL;
-
-	ring = mk_ipi_tx_ring(instance);
+	ring = READ_ONCE(instance->chan.tx);
 	if (!ring) {
 		pr_err("no IPI ring to instance %d\n", instance->id);
 		return -ENODEV;
@@ -364,25 +393,14 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 	}
 }
 
-static struct mk_ipi_ring *mk_ipi_rx_ring(struct mk_instance *peer)
-{
-	struct mk_shared_data *ipi_data;
-
-	if (peer == READ_ONCE(host_instance)) {
-		ipi_data = READ_ONCE(mk_self->ipi_data);
-		return ipi_data ? &ipi_data->to_child : NULL;
-	}
-	ipi_data = READ_ONCE(peer->ipi_data);
-	return ipi_data && READ_ONCE(peer->ipi_rx) ? &ipi_data->to_parent : NULL;
-}
-
 static irqreturn_t mk_ipi_irq(int irq, void *data)
 {
-	struct mk_ipi_ring *ring = mk_ipi_rx_ring(data);
+	struct mk_instance *peer = data;
+	struct mk_ipi_ring *ring = READ_ONCE(peer->chan.rx);
 
 	this_cpu_write(mk_draining, true);
-	if (ring)
-		mk_ipi_drain_ring(ring, data);
+	if (ring && READ_ONCE(peer->chan.rx_on))
+		mk_ipi_drain_ring(ring, peer);
 	this_cpu_write(mk_draining, false);
 	return IRQ_HANDLED;
 }
@@ -391,7 +409,7 @@ static irqreturn_t mk_ipi_irq(int irq, void *data)
  * mk_ipi_request_irq - Take the messages of a peer
  * @peer: The parent, or a child with a ring
  *
- * Messages are announced on line MK_DOORBELL_LINE_MSG of the link. Until
+ * Messages are announced on line MK_DOORBELL_LINE_MSG of the channel. Until
  * this is called they wait in the ring with the line pending.
  *
  * Return: 0 or a negative error code.
@@ -401,7 +419,7 @@ int mk_ipi_request_irq(struct mk_instance *peer)
 	unsigned int irq;
 	int ret;
 
-	if (peer->ipi_irq)
+	if (peer->chan.irq)
 		return 0;
 	irq = mk_doorbell_irq(peer, MK_DOORBELL_LINE_MSG, NULL);
 	if (!irq)
@@ -412,7 +430,7 @@ int mk_ipi_request_irq(struct mk_instance *peer)
 		irq_dispose_mapping(irq);
 		return ret;
 	}
-	peer->ipi_irq = irq;
+	peer->chan.irq = irq;
 	return 0;
 }
 

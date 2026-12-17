@@ -390,7 +390,7 @@ int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
 
 	ret = mk_request_end(&r, ret);
 	if (ret == -ETIMEDOUT) {
-		if (!xchg(&to->silent, true))
+		if (!xchg(&to->chan.silent, true))
 			pr_err("instance %d did not answer; nothing more is sent to it\n",
 			       to->id);
 		ret = -EHOSTDOWN;

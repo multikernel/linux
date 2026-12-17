@@ -111,7 +111,7 @@ struct mk_ipi_ring {
 };
 
 /*
- * Doorbell lines of a link, one direction. A line is a pending bit its
+ * Doorbell lines of a channel, one direction. A line is a pending bit its
  * sender sets and its receiver clears, and the physical CPU the receiver
  * wants the multikernel IPI on for it. Lines are handed out by the parent
  * in blocks of one pending word, which is on a cache line of its own as
@@ -120,7 +120,7 @@ struct mk_ipi_ring {
 #define MK_DOORBELL_BLOCK	64
 #define MK_DOORBELL_BLOCKS	32
 #define MK_DOORBELL_LINES	(MK_DOORBELL_BLOCKS * MK_DOORBELL_BLOCK)
-/* Block 0 is the link's own: messages are waiting in the ring */
+/* Block 0 is the channel's own: messages are waiting in the ring */
 #define MK_DOORBELL_LINE_MSG	0
 
 struct mk_doorbell_word {
@@ -137,7 +137,7 @@ struct mk_doorbell_dir {
 
 /*
  * Each ring has producers in one kernel only, so a kernel that dies
- * mid-send can wedge nothing but its own link, which is cleared when the
+ * mid-send can wedge nothing but its own channel, which is cleared when the
  * child is executed again.
  */
 struct mk_shared_data {
@@ -241,6 +241,36 @@ extern struct mutex mk_park_lock;
  * Instances
  */
 
+struct mk_doorbell_rx;
+
+/**
+ * struct mk_channel - this kernel's end of what it shares with one peer
+ * @tx: the ring this kernel produces on
+ * @rx: the ring it consumes
+ * @db_tx: the doorbell lines it raises
+ * @db_rx: the doorbell lines it takes
+ * @doorbell: what it keeps for the lines it takes
+ * @irq: the message line, MK_DOORBELL_LINE_MSG
+ * @rx_on: @rx is drained: for a child, only while it runs
+ * @silent: the peer halted or left a request unanswered, and nothing more
+ *	    is sent to it
+ *
+ * The rings and lines of a child are in the child's shared area, and the
+ * ones of the parent in this kernel's own. Which is which is settled as
+ * the channel is opened, and no user of one has to ask. There is none
+ * while the pointers are NULL.
+ */
+struct mk_channel {
+	struct mk_ipi_ring *tx;
+	struct mk_ipi_ring *rx;
+	struct mk_doorbell_dir *db_tx;
+	struct mk_doorbell_dir *db_rx;
+	struct mk_doorbell_rx *doorbell;
+	unsigned int irq;
+	bool rx_on;
+	bool silent;
+};
+
 enum mk_instance_state {
 	MK_STATE_EMPTY = 0,	/* Created, no resources yet */
 	MK_STATE_READY,		/* Resources reserved */
@@ -266,25 +296,24 @@ struct mk_instance {
 	struct mk_virtio_host *virtio_host;	/* device model state, host side */
 
 	/*
-	 * @ipi_data is set only while the ring can be addressed: always for
+	 * The shared area of the kernel the record is of: its force-halt
+	 * marker, and the rings and lines between it and its parent.
+	 * @ipi_data is set only while the area can be addressed: always for
 	 * this kernel's own records, and on the host while an image is
-	 * loaded for the instance. A child has a ring, allocated as it is
+	 * loaded for the instance. A child has one, allocated as it is
 	 * created, only if its chosen node asked for one.
 	 */
 	struct mk_shared_data *ipi_data;
 	phys_addr_t ipi_phys;
 	u32 ipi_pages;
-	bool ipi_rx;			/* Its ring is drained: set while it runs */
-	unsigned int ipi_irq;		/* The message line of the link to it */
-	struct mk_doorbell_rx *doorbell; /* Lines this kernel takes from the instance */
+	/* To the instance; this kernel's own record has none */
+	struct mk_channel chan;
 	/*
 	 * Host side only: the page the instance's boot tree is written to at
 	 * each exec. It and the IPI ring are allocated on the first load and
 	 * freed with the instance; a zero here means the host owns neither.
 	 */
 	phys_addr_t manifest_phys;
-	/* It halted or left a request unanswered: nothing more is sent to it */
-	bool silent;
 
 	/*
 	 * Serializes load, unload and start of this instance, and so
@@ -408,7 +437,7 @@ int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
 void generic_multikernel_interrupt(void);
 
 /*
- * Doorbell lines of the link to @peer: mk_doorbell_ring() raises one of
+ * Doorbell lines of the channel to @peer: mk_doorbell_ring() raises one of
  * its lines, mk_doorbell_irq() gives the interrupt of one it raises here.
  */
 void mk_doorbell_ring(struct mk_instance *peer, unsigned int line);

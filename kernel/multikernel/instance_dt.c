@@ -252,6 +252,10 @@ static int __init mk_restore_host_instance(void)
 	if (ret)
 		goto err_free;
 
+	/* Without an area of its own this kernel has no way to its host either */
+	if (mk_self->ipi_data)
+		mk_channel_to_parent(&hi->chan, mk_self->ipi_data);
+
 	ret = mk_instance_publish(hi);
 	if (ret) {
 		mk_instance_unmap_ipi(hi);
@@ -374,7 +378,7 @@ static int __init mk_self_restore_spawn(void)
 	if (ret)
 		pr_warn("No host instance, nothing can be sent to the host: %d\n",
 			ret);
-	else if (mk_self->ipi_data && mk_ipi_request_irq(host_instance))
+	else if (host_instance->chan.rx && mk_ipi_request_irq(host_instance))
 		pr_err("No interrupt for messages from the host, none will be taken\n");
 
 	pr_info("Restored self instance %d ('%s') from the boot tree\n", id,
