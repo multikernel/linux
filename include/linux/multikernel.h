@@ -333,7 +333,6 @@ struct mk_instance {
 	 * reads the rest after fencing the host. NULL when not given.
 	 */
 	void *host_tree;
-	size_t host_tree_len;
 	bool dumps_host;		/* its host tree carries a vmcore node */
 	bool may_fence;			/* its run was started to fence this kernel */
 	/* A simple-framebuffer node given at creation, or NULL */
