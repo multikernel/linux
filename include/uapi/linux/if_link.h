@@ -2007,4 +2007,14 @@ enum {
 
 #define IFLA_OVPN_MAX	(__IFLA_OVPN_MAX - 1)
 
+/* Multikernel virtio-net backend section */
+
+enum {
+	IFLA_MK_VNET_UNSPEC,
+	IFLA_MK_VNET_LOWER,	/* u32 ifindex steered from, 0 for none */
+	__IFLA_MK_VNET_MAX,
+};
+
+#define IFLA_MK_VNET_MAX	(__IFLA_MK_VNET_MAX - 1)
+
 #endif /* _UAPI_LINUX_IF_LINK_H */

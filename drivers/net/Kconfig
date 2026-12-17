@@ -442,11 +442,18 @@ config TUN_VNET_CROSS_LE
 config MK_VNET
 	tristate "Multikernel virtio-net backend"
 	depends on MULTIKERNEL
+	depends on IPV6 || !IPV6
 	help
 	  Serves the virtio-net devices of multikernel spawns from this
 	  kernel. Each device becomes a host netdev peered with the
 	  spawn's interface the way a veth pair is, with the frames
 	  moving through the spawn's virtqueues in shared memory.
+
+	  A device can also steer from a host interface, named by
+	  IFLA_MK_VNET_LOWER in an RTM_NEWLINK request: the spawn
+	  then shares that interface's addresses, receives every packet
+	  for them that no host socket owns, and sends from them through
+	  that interface.
 
 config VETH
 	tristate "Virtual ethernet pair device"
