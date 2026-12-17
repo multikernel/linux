@@ -193,13 +193,13 @@ out:
 
 /*
  * The memory the takeover machinery itself lives in, which a backup
- * must never treat as free after fencing the host: both ends' message
- * rings, each image's boot tree page, and the pool park set. Fenced
- * CPUs run the park loop and wait in their cells, and
- * mk_has_pending_shutdown() reads the IPI area for as long as the
+ * must never treat as free after fencing the host: every channel, what
+ * stops each kernel, each image's boot tree page, and the pool park set.
+ * Fenced CPUs run the park loop and wait in their cells, and
+ * mk_has_pending_shutdown() reads this kernel's marker for as long as the
  * backup runs. Published as (base, size) pairs.
  */
-#define MK_RESERVED_PAIRS 80
+#define MK_RESERVED_PAIRS 120
 
 struct mk_preserved {
 	struct list_head list;
@@ -314,39 +314,22 @@ static int mk_reserved_add(struct mk_reserved_ranges *r, u64 base, u64 size)
 	return 0;
 }
 
-static int mk_reserved_add_ring(struct mk_reserved_ranges *r,
-				struct mk_instance *instance)
+/* What every kernel this one knows shares with another, and each image's boot tree page */
+static int mk_reserved_add_instances(struct mk_reserved_ranges *r)
 {
-	return mk_reserved_add(r, instance->ipi_phys,
-			       (u64)instance->ipi_pages << PAGE_SHIFT);
-}
-
-/* Both ends' rings and each image's boot tree page */
-static int mk_reserved_add_instances(struct mk_reserved_ranges *r,
-				     struct mk_instance *instance)
-{
-	struct mk_instance *other;
+	struct mk_instance *instance;
 	int id, ret = 0;
 
-	if (mk_self->ipi_data)
-		ret = mk_reserved_add_ring(r, mk_self);
-	/* Its ring is not mapped before it runs */
-	if (!ret && instance->ipi_phys)
-		ret = mk_reserved_add_ring(r, instance);
-	if (!ret)
-		ret = mk_reserved_add(r, instance->manifest_phys,
-				      MK_MANIFEST_SIZE);
-	if (ret)
-		return ret;
-
 	guard(mutex)(&mk_instance_mutex);
-	idr_for_each_entry(&mk_instance_idr, other, id) {
-		if (other == mk_self || other == instance)
-			continue;
-		if (other->ipi_data)
-			ret = mk_reserved_add_ring(r, other);
-		if (!ret && other->manifest_phys)
-			ret = mk_reserved_add(r, other->manifest_phys,
+	idr_for_each_entry(&mk_instance_idr, instance, id) {
+		if (instance->force_halt)
+			ret = mk_reserved_add(r, instance->force_halt_phys,
+					      PAGE_SIZE);
+		if (!ret && instance->chan.pages)
+			ret = mk_reserved_add(r, instance->chan.phys,
+					      (u64)instance->chan.pages << PAGE_SHIFT);
+		if (!ret && instance->manifest_phys)
+			ret = mk_reserved_add(r, instance->manifest_phys,
 					      MK_MANIFEST_SIZE);
 		if (ret)
 			return ret;
@@ -368,7 +351,7 @@ static int mk_reserved_add_preserved(struct mk_reserved_ranges *r)
 	return 0;
 }
 
-static int mk_manifest_add_reserved(void *fdt, struct mk_instance *instance)
+static int mk_manifest_add_reserved(void *fdt)
 {
 	struct mk_reserved_ranges r = {};
 	int ret, i, first_preserved, n_preserved;
@@ -379,7 +362,7 @@ static int mk_manifest_add_reserved(void *fdt, struct mk_instance *instance)
 	if (!r.pair)
 		return -ENOMEM;
 
-	ret = mk_reserved_add_instances(&r, instance);
+	ret = mk_reserved_add_instances(&r);
 	if (ret)
 		goto out;
 
@@ -409,33 +392,42 @@ out:
 	return ret;
 }
 
+/* Where a spawn finds memory it shares with this kernel, see mk_chosen_map() */
+static int mk_manifest_shared(void *fdt, const char *what, phys_addr_t phys,
+			      u32 pages)
+{
+	char name[48];
+	int ret;
+
+	snprintf(name, sizeof(name), "multikernel,%s-buffer", what);
+	ret = fdt_property_u64(fdt, name, phys);
+	if (ret)
+		return ret;
+	snprintf(name, sizeof(name), "multikernel,%s-pages", what);
+	return fdt_property_u32(fdt, name, pages);
+}
+
 static int mk_manifest_chosen(void *fdt, void *data)
 {
 	struct mk_instance *instance = data;
 	int ret;
 
-	ret = mk_manifest_add_reserved(fdt, instance);
+	ret = mk_manifest_add_reserved(fdt);
 	if (ret)
 		return ret;
 
-	if (mk_self->ipi_data) {
-		ret = fdt_property_u64(fdt, "multikernel,host-ipi-buffer",
-				       mk_self->ipi_phys);
-		if (!ret)
-			ret = fdt_property_u32(fdt, "multikernel,host-ipi-pages",
-					       mk_self->ipi_pages);
-		if (ret)
-			return ret;
-	}
-
-	if (instance->ipi_phys) {
-		ret = fdt_property_u64(fdt, MK_DT_IPI_BUFFER, instance->ipi_phys);
-		if (!ret)
-			ret = fdt_property_u32(fdt, "multikernel,ipi-pages",
-					       instance->ipi_pages);
-		if (ret)
-			return ret;
-	}
+	/* What stops this kernel, for a spawn that may fence it */
+	if (mk_self->force_halt)
+		ret = mk_manifest_shared(fdt, "host-force-halt", mk_self->force_halt_phys,
+					 1);
+	if (!ret && instance->force_halt)
+		ret = mk_manifest_shared(fdt, "force-halt", instance->force_halt_phys,
+					 1);
+	if (!ret && instance->chan.pages)
+		ret = mk_manifest_shared(fdt, "ipi", instance->chan.phys,
+					 instance->chan.pages);
+	if (ret)
+		return ret;
 
 	/* Without these, the framebuffer's reg does not translate */
 	if (instance->framebuffer) {

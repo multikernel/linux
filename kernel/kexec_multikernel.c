@@ -477,8 +477,6 @@ int kimage_publish_multikernel(struct kimage *image)
 
 	kimage_free_kernel_buf(image);
 	instance->kimage = image;
-	if (instance->ipi_phys)
-		instance->ipi_data = phys_to_virt(instance->ipi_phys);
 	mk_instance_set_state(instance, MK_STATE_LOADED);
 	return fd;
 }
@@ -490,8 +488,6 @@ static void kimage_unpublish_multikernel(struct kimage *image)
 	if (instance->kimage != image)
 		return;
 
-	/* No kernel left to read the ring */
-	instance->ipi_data = NULL;
 	instance->kimage = NULL;
 	mk_instance_set_state(instance, MK_STATE_READY);
 }

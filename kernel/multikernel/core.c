@@ -325,9 +325,8 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 	 * filling this one". Anything left in there, in either direction,
 	 * belongs to a kernel that is gone.
 	 */
-	if (instance->ipi_data) {
-		memset(instance->ipi_data, 0, sizeof(*instance->ipi_data));
-		mk_doorbell_reset(instance);
+	if (instance->force_halt) {
+		mk_instance_clear_ring(instance);
 		ret = mk_ipi_rx_add(instance);
 		if (ret)
 			return ret;

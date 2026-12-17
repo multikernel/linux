@@ -146,30 +146,16 @@ static int __init mk_restore_instance_cpus(struct mk_dt_config *config)
 	return 0;
 }
 
-static int __init mk_instance_alloc_ipi(struct mk_instance *instance)
+static int __init mk_self_alloc_force_halt(struct mk_instance *instance)
 {
-	size_t size = sizeof(struct mk_shared_data);
-
 	/* There is no pool yet, and nothing outlives the kernel firmware booted */
-	instance->ipi_data = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
-	if (!instance->ipi_data) {
-		pr_err("Failed to allocate IPI buffer for instance %d\n",
-		       instance->id);
+	instance->force_halt = alloc_pages_exact(PAGE_SIZE,
+					   GFP_KERNEL | __GFP_ZERO);
+	if (!instance->force_halt)
 		return -ENOMEM;
-	}
-	instance->ipi_phys = virt_to_phys(instance->ipi_data);
-	instance->ipi_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
+
+	instance->force_halt_phys = virt_to_phys(instance->force_halt);
 	return 0;
-}
-
-static void __init mk_instance_unmap_ipi(struct mk_instance *instance)
-{
-	if (!instance->ipi_data)
-		return;
-
-	memunmap(instance->ipi_data);
-	instance->ipi_data = NULL;
-	instance->ipi_phys = 0;
 }
 
 static int __init mk_copy_platform_devices(const struct mk_dt_config *config,
@@ -206,33 +192,68 @@ static bool __init mk_chosen_ring(const char *what, phys_addr_t *phys,
 	return *phys && *pages;
 }
 
-static int __init mk_instance_map_ipi(struct mk_instance *instance,
-				      const char *what)
+/* Map what /chosen says this kernel shares with its host, at least @min bytes */
+static void * __init mk_chosen_map(const char *what, size_t min,
+				   phys_addr_t *phys, u32 *pages)
 {
-	phys_addr_t phys;
 	size_t size;
+	void *virt;
+
+	if (!mk_chosen_ring(what, phys, pages))
+		return ERR_PTR(-ENOENT);
+
+	size = (size_t)*pages << PAGE_SHIFT;
+	if (size < min) {
+		pr_err("The %s buffer is too small: %zu < %zu\n", what, size,
+		       min);
+		return ERR_PTR(-EINVAL);
+	}
+
+	virt = memremap(*phys, size, MEMREMAP_WB);
+	if (!virt) {
+		pr_err("Failed to map the %s buffer at %pa (%u pages)\n", what,
+		       phys, *pages);
+		return ERR_PTR(-ENOMEM);
+	}
+	return virt;
+}
+
+static int __init mk_instance_map_force_halt(struct mk_instance *instance,
+				       const char *what)
+{
+	u32 *force_halt;
+	phys_addr_t phys;
 	u32 pages;
 
-	if (!mk_chosen_ring(what, &phys, &pages))
-		return -ENOENT;
+	force_halt = mk_chosen_map(what, PAGE_SIZE, &phys, &pages);
+	if (IS_ERR(force_halt))
+		return PTR_ERR(force_halt);
 
-	size = (size_t)pages << PAGE_SHIFT;
-	if (size < sizeof(struct mk_shared_data)) {
-		pr_err("The %s buffer is too small: %zu < %zu\n", what, size,
-		       sizeof(struct mk_shared_data));
-		return -EINVAL;
-	}
-
-	instance->ipi_data = memremap(phys, size, MEMREMAP_WB);
-	if (!instance->ipi_data) {
-		pr_err("Failed to map the %s buffer at %pa (%u pages)\n", what,
-		       &phys, pages);
-		return -ENOMEM;
-	}
-
-	instance->ipi_phys = phys;
-	instance->ipi_pages = pages;
+	instance->force_halt = force_halt;
+	instance->force_halt_phys = phys;
 	return 0;
+}
+
+static void __init mk_instance_unmap_force_halt(struct mk_instance *instance)
+{
+	if (!instance->force_halt)
+		return;
+
+	memunmap(instance->force_halt);
+	instance->force_halt = NULL;
+	instance->force_halt_phys = 0;
+}
+
+/* Without a channel this kernel runs, and hears from nobody */
+static void __init mk_host_open_channel(struct mk_instance *host)
+{
+	struct mk_shared_data *shared;
+	phys_addr_t phys;
+	u32 pages;
+
+	shared = mk_chosen_map("ipi", sizeof(*shared), &phys, &pages);
+	if (!IS_ERR(shared))
+		mk_channel_to_parent(&host->chan, shared, phys, pages);
 }
 
 static int __init mk_restore_host_instance(void)
@@ -244,19 +265,16 @@ static int __init mk_restore_host_instance(void)
 	if (!hi)
 		return -ENOMEM;
 
-	ret = mk_instance_map_ipi(hi, "host-ipi");
+	ret = mk_instance_map_force_halt(hi, "host-force-halt");
 	if (ret)
 		goto err_free;
 
-	/* Without an area of its own this kernel has no way to its host either */
-	if (mk_self->ipi_data)
-		mk_channel_to_parent(&hi->chan, mk_self->ipi_data);
-
 	ret = mk_instance_publish(hi);
 	if (ret) {
-		mk_instance_unmap_ipi(hi);
+		mk_instance_unmap_force_halt(hi);
 		goto err_free;
 	}
+	mk_host_open_channel(hi);
 	mk_instance_set_state(hi, MK_STATE_ACTIVE);
 	mk_self->parent = hi;
 	return 0;
@@ -281,7 +299,7 @@ static int __init mk_self_init_host(void)
 				cpu);
 	}
 
-	ret = mk_instance_alloc_ipi(instance);
+	ret = mk_self_alloc_force_halt(instance);
 	if (!ret)
 		ret = mk_instance_publish(instance);
 	if (ret) {
@@ -317,14 +335,14 @@ static struct mk_instance * __init mk_self_from_config(int id, const char *name,
 	if (ret)
 		goto err_free;
 
-	/* Without a ring of its own this kernel runs, and hears from nobody */
-	ret = mk_instance_map_ipi(instance, "ipi");
+	/* Its host gave it none if it was not asked for a channel either */
+	ret = mk_instance_map_force_halt(instance, "force-halt");
 	if (ret && ret != -ENOENT)
 		goto err_free;
 
 	ret = mk_instance_publish(instance);
 	if (ret) {
-		mk_instance_unmap_ipi(instance);
+		mk_instance_unmap_force_halt(instance);
 		goto err_free;
 	}
 

@@ -25,9 +25,6 @@
 #else
 struct mk_instance_arch {
 };
-
-struct mk_shared_arch {
-};
 #endif
 
 struct irq_affinity_desc;
@@ -136,23 +133,16 @@ struct mk_doorbell_dir {
 };
 
 /*
- * Each ring has producers in one kernel only, so a kernel that dies
- * mid-send can wedge nothing but its own channel, which is cleared when the
- * child is executed again.
+ * The memory of the channel between a kernel and one child. Each ring has
+ * producers in one kernel only, so a kernel that dies mid-send can wedge
+ * nothing but its own channel, which is cleared when the child is
+ * executed again.
  */
 struct mk_shared_data {
 	struct mk_ipi_ring to_child;
 	struct mk_ipi_ring to_parent;
-	/*
-	 * Host-owned and cleared only when the instance is re-executed, so
-	 * it cannot be consumed early the way a ring message can, and a
-	 * repeated force halt still reaches CPUs the first one missed.
-	 */
-	u32 force_halt;
 	struct mk_doorbell_dir db_to_child;
 	struct mk_doorbell_dir db_to_parent;
-	/* Last, as its size is the architecture's */
-	struct mk_shared_arch arch;
 };
 
 /* The spawn boot tree's fixed budget, shared by allocator and writer */
@@ -254,11 +244,13 @@ struct mk_doorbell_rx;
  * @rx_on: @rx is drained: for a child, only while it runs
  * @silent: the peer halted or left a request unanswered, and nothing more
  *	    is sent to it
+ * @phys: the struct mk_shared_data the rings and lines are in
+ * @pages: its size
  *
- * The rings and lines of a child are in the child's shared area, and the
- * ones of the parent in this kernel's own. Which is which is settled as
- * the channel is opened, and no user of one has to ask. There is none
- * while the pointers are NULL.
+ * The parent of the two allocates the memory, and the child is told
+ * where it is as it boots. Which end this kernel is on is settled as the
+ * channel is opened, and no user of one has to ask. There is none while
+ * the pointers are NULL.
  */
 struct mk_channel {
 	struct mk_ipi_ring *tx;
@@ -269,6 +261,8 @@ struct mk_channel {
 	unsigned int irq;
 	bool rx_on;
 	bool silent;
+	phys_addr_t phys;
+	u32 pages;
 };
 
 enum mk_instance_state {
@@ -296,17 +290,19 @@ struct mk_instance {
 	struct mk_virtio_host *virtio_host;	/* device model state, host side */
 
 	/*
-	 * The shared area of the kernel the record is of: its force-halt
-	 * marker, and the rings and lines between it and its parent.
-	 * @ipi_data is set only while the area can be addressed: always for
-	 * this kernel's own records, and on the host while an image is
-	 * loaded for the instance. A child has one, allocated as it is
-	 * created, only if its chosen node asked for one.
+	 * The force-halt marker of the kernel the record is of, in a page
+	 * of its own that the kernel stopping it shares, and the channel to
+	 * it. Both live as long as the record. A child has them, allocated
+	 * as it is created, only if its chosen node asked for a channel.
+	 * This kernel's own record has no channel.
+	 *
+	 * The marker is written by the kernel that stops this one and
+	 * cleared only when the instance is re-executed, so it cannot be
+	 * consumed early the way a ring message can, and a repeated force
+	 * halt still reaches CPUs the first one missed.
 	 */
-	struct mk_shared_data *ipi_data;
-	phys_addr_t ipi_phys;
-	u32 ipi_pages;
-	/* To the instance; this kernel's own record has none */
+	u32 *force_halt;
+	phys_addr_t force_halt_phys;
 	struct mk_channel chan;
 	/*
 	 * Host side only: the page the instance's boot tree is written to at
@@ -707,8 +703,6 @@ static inline bool mk_range_preserved(phys_addr_t base, u64 size)
  *    kernel's allocator.
  *  - struct mk_instance_arch: the arch's per-instance spawn state,
  *    opaque to the core.
- *  - struct mk_shared_arch: what the arch's kernels tell each other in
- *    the area their message rings live in, opaque to the core.
  *
  * An architecture whose firmware holds parked CPUs and whose kernels boot
  * from a device tree also sets MULTIKERNEL_FW_PARK, and gets the common

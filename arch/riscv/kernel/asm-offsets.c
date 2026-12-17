@@ -541,7 +541,6 @@ void asm_offsets(void)
 	DEFINE(SBI_FWFT_SET_FLAG_LOCK, SBI_FWFT_SET_FLAG_LOCK);
 #endif
 #ifdef CONFIG_MULTIKERNEL
-	OFFSET(MK_INSTANCE_IPI_DATA, mk_instance, ipi_data);
-	OFFSET(MK_SHARED_FORCE_HALT, mk_shared_data, force_halt);
+	OFFSET(MK_INSTANCE_FORCE_HALT, mk_instance, force_halt);
 #endif
 }

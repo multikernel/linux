@@ -78,32 +78,41 @@ void mk_ipi_rx_del(struct mk_instance *instance)
 /**
  * mk_channel_to_child - Open the channel to a child
  * @chan: The channel of the child's record
- * @area: The child's shared area
+ * @phys: Its memory, from the pool
  *
  * Nothing is taken from the child until mk_ipi_rx_add().
  */
-static void mk_channel_to_child(struct mk_channel *chan,
-				struct mk_shared_data *area)
+static void mk_channel_to_child(struct mk_channel *chan, phys_addr_t phys)
 {
-	WRITE_ONCE(chan->tx, &area->to_child);
-	WRITE_ONCE(chan->rx, &area->to_parent);
-	WRITE_ONCE(chan->db_tx, &area->db_to_child);
-	WRITE_ONCE(chan->db_rx, &area->db_to_parent);
+	struct mk_shared_data *shared = phys_to_virt(phys);
+
+	chan->phys = phys;
+	chan->pages = PAGE_ALIGN(sizeof(*shared)) >> PAGE_SHIFT;
+	WRITE_ONCE(chan->tx, &shared->to_child);
+	WRITE_ONCE(chan->rx, &shared->to_parent);
+	WRITE_ONCE(chan->db_tx, &shared->db_to_child);
+	WRITE_ONCE(chan->db_rx, &shared->db_to_parent);
 }
 
 /**
  * mk_channel_to_parent - Open the channel to the kernel that spawned this one
  * @chan: The channel of the parent's record
- * @area: This kernel's own shared area
+ * @shared: Its memory, as the parent allocated it and this kernel mapped it
+ * @phys: Where it is
+ * @pages: Its size
  *
  * The parent is running, so what it sends is taken from the start.
  */
-void mk_channel_to_parent(struct mk_channel *chan, struct mk_shared_data *area)
+void mk_channel_to_parent(struct mk_channel *chan,
+			  struct mk_shared_data *shared, phys_addr_t phys,
+			  u32 pages)
 {
-	WRITE_ONCE(chan->tx, &area->to_parent);
-	WRITE_ONCE(chan->rx, &area->to_child);
-	WRITE_ONCE(chan->db_tx, &area->db_to_parent);
-	WRITE_ONCE(chan->db_rx, &area->db_to_child);
+	chan->phys = phys;
+	chan->pages = pages;
+	WRITE_ONCE(chan->tx, &shared->to_parent);
+	WRITE_ONCE(chan->rx, &shared->to_child);
+	WRITE_ONCE(chan->db_tx, &shared->db_to_parent);
+	WRITE_ONCE(chan->db_rx, &shared->db_to_child);
 	WRITE_ONCE(chan->rx_on, true);
 }
 
@@ -113,43 +122,62 @@ static void mk_channel_close(struct mk_channel *chan)
 	WRITE_ONCE(chan->rx, NULL);
 	WRITE_ONCE(chan->db_tx, NULL);
 	WRITE_ONCE(chan->db_rx, NULL);
+	chan->phys = 0;
+	chan->pages = 0;
 }
 
 /**
- * mk_instance_alloc_ring() - Allocate the message ring of an instance
+ * mk_instance_alloc_ring() - Allocate what a child shares with this kernel
  * @instance: Record of a kernel this one is the parent of
  *
- * The ring lives as long as the record, across loads, unloads and
- * re-spawns. Allocating it again is a no-op. It is pool memory: a spawn
- * that takes over keeps it as its own ring.
+ * The channel and what stops the child live as long as the record, across
+ * loads, unloads and re-spawns. Allocating them again is a no-op. They are
+ * pool memory: a spawn that takes over keeps them as its own.
  *
  * Return: 0 on success, -ENOMEM on failure.
  */
 int mk_instance_alloc_ring(struct mk_instance *instance)
 {
-	phys_addr_t ring;
+	phys_addr_t force_halt, area;
 
-	if (instance->ipi_phys)
+	if (instance->force_halt)
 		return 0;
 
-	ring = mk_pool_mem_zalloc(sizeof(struct mk_shared_data));
-	if (!ring)
+	force_halt = mk_pool_mem_zalloc(PAGE_SIZE);
+	if (!force_halt)
 		return -ENOMEM;
+	area = mk_pool_mem_zalloc(sizeof(struct mk_shared_data));
+	if (!area) {
+		mk_pool_mem_zfree(force_halt, PAGE_SIZE);
+		return -ENOMEM;
+	}
 
-	instance->ipi_phys = ring;
-	instance->ipi_pages = PAGE_ALIGN(sizeof(struct mk_shared_data)) >> PAGE_SHIFT;
-	mk_channel_to_child(&instance->chan, phys_to_virt(ring));
+	instance->force_halt = phys_to_virt(force_halt);
+	instance->force_halt_phys = force_halt;
+	mk_channel_to_child(&instance->chan, area);
 	mk_doorbell_reset(instance);
 	return 0;
 }
 
 /**
- * mk_instance_free_ring() - Free the message ring of an instance, if any
+ * mk_instance_clear_ring() - Unarm a child's marker and empty its channel
+ * @instance: Child about to run, which has both
+ */
+void mk_instance_clear_ring(struct mk_instance *instance)
+{
+	memset(instance->force_halt, 0, PAGE_SIZE);
+	memset(phys_to_virt(instance->chan.phys), 0,
+	       sizeof(struct mk_shared_data));
+	mk_doorbell_reset(instance);
+}
+
+/**
+ * mk_instance_free_ring() - Free what a child shares with this kernel, if any
  * @instance: Record that is going away
  */
 void mk_instance_free_ring(struct mk_instance *instance)
 {
-	if (!instance->ipi_phys)
+	if (!instance->force_halt)
 		return;
 
 	if (instance->chan.irq) {
@@ -158,10 +186,11 @@ void mk_instance_free_ring(struct mk_instance *instance)
 		instance->chan.irq = 0;
 	}
 	mk_doorbell_destroy(instance);
+	mk_pool_mem_zfree(instance->chan.phys, sizeof(struct mk_shared_data));
 	mk_channel_close(&instance->chan);
-	mk_pool_mem_zfree(instance->ipi_phys, sizeof(struct mk_shared_data));
-	instance->ipi_data = NULL;
-	instance->ipi_phys = 0;
+	mk_pool_mem_zfree(instance->force_halt_phys, PAGE_SIZE);
+	instance->force_halt = NULL;
+	instance->force_halt_phys = 0;
 }
 
 /**
@@ -220,21 +249,21 @@ EXPORT_SYMBOL_GPL(multikernel_unregister_handler);
  *
  * The instance's CPUs test the marker from their NMI handlers, so it
  * must be armed before the NMIs are sent. It stays armed until the
- * kexec path has confirmed every CPU parked and wipes the shared area
- * for the next run, which is what makes the NMI rescue idempotent: a
+ * kexec path has confirmed every CPU parked and clears it for the next
+ * run, which is what makes the NMI rescue idempotent: a
  * repeat force halt still reaches CPUs an earlier one missed.
  *
- * An instance without a ring has no marker: it takes an NMI none of its
- * own sources claims as the demand, see mk_has_pending_shutdown().
+ * An instance without a channel has no marker: it takes an NMI none of
+ * its own sources claims as the demand, see mk_has_pending_shutdown().
  */
 void mk_arm_force_halt(struct mk_instance *instance)
 {
-	struct mk_shared_data *ipi_data = READ_ONCE(instance->ipi_data);
+	u32 *force_halt = READ_ONCE(instance->force_halt);
 
-	if (!ipi_data)
+	if (!force_halt)
 		return;
 
-	WRITE_ONCE(ipi_data->force_halt, 1);
+	WRITE_ONCE(*force_halt, 1);
 	/* The marker must be visible before the NMIs that test it */
 	smp_wmb();
 }
@@ -471,10 +500,9 @@ void generic_multikernel_interrupt(void)
  * each NMI arrives; a message in the ring would not, as the doorbell
  * interrupt can consume it before the NMIs land.
  *
- * A spawn kernel that has no ring cannot be asked anything, so an NMI
+ * A spawn kernel that has no marker cannot be asked anything, so an NMI
  * no local source claims is the only voice the host has left; it is
- * taken as the demand (the caller sits on the unknown-NMI chain). A
- * host without a pool has no ring either, but its NMIs are its own.
+ * taken as the demand (the caller sits on the unknown-NMI chain).
  *
  * Safe to call from NMI context (a single read of shared memory).
  *
@@ -485,7 +513,7 @@ bool mk_has_pending_shutdown(void)
 	if (!mk_self)
 		return false;
 
-	if (!mk_self->ipi_data)
+	if (!mk_self->force_halt)
 		return mk_spawned();
 
 	return mk_force_halt_armed();
@@ -495,10 +523,10 @@ bool mk_has_pending_shutdown(void)
  * mk_force_halt_armed - Check the force-halt marker alone
  *
  * Unlike mk_has_pending_shutdown(), never true for a kernel without a
- * ring, so it can be tested on NMIs that a local source may own.
+ * marker, so it can be tested on NMIs that a local source may own.
  */
 bool mk_force_halt_armed(void)
 {
-	return mk_self && mk_self->ipi_data &&
-	       READ_ONCE(mk_self->ipi_data->force_halt);
+	return mk_self && mk_self->force_halt &&
+	       READ_ONCE(*mk_self->force_halt);
 }

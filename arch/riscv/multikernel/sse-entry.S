@@ -14,10 +14,10 @@
  * in a spawn.
  *
  * The force-halt marker is looked up through mk_self every time, as a
- * host has no ring area until it has a kernel to share one with. A spawn
- * without a ring, or without mk_self yet, has no marker either, and only
- * a force halt injects this event, so such a spawn takes any event as the
- * demand. A spawn maps its ring area in the vmalloc range, where a hart
+ * kernel has none before its record is set up. A spawn without a
+ * channel, or without mk_self yet, has no marker either, and only a
+ * force halt injects this event, so such a spawn takes any event as the
+ * demand. A spawn maps its marker in the vmalloc range, where a hart
  * may still hold a cached invalid translation of a mapping it never
  * touched. The trap that repairs that cannot be taken here, hence the
  * sfence.vma.
@@ -38,10 +38,8 @@ SYM_CODE_START(mk_sse_stop)
 	la	a7, mk_self
 	REG_L	a7, 0(a7)
 	beqz	a7, .Lno_ring
-	REG_L	a7, MK_INSTANCE_IPI_DATA(a7)
+	REG_L	a7, MK_INSTANCE_FORCE_HALT(a7)
 	beqz	a7, .Lno_ring
-	li	a6, MK_SHARED_FORCE_HALT
-	add	a7, a7, a6
 	sfence.vma a7, zero
 	lw	a7, 0(a7)
 	beqz	a7, .Lignore

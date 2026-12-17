@@ -233,7 +233,10 @@ int mk_overlay_rmdir(struct kernfs_node *kn);
 
 /* ipi.c */
 void mk_arm_force_halt(struct mk_instance *instance);
-void mk_channel_to_parent(struct mk_channel *chan, struct mk_shared_data *area);
+void mk_channel_to_parent(struct mk_channel *chan,
+			  struct mk_shared_data *shared, phys_addr_t phys,
+			  u32 pages);
+void mk_instance_clear_ring(struct mk_instance *instance);
 int mk_ipi_rx_add(struct mk_instance *instance);
 int mk_ipi_request_irq(struct mk_instance *peer);
 void mk_ipi_rx_del(struct mk_instance *instance);

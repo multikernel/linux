@@ -11,7 +11,7 @@
  *
  * TF-A acknowledges event 0 on a CPU that has SDEI masked and never ends
  * it, which leaves that CPU unable to take any non-secure interrupt. A CPU
- * therefore publishes in fw_stop[] of its shared area whether it can take
+ * therefore publishes next to its force-halt marker whether it can take
  * the event, and clears that before anything masks SDEI: going off, and
  * around a power-down idle state.
  */
@@ -37,7 +37,7 @@
 static DEFINE_PER_CPU(u8 *, mk_fw_stop);
 
 /*
- * A CPU's index into fw_stop[]: its rank in the sorted list of every
+ * A CPU's index among those bytes: its rank in the sorted list of every
  * possible MPIDR. A host and its instances enumerate the same CPUs as
  * possible, so they agree without sharing a map from MPIDR to slot, and
  * the table stays CPU-count sized whatever the MPIDRs are.
@@ -120,13 +120,22 @@ void mk_sdei_unreachable(void)
 	mk_sdei_set_reachable(false);
 }
 
+static u8 *mk_fw_stop_of(struct mk_instance *instance, u64 mpidr)
+{
+	int rank = mk_cpu_rank(mpidr);
+
+	BUILD_BUG_ON(MK_FW_STOP_OFFSET + MK_CPU_RANK_MAX > PAGE_SIZE);
+	if (!instance || !instance->force_halt || rank >= MK_CPU_RANK_MAX)
+		return NULL;
+	return (u8 *)instance->force_halt + MK_FW_STOP_OFFSET + rank;
+}
+
 int mk_sdei_stop_cpu(struct mk_instance *instance, u64 mpidr)
 {
-	struct mk_shared_data *sd = instance->ipi_data;
-	int rank = mk_cpu_rank(mpidr);
+	u8 *fw_stop = mk_fw_stop_of(instance, mpidr);
 	int ret;
 
-	if (!sd || rank >= MK_CPU_RANK_MAX || !READ_ONCE(sd->arch.fw_stop[rank]))
+	if (!fw_stop || !READ_ONCE(*fw_stop))
 		return -ENODEV;
 
 	ret = sdei_event_signal(MK_SDEI_STOP_EVENT, mpidr);
@@ -162,11 +171,7 @@ static int mk_sdei_stop(u32 event, struct pt_regs *regs, void *arg)
  */
 static int mk_sdei_cpu_up(unsigned int cpu)
 {
-	struct mk_shared_data *sd = mk_self ? mk_self->ipi_data : NULL;
-	int rank = mk_cpu_rank(arch_cpu_physical_id(cpu));
-
-	if (sd && rank < MK_CPU_RANK_MAX)
-		this_cpu_write(mk_fw_stop, &sd->arch.fw_stop[rank]);
+	this_cpu_write(mk_fw_stop, mk_fw_stop_of(mk_self, arch_cpu_physical_id(cpu)));
 	mk_sdei_set_reachable(true);
 	return 0;
 }

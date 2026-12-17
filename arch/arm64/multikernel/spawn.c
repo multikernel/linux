@@ -130,7 +130,7 @@ void mk_arch_promote(void)
 }
 
 /*
- * The receiving end. A force halt is announced in the shared ring area
+ * The receiving end. A force halt is announced in the kernel's marker
  * before the SGIs go out, and only a kernel this one has a relationship
  * with can write there; a stop from anyone else is ignored, the way x86
  * drops a stop NMI it did not ask for. Obeying means leaving for good:

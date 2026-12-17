@@ -122,7 +122,7 @@ void mk_handle_doorbell(void)
 {
 	/*
 	 * First, as a hart that is told to stop has no business in the
-	 * handler of a line. The marker is in a ring area only a
+	 * handler of a line. The marker is in memory only a
 	 * kernel this one has a channel with can write.
 	 */
 	if (mk_force_halt_armed()) {
