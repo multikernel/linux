@@ -54,6 +54,7 @@ struct mk_vnet {
 	spinlock_t rx_lock;		/* host transmit into the spawn's RX ring */
 	u32 max_frame;			/* longest frame the spawn may transmit */
 	bool live;			/* the spawn's driver runs the device */
+	bool drain;			/* new connections go to the spawn */
 	u8 peer_mac[ETH_ALEN];
 	struct net_device __rcu *lower;	/* steered from, set under RTNL */
 	netdevice_tracker lower_tracker;
@@ -188,7 +189,9 @@ drop:
  * packet for them goes to the spawn when the host has no socket for it,
  * and the spawn's packets leave through the lower device without entering
  * the host's stack. Lookups run under RCU, in the lower device's receive
- * path or the NAPI poll.
+ * path or the NAPI poll. While draining, only the host's connections keep
+ * their packets: its listeners and unconnected UDP sockets count for
+ * nothing, so that the spawn takes everything new.
  */
 
 /*
@@ -213,7 +216,7 @@ static bool mk_vnet_put(struct sock *tw, bool host)
  * is the spawn's, whose connections a host listener must not reset.
  */
 static bool mk_vnet_host_owns4(struct net *net, u8 proto, __be32 saddr, __be16 sport,
-			       __be32 daddr, __be16 dport, bool syn, int dif)
+			       __be32 daddr, __be16 dport, bool syn, bool drain, int dif)
 {
 	struct sock *sk;
 
@@ -224,20 +227,21 @@ static bool mk_vnet_host_owns4(struct net *net, u8 proto, __be32 saddr, __be16 s
 			sock_gen_put(sk);
 			return true;
 		}
-		if (syn &&
+		if (syn && !drain &&
 		    __inet_lookup_listener(net, NULL, 0, saddr, sport, daddr, ntohs(dport), dif, 0))
 			return mk_vnet_put(sk, true);
 		return mk_vnet_put(sk, false);
 	case IPPROTO_UDP:
-		return __udp4_lib_lookup(net, saddr, sport, daddr, dport, dif, 0,
-					 net->ipv4.udp_table, NULL);
+		sk = __udp4_lib_lookup(net, saddr, sport, daddr, dport, dif, 0,
+				       net->ipv4.udp_table, NULL);
+		return sk && (!drain || sk->sk_state == TCP_ESTABLISHED);
 	}
 	return true;
 }
 
 /* An ICMP error belongs to whoever sent the packet it quotes */
 static bool mk_vnet_host_owns_icmp4(struct net *net, struct sk_buff *skb,
-				    unsigned int off, int dif)
+				    unsigned int off, bool drain, int dif)
 {
 	const struct iphdr *iph;
 	const __be16 *ports;
@@ -257,10 +261,10 @@ static bool mk_vnet_host_owns_icmp4(struct net *net, struct sk_buff *skb,
 	iph = (const struct iphdr *)(skb->data + off);
 	ports = (const __be16 *)(skb->data + l4);
 	return mk_vnet_host_owns4(net, iph->protocol, iph->daddr, ports[1],
-				  iph->saddr, ports[0], false, dif);
+				  iph->saddr, ports[0], false, drain, dif);
 }
 
-static bool mk_vnet_host_owns_ipv4(struct net *net, struct sk_buff *skb, int dif)
+static bool mk_vnet_host_owns_ipv4(struct net *net, struct sk_buff *skb, bool drain, int dif)
 {
 	const struct iphdr *iph;
 	const struct tcphdr *th;
@@ -283,16 +287,16 @@ static bool mk_vnet_host_owns_ipv4(struct net *net, struct sk_buff *skb, int dif
 		iph = ip_hdr(skb);
 		th = (const struct tcphdr *)(skb->data + off);
 		return mk_vnet_host_owns4(net, IPPROTO_TCP, iph->saddr, th->source,
-					  iph->daddr, th->dest, th->syn && !th->ack, dif);
+					  iph->daddr, th->dest, th->syn && !th->ack, drain, dif);
 	case IPPROTO_UDP:
 		if (!pskb_may_pull(skb, off + sizeof(*uh)))
 			return true;
 		iph = ip_hdr(skb);
 		uh = (const struct udphdr *)(skb->data + off);
 		return mk_vnet_host_owns4(net, IPPROTO_UDP, iph->saddr, uh->source,
-					  iph->daddr, uh->dest, false, dif);
+					  iph->daddr, uh->dest, false, drain, dif);
 	case IPPROTO_ICMP:
-		return mk_vnet_host_owns_icmp4(net, skb, off, dif);
+		return mk_vnet_host_owns_icmp4(net, skb, off, drain, dif);
 	}
 	return true;
 }
@@ -300,7 +304,7 @@ static bool mk_vnet_host_owns_ipv4(struct net *net, struct sk_buff *skb, int dif
 #if IS_ENABLED(CONFIG_IPV6)
 static bool mk_vnet_host_owns6(struct net *net, u8 proto, const struct in6_addr *saddr,
 			       __be16 sport, const struct in6_addr *daddr, __be16 dport,
-			       bool syn, int dif)
+			       bool syn, bool drain, int dif)
 {
 	struct sock *sk;
 
@@ -311,13 +315,14 @@ static bool mk_vnet_host_owns6(struct net *net, u8 proto, const struct in6_addr 
 			sock_gen_put(sk);
 			return true;
 		}
-		if (syn &&
+		if (syn && !drain &&
 		    inet6_lookup_listener(net, NULL, 0, saddr, sport, daddr, ntohs(dport), dif, 0))
 			return mk_vnet_put(sk, true);
 		return mk_vnet_put(sk, false);
 	case IPPROTO_UDP:
-		return __udp6_lib_lookup(net, saddr, sport, daddr, dport, dif, 0,
-					 net->ipv4.udp_table, NULL);
+		sk = __udp6_lib_lookup(net, saddr, sport, daddr, dport, dif, 0,
+				       net->ipv4.udp_table, NULL);
+		return sk && (!drain || sk->sk_state == TCP_ESTABLISHED);
 	}
 	return true;
 }
@@ -337,7 +342,7 @@ static int mk_vnet_l4_6(struct sk_buff *skb, unsigned int off, u8 *proto)
 }
 
 static bool mk_vnet_host_owns_icmp6(struct net *net, struct sk_buff *skb,
-				    unsigned int off, int dif)
+				    unsigned int off, bool drain, int dif)
 {
 	const struct ipv6hdr *ip6h;
 	const __be16 *ports;
@@ -355,10 +360,10 @@ static bool mk_vnet_host_owns_icmp6(struct net *net, struct sk_buff *skb,
 	ip6h = (const struct ipv6hdr *)(skb->data + off);
 	ports = (const __be16 *)(skb->data + l4);
 	return mk_vnet_host_owns6(net, proto, &ip6h->daddr, ports[1],
-				  &ip6h->saddr, ports[0], false, dif);
+				  &ip6h->saddr, ports[0], false, drain, dif);
 }
 
-static bool mk_vnet_host_owns_ipv6(struct net *net, struct sk_buff *skb, int dif)
+static bool mk_vnet_host_owns_ipv6(struct net *net, struct sk_buff *skb, bool drain, int dif)
 {
 	const struct ipv6hdr *ip6h;
 	const struct tcphdr *th;
@@ -382,32 +387,32 @@ static bool mk_vnet_host_owns_ipv6(struct net *net, struct sk_buff *skb, int dif
 		ip6h = ipv6_hdr(skb);
 		th = (const struct tcphdr *)(skb->data + off);
 		return mk_vnet_host_owns6(net, IPPROTO_TCP, &ip6h->saddr, th->source,
-					  &ip6h->daddr, th->dest, th->syn && !th->ack, dif);
+					  &ip6h->daddr, th->dest, th->syn && !th->ack, drain, dif);
 	case IPPROTO_UDP:
 		if (!pskb_may_pull(skb, off + sizeof(*uh)))
 			return true;
 		ip6h = ipv6_hdr(skb);
 		uh = (const struct udphdr *)(skb->data + off);
 		return mk_vnet_host_owns6(net, IPPROTO_UDP, &ip6h->saddr, uh->source,
-					  &ip6h->daddr, uh->dest, false, dif);
+					  &ip6h->daddr, uh->dest, false, drain, dif);
 	case IPPROTO_ICMPV6:
-		return mk_vnet_host_owns_icmp6(net, skb, off, dif);
+		return mk_vnet_host_owns_icmp6(net, skb, off, drain, dif);
 	}
 	return true;
 }
 #endif
 
-static bool mk_vnet_host_owns(struct sk_buff *skb)
+static bool mk_vnet_host_owns(struct sk_buff *skb, bool drain)
 {
 	struct net *net = dev_net(skb->dev);
 	int dif = skb->dev->ifindex;
 
 	switch (skb->protocol) {
 	case htons(ETH_P_IP):
-		return mk_vnet_host_owns_ipv4(net, skb, dif);
+		return mk_vnet_host_owns_ipv4(net, skb, drain, dif);
 #if IS_ENABLED(CONFIG_IPV6)
 	case htons(ETH_P_IPV6):
-		return mk_vnet_host_owns_ipv6(net, skb, dif);
+		return mk_vnet_host_owns_ipv6(net, skb, drain, dif);
 #endif
 	}
 	return true;
@@ -443,7 +448,7 @@ static rx_handler_result_t mk_vnet_handle_frame(struct sk_buff **pskb)
 		return RX_HANDLER_CONSUMED;
 	*pskb = skb;
 
-	if (mk_vnet_host_owns(skb))
+	if (mk_vnet_host_owns(skb, READ_ONCE(vn->drain)))
 		return RX_HANDLER_PASS;
 	mk_vnet_steer(vn, skb);
 	return RX_HANDLER_CONSUMED;
@@ -726,6 +731,7 @@ static int mk_vnet_attach(struct mk_vnet *vn, struct net_device *lower,
 
 static const struct nla_policy mk_vnet_policy[IFLA_MK_VNET_MAX + 1] = {
 	[IFLA_MK_VNET_LOWER] = { .type = NLA_U32 },
+	[IFLA_MK_VNET_DRAIN] = NLA_POLICY_MAX(NLA_U8, 1),
 };
 
 static int mk_vnet_changelink(struct net_device *ndev, struct nlattr *tb[],
@@ -735,7 +741,11 @@ static int mk_vnet_changelink(struct net_device *ndev, struct nlattr *tb[],
 	struct net_device *lower = NULL;
 	u32 ifindex;
 
-	if (!data || !data[IFLA_MK_VNET_LOWER])
+	if (!data)
+		return 0;
+	if (data[IFLA_MK_VNET_DRAIN])
+		WRITE_ONCE(vn->drain, nla_get_u8(data[IFLA_MK_VNET_DRAIN]));
+	if (!data[IFLA_MK_VNET_LOWER])
 		return 0;
 	ifindex = nla_get_u32(data[IFLA_MK_VNET_LOWER]);
 	if (ifindex) {
@@ -753,7 +763,7 @@ static int mk_vnet_changelink(struct net_device *ndev, struct nlattr *tb[],
 
 static size_t mk_vnet_get_size(const struct net_device *ndev)
 {
-	return nla_total_size(sizeof(u32));
+	return nla_total_size(sizeof(u32)) + nla_total_size(sizeof(u8));
 }
 
 static int mk_vnet_fill_info(struct sk_buff *skb, const struct net_device *ndev)
@@ -761,7 +771,9 @@ static int mk_vnet_fill_info(struct sk_buff *skb, const struct net_device *ndev)
 	struct mk_vnet *vn = netdev_priv(ndev);
 	struct net_device *lower = rtnl_dereference(vn->lower);
 
-	return nla_put_u32(skb, IFLA_MK_VNET_LOWER, lower ? lower->ifindex : 0);
+	if (nla_put_u32(skb, IFLA_MK_VNET_LOWER, lower ? lower->ifindex : 0))
+		return -EMSGSIZE;
+	return nla_put_u8(skb, IFLA_MK_VNET_DRAIN, READ_ONCE(vn->drain));
 }
 
 /* Without setup or alloc, rtnetlink neither creates nor deletes these devices */

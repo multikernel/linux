@@ -455,6 +455,10 @@ config MK_VNET
 	  for them that no host socket owns, and sends from them through
 	  that interface.
 
+	  With IFLA_MK_VNET_DRAIN set, the host's listeners and
+	  unconnected UDP sockets no longer count: the host keeps its
+	  connections and the spawn receives every new one.
+
 config VETH
 	tristate "Virtual ethernet pair device"
 	select PAGE_POOL

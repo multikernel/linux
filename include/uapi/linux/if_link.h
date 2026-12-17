@@ -2012,6 +2012,7 @@ enum {
 enum {
 	IFLA_MK_VNET_UNSPEC,
 	IFLA_MK_VNET_LOWER,	/* u32 ifindex steered from, 0 for none */
+	IFLA_MK_VNET_DRAIN,	/* u8: the host's listeners take no new connections */
 	__IFLA_MK_VNET_MAX,
 };
 
