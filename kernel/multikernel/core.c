@@ -430,6 +430,17 @@ static bool mk_cpu_suits(mk_phys_cpu_t phys_cpu, mk_phys_cpu_t kind)
 	return true;
 }
 
+/* An instance runs on CPUs of one kind, that of its first */
+static mk_phys_cpu_t mk_instance_cpu_kind(struct mk_instance *instance,
+					  mk_phys_cpu_t first_new)
+{
+	mk_phys_cpu_t kind;
+
+	scoped_guard(mutex, &mk_resources_lock)
+		kind = mk_cpu_set_first(&instance->res.cpus);
+	return kind == MK_PHYS_CPU_INVALID ? first_new : kind;
+}
+
 /**
  * mk_instance_take_cpus() - Give an instance free CPUs of the pool
  * @instance: Target instance
@@ -451,18 +462,32 @@ int mk_instance_take_cpus(struct mk_instance *instance,
 	if (mk_cpu_set_empty(cpus))
 		return 0;
 
-	/* An instance runs on CPUs of one kind, that of its first */
-	scoped_guard(mutex, &mk_resources_lock)
-		kind = mk_cpu_set_first(&instance->res.cpus);
-	if (kind == MK_PHYS_CPU_INVALID)
-		kind = mk_cpu_set_first(cpus);
-
+	kind = mk_instance_cpu_kind(instance, mk_cpu_set_first(cpus));
 	mk_cpu_set_for_each(i, phys_cpu, cpus)
 		suit &= mk_cpu_suits(phys_cpu, kind);
 	if (!suit)
 		return -EBUSY;
 
 	ret = mk_cpus_move(&mk_pool, &instance->res, cpus);
+	return ret == -ENOENT ? -EBUSY : ret;
+}
+
+/**
+ * mk_instance_take_cpu() - Give an instance one free CPU of the pool
+ * @instance: Target instance
+ * @cpu_id: Physical CPU ID to move
+ *
+ * Return: 0 on success, -EBUSY if the CPU is not free in the pool or does
+ * not suit the instance, or another negative error code.
+ */
+int mk_instance_take_cpu(struct mk_instance *instance, mk_phys_cpu_t cpu_id)
+{
+	int ret;
+
+	if (!mk_cpu_suits(cpu_id, mk_instance_cpu_kind(instance, cpu_id)))
+		return -EBUSY;
+
+	ret = mk_cpus_move_one(&mk_pool, &instance->res, cpu_id);
 	return ret == -ENOENT ? -EBUSY : ret;
 }
 

@@ -41,20 +41,19 @@ static const char mk_mem_resource_name[] = "System RAM (multikernel)";
 static void mk_account_cpu_online(mk_phys_cpu_t cpu_id,
 				  struct mk_resources *from)
 {
-	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
 
-	if (mk_cpus_move(from, &mk_self->res, &cpus))
+	if (mk_cpus_move_one(from, &mk_self->res, cpu_id))
 		pr_warn("Failed to track CPU %llu\n", cpu_id);
 }
 
 static void mk_account_cpu_offline(mk_phys_cpu_t cpu_id,
 				   struct mk_resources *to)
 {
-	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
 	struct mk_resources *self = &mk_self->res;
 
 	/* The set does not see a CPU that sysfs brought online */
-	if (mk_cpus_move(mk_cpus_held(self, cpu_id) ? self : NULL, to, &cpus))
+	if (mk_cpus_move_one(mk_cpus_held(self, cpu_id) ? self : NULL, to,
+			     cpu_id))
 		pr_warn("Failed to track CPU %llu\n", cpu_id);
 }
 
@@ -827,7 +826,6 @@ static int mk_hotplug_request(struct mk_instance *instance, u32 operation,
 static int mk_stopped_cpu_remove(struct mk_instance *instance,
 				 mk_phys_cpu_t cpu_id)
 {
-	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
 	int ret;
 
 	/*
@@ -845,13 +843,12 @@ static int mk_stopped_cpu_remove(struct mk_instance *instance,
 		return ret;
 	}
 
-	return mk_cpus_move(&instance->res, &mk_pool, &cpus);
+	return mk_cpus_move_one(&instance->res, &mk_pool, cpu_id);
 }
 
 static int mk_running_cpu_remove(struct mk_instance *instance,
 				 mk_phys_cpu_t cpu_id)
 {
-	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
 	struct mk_cpu_resource_payload payload = {
 		.cpu_id = cpu_id,
 	};
@@ -883,7 +880,7 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 	}
 
 	mk_instance_forbid_cpu_msi(instance, cpu_id);
-	return mk_cpus_move(&instance->res, &mk_pool, &cpus);
+	return mk_cpus_move_one(&instance->res, &mk_pool, cpu_id);
 }
 
 /**
@@ -918,7 +915,6 @@ int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id)
 static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id,
 			      u32 numa_node, u32 flags)
 {
-	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
 	struct mk_cpu_resource_payload payload = {
 		.cpu_id = cpu_id,
 		.numa_node = numa_node,
@@ -974,7 +970,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 		goto forbid;
 	}
 
-	if (mk_instance_take_cpus(instance, &cpus))
+	if (mk_instance_take_cpu(instance, cpu_id))
 		pr_warn("Failed to track CPU %llu in instance %d\n",
 			cpu_id, instance->id);
 	return 0;
@@ -995,7 +991,6 @@ forbid:
  */
 int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 {
-	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
 	struct mk_instance *instance;
 	int ret;
 
@@ -1012,7 +1007,7 @@ int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 fl
 	if (instance->state == MK_STATE_ACTIVE)
 		ret = mk_running_cpu_add(instance, cpu_id, numa_node, flags);
 	else
-		ret = mk_instance_take_cpus(instance, &cpus);
+		ret = mk_instance_take_cpu(instance, cpu_id);
 
 	mk_instance_put(instance);
 	return ret;

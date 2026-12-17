@@ -127,6 +127,44 @@ int mk_cpus_snapshot(const struct mk_resources *res, struct mk_cpu_set *dst)
 	return mk_cpu_set_add_all(dst, &res->cpus);
 }
 
+static int mk_cpu_ids_move(struct mk_resources *from, struct mk_resources *to,
+			   const mk_phys_cpu_t *ids, unsigned int nr)
+{
+	bool held = true;
+	unsigned int i;
+	int ret;
+
+	guard(mutex)(&mk_resources_lock);
+	for (i = 0; from && i < nr; i++) {
+		if (!mk_cpu_set_contains(&from->cpus, ids[i])) {
+			pr_err("CPU %llu is not held by %s\n", ids[i],
+			       mk_holder(from));
+			held = false;
+		}
+	}
+	if (!held)
+		return -ENOENT;
+
+	if (to) {
+		ret = mk_cpu_set_reserve(&to->cpus, nr);
+		if (ret)
+			return ret;
+		for (i = 0; i < nr; i++)
+			mk_cpu_set_add(&to->cpus, ids[i]);
+	}
+	if (!from)
+		return 0;
+
+	/* Deleting from the set being walked would skip entries */
+	if (ids == from->cpus.ids) {
+		mk_cpu_set_clear(&from->cpus);
+		return 0;
+	}
+	for (i = 0; i < nr; i++)
+		mk_cpu_set_del(&from->cpus, ids[i]);
+	return 0;
+}
+
 /**
  * mk_cpus_move() - Move CPUs from one holder to another
  * @from: holder they leave, NULL if they come from another kernel
@@ -141,43 +179,23 @@ int mk_cpus_snapshot(const struct mk_resources *res, struct mk_cpu_set *dst)
 int mk_cpus_move(struct mk_resources *from, struct mk_resources *to,
 		 const struct mk_cpu_set *cpus)
 {
-	unsigned int i, nr = mk_cpu_set_count(cpus);
-	mk_phys_cpu_t phys_cpu;
-	bool held = true;
-	int ret;
-
-	if (!nr)
+	if (mk_cpu_set_empty(cpus))
 		return 0;
+	return mk_cpu_ids_move(from, to, cpus->ids, cpus->nr);
+}
 
-	guard(mutex)(&mk_resources_lock);
-	mk_cpu_set_for_each(i, phys_cpu, cpus) {
-		if (from && !mk_cpu_set_contains(&from->cpus, phys_cpu)) {
-			pr_err("CPU %llu is not held by %s\n", phys_cpu,
-			       mk_holder(from));
-			held = false;
-		}
-	}
-	if (!held)
-		return -ENOENT;
-
-	if (to) {
-		ret = mk_cpu_set_reserve(&to->cpus, nr);
-		if (ret)
-			return ret;
-		mk_cpu_set_for_each(i, phys_cpu, cpus)
-			mk_cpu_set_add(&to->cpus, phys_cpu);
-	}
-	if (!from)
-		return 0;
-
-	/* Deleting from the set being walked would skip entries */
-	if (cpus == &from->cpus) {
-		mk_cpu_set_clear(&from->cpus);
-		return 0;
-	}
-	mk_cpu_set_for_each(i, phys_cpu, cpus)
-		mk_cpu_set_del(&from->cpus, phys_cpu);
-	return 0;
+/**
+ * mk_cpus_move_one() - Move one CPU from one holder to another
+ * @from: holder it leaves, NULL if it comes from another kernel
+ * @to: holder it joins, NULL if it goes to another kernel
+ * @cpu_id: physical CPU ID to move
+ *
+ * Return: 0 on success, -ENOENT if @from does not hold it, or -ENOMEM.
+ */
+int mk_cpus_move_one(struct mk_resources *from, struct mk_resources *to,
+		     mk_phys_cpu_t cpu_id)
+{
+	return mk_cpu_ids_move(from, to, &cpu_id, 1);
 }
 
 static bool mk_pci_in_tree(const struct mk_resources *res)

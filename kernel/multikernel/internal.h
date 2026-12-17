@@ -67,6 +67,7 @@ static inline void mk_fault_publish(void) { }
 /* core.c */
 int mk_instance_take_cpus(struct mk_instance *instance,
 			  const struct mk_cpu_set *cpus);
+int mk_instance_take_cpu(struct mk_instance *instance, mk_phys_cpu_t cpu_id);
 
 /* hotplug.c */
 int mk_hotplug_init(void);
@@ -123,6 +124,8 @@ int mk_cpus_reserve(struct mk_resources *res, unsigned int nr);
 int mk_cpus_snapshot(const struct mk_resources *res, struct mk_cpu_set *dst);
 int mk_cpus_move(struct mk_resources *from, struct mk_resources *to,
 		 const struct mk_cpu_set *cpus);
+int mk_cpus_move_one(struct mk_resources *from, struct mk_resources *to,
+		     mk_phys_cpu_t cpu_id);
 bool mk_pci_held(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
 void mk_pci_label(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
 		  char *label, size_t size);

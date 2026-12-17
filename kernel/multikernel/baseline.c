@@ -347,12 +347,10 @@ static void mk_baseline_discover_cpus(void)
 		pr_err("Baseline: looking for unclaimed CPUs failed: %d\n", ret);
 
 	mk_cpu_set_for_each(i, cpu_id, found) {
-		struct mk_cpu_set cpu = { .nr = 1, .cap = 1, .ids = &cpu_id };
-
 		if (mk_baseline_pool_holds(cpu_id))
 			continue;
 		ret = mk_arch_confirm_parked(cpu_id) ?:
-		      mk_cpus_move(NULL, &mk_pool, &cpu);
+		      mk_cpus_move_one(NULL, &mk_pool, cpu_id);
 		if (ret)
 			pr_err("Baseline: unclaimed CPU %llu stays out of the pool: %d\n",
 			       cpu_id, ret);
