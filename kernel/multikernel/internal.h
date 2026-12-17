@@ -12,6 +12,8 @@
 #define MK_DT_RESOURCE_CPUS	"cpus"
 #define MK_DT_RESOURCE_NUMA	"numa-nodes"
 #define MK_DT_IPI_BUFFER	"multikernel,ipi-buffer"
+#define MK_DT_FORCE_HALT	"multikernel,force-halt"
+#define MK_DT_HOST_FORCE_HALT	"multikernel,host-force-halt"
 /* What the host allows a run, in the /chosen it boots with: MK_BOOT_* */
 #define MK_DT_FLAGS		"multikernel,flags"
 #define MK_BOOT_MAY_FENCE	BIT(0)	/* KEXEC_MK_START_MAY_FENCE */
@@ -234,8 +236,7 @@ int mk_overlay_rmdir(struct kernfs_node *kn);
 /* ipi.c */
 void mk_arm_force_halt(struct mk_instance *instance);
 void mk_channel_to_parent(struct mk_channel *chan,
-			  struct mk_shared_data *shared, phys_addr_t phys,
-			  u32 pages);
+			  struct mk_shared_data *shared, phys_addr_t phys);
 void mk_instance_clear_ring(struct mk_instance *instance);
 int mk_ipi_rx_add(struct mk_instance *instance);
 int mk_ipi_request_irq(struct mk_instance *peer);

@@ -172,64 +172,19 @@ static int __init mk_copy_platform_devices(const struct mk_dt_config *config,
 	return 0;
 }
 
-static bool __init mk_chosen_ring(const char *what, phys_addr_t *phys,
-				  u32 *pages)
-{
-	char name[48];
-	u64 addr;
-
-	if (!of_chosen)
-		return false;
-
-	snprintf(name, sizeof(name), "multikernel,%s-buffer", what);
-	if (of_property_read_u64(of_chosen, name, &addr))
-		return false;
-	snprintf(name, sizeof(name), "multikernel,%s-pages", what);
-	if (of_property_read_u32(of_chosen, name, pages))
-		return false;
-
-	*phys = addr;
-	return *phys && *pages;
-}
-
-/* Map what /chosen says this kernel shares with its host, at least @min bytes */
-static void * __init mk_chosen_map(const char *what, size_t min,
-				   phys_addr_t *phys, u32 *pages)
-{
-	size_t size;
-	void *virt;
-
-	if (!mk_chosen_ring(what, phys, pages))
-		return ERR_PTR(-ENOENT);
-
-	size = (size_t)*pages << PAGE_SHIFT;
-	if (size < min) {
-		pr_err("The %s buffer is too small: %zu < %zu\n", what, size,
-		       min);
-		return ERR_PTR(-EINVAL);
-	}
-
-	virt = memremap(*phys, size, MEMREMAP_WB);
-	if (!virt) {
-		pr_err("Failed to map the %s buffer at %pa (%u pages)\n", what,
-		       phys, *pages);
-		return ERR_PTR(-ENOMEM);
-	}
-	return virt;
-}
-
 static int __init mk_instance_map_force_halt(struct mk_instance *instance,
-				       const char *what)
+					     const char *prop)
 {
-	u32 *force_halt;
-	phys_addr_t phys;
-	u32 pages;
+	u64 phys;
 
-	force_halt = mk_chosen_map(what, PAGE_SIZE, &phys, &pages);
-	if (IS_ERR(force_halt))
-		return PTR_ERR(force_halt);
+	if (!of_chosen || of_property_read_u64(of_chosen, prop, &phys) || !phys)
+		return -ENOENT;
 
-	instance->force_halt = force_halt;
+	instance->force_halt = memremap(phys, PAGE_SIZE, MEMREMAP_WB);
+	if (!instance->force_halt) {
+		pr_err("Failed to map %s at %#llx\n", prop, phys);
+		return -ENOMEM;
+	}
 	instance->force_halt_phys = phys;
 	return 0;
 }
@@ -248,12 +203,18 @@ static void __init mk_instance_unmap_force_halt(struct mk_instance *instance)
 static void __init mk_host_open_channel(struct mk_instance *host)
 {
 	struct mk_shared_data *shared;
-	phys_addr_t phys;
-	u32 pages;
+	u64 phys;
 
-	shared = mk_chosen_map("ipi", sizeof(*shared), &phys, &pages);
-	if (!IS_ERR(shared))
-		mk_channel_to_parent(&host->chan, shared, phys, pages);
+	if (!of_chosen ||
+	    of_property_read_u64(of_chosen, MK_DT_IPI_BUFFER, &phys) || !phys)
+		return;
+
+	shared = memremap(phys, sizeof(*shared), MEMREMAP_WB);
+	if (!shared) {
+		pr_err("Failed to map the channel at %#llx\n", phys);
+		return;
+	}
+	mk_channel_to_parent(&host->chan, shared, phys);
 }
 
 static int __init mk_restore_host_instance(void)
@@ -265,7 +226,7 @@ static int __init mk_restore_host_instance(void)
 	if (!hi)
 		return -ENOMEM;
 
-	ret = mk_instance_map_force_halt(hi, "host-force-halt");
+	ret = mk_instance_map_force_halt(hi, MK_DT_HOST_FORCE_HALT);
 	if (ret)
 		goto err_free;
 
@@ -336,7 +297,7 @@ static struct mk_instance * __init mk_self_from_config(int id, const char *name,
 		goto err_free;
 
 	/* Its host gave it none if it was not asked for a channel either */
-	ret = mk_instance_map_force_halt(instance, "force-halt");
+	ret = mk_instance_map_force_halt(instance, MK_DT_FORCE_HALT);
 	if (ret && ret != -ENOENT)
 		goto err_free;
 

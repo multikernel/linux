@@ -245,7 +245,6 @@ struct mk_doorbell_rx;
  * @silent: the peer halted or left a request unanswered, and nothing more
  *	    is sent to it
  * @phys: the struct mk_shared_data the rings and lines are in
- * @pages: its size
  *
  * The parent of the two allocates the memory, and the child is told
  * where it is as it boots. Which end this kernel is on is settled as the
@@ -262,7 +261,6 @@ struct mk_channel {
 	bool rx_on;
 	bool silent;
 	phys_addr_t phys;
-	u32 pages;
 };
 
 enum mk_instance_state {

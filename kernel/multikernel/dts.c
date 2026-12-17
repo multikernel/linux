@@ -1217,7 +1217,7 @@ static int mk_dt_emit_requested_chosen(void *fdt, void *data)
 	struct mk_instance *instance = data;
 	int ret = 0;
 
-	if (instance->chan.pages)
+	if (instance->chan.phys)
 		ret = fdt_property(fdt, MK_DT_IPI_BUFFER, NULL, 0);
 	if (!ret && instance->host_tree)
 		ret = mk_dt_emit_host_tree(fdt, instance);

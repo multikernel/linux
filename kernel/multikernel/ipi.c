@@ -87,7 +87,6 @@ static void mk_channel_to_child(struct mk_channel *chan, phys_addr_t phys)
 	struct mk_shared_data *shared = phys_to_virt(phys);
 
 	chan->phys = phys;
-	chan->pages = PAGE_ALIGN(sizeof(*shared)) >> PAGE_SHIFT;
 	WRITE_ONCE(chan->tx, &shared->to_child);
 	WRITE_ONCE(chan->rx, &shared->to_parent);
 	WRITE_ONCE(chan->db_tx, &shared->db_to_child);
@@ -99,16 +98,13 @@ static void mk_channel_to_child(struct mk_channel *chan, phys_addr_t phys)
  * @chan: The channel of the parent's record
  * @shared: Its memory, as the parent allocated it and this kernel mapped it
  * @phys: Where it is
- * @pages: Its size
  *
  * The parent is running, so what it sends is taken from the start.
  */
 void mk_channel_to_parent(struct mk_channel *chan,
-			  struct mk_shared_data *shared, phys_addr_t phys,
-			  u32 pages)
+			  struct mk_shared_data *shared, phys_addr_t phys)
 {
 	chan->phys = phys;
-	chan->pages = pages;
 	WRITE_ONCE(chan->tx, &shared->to_parent);
 	WRITE_ONCE(chan->rx, &shared->to_child);
 	WRITE_ONCE(chan->db_tx, &shared->db_to_parent);
@@ -123,7 +119,6 @@ static void mk_channel_close(struct mk_channel *chan)
 	WRITE_ONCE(chan->db_tx, NULL);
 	WRITE_ONCE(chan->db_rx, NULL);
 	chan->phys = 0;
-	chan->pages = 0;
 }
 
 /**

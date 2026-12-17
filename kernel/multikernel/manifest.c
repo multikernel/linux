@@ -325,9 +325,9 @@ static int mk_reserved_add_instances(struct mk_reserved_ranges *r)
 		if (instance->force_halt)
 			ret = mk_reserved_add(r, instance->force_halt_phys,
 					      PAGE_SIZE);
-		if (!ret && instance->chan.pages)
+		if (!ret && instance->chan.phys)
 			ret = mk_reserved_add(r, instance->chan.phys,
-					      (u64)instance->chan.pages << PAGE_SHIFT);
+					      PAGE_ALIGN(sizeof(struct mk_shared_data)));
 		if (!ret && instance->manifest_phys)
 			ret = mk_reserved_add(r, instance->manifest_phys,
 					      MK_MANIFEST_SIZE);
@@ -392,21 +392,6 @@ out:
 	return ret;
 }
 
-/* Where a spawn finds memory it shares with this kernel, see mk_chosen_map() */
-static int mk_manifest_shared(void *fdt, const char *what, phys_addr_t phys,
-			      u32 pages)
-{
-	char name[48];
-	int ret;
-
-	snprintf(name, sizeof(name), "multikernel,%s-buffer", what);
-	ret = fdt_property_u64(fdt, name, phys);
-	if (ret)
-		return ret;
-	snprintf(name, sizeof(name), "multikernel,%s-pages", what);
-	return fdt_property_u32(fdt, name, pages);
-}
-
 static int mk_manifest_chosen(void *fdt, void *data)
 {
 	struct mk_instance *instance = data;
@@ -418,14 +403,13 @@ static int mk_manifest_chosen(void *fdt, void *data)
 
 	/* What stops this kernel, for a spawn that may fence it */
 	if (mk_self->force_halt)
-		ret = mk_manifest_shared(fdt, "host-force-halt", mk_self->force_halt_phys,
-					 1);
+		ret = fdt_property_u64(fdt, MK_DT_HOST_FORCE_HALT,
+				       mk_self->force_halt_phys);
 	if (!ret && instance->force_halt)
-		ret = mk_manifest_shared(fdt, "force-halt", instance->force_halt_phys,
-					 1);
-	if (!ret && instance->chan.pages)
-		ret = mk_manifest_shared(fdt, "ipi", instance->chan.phys,
-					 instance->chan.pages);
+		ret = fdt_property_u64(fdt, MK_DT_FORCE_HALT,
+				       instance->force_halt_phys);
+	if (!ret && instance->chan.phys)
+		ret = fdt_property_u64(fdt, MK_DT_IPI_BUFFER, instance->chan.phys);
 	if (ret)
 		return ret;
 
