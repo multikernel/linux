@@ -37,11 +37,12 @@ struct mk_spawn_context;
 struct mk_ident_pgtable;
 
 #ifdef CONFIG_MULTIKERNEL
-/* Per-instance spawn state, carved from the control block on first spawn */
+/* Per-instance spawn state, built in pool memory on the first spawn */
 struct mk_instance_arch {
 	struct mk_spawn_context *spawn_ctx;
 	struct mk_ident_pgtable *ident_pgt;
 	void *trampoline_va;
+	phys_addr_t boot_area;
 };
 #endif
 
@@ -82,9 +83,7 @@ struct mk_spawn_context {
 	unsigned long identity_cr3;	/* Page table the boot CPU switches to */
 	unsigned long kernel_entry;	/* Entry point of the instance's kernel */
 	unsigned long park_table;	/* Park table every kernel parks its CPUs in */
-	unsigned long ctrl_phys;	/* Host control area: this context, trampoline, */
-	unsigned long ctrl_size;	/* page tables. Spawn must not reuse it */
-	unsigned long reserved[2];
+	unsigned long reserved[4];
 	struct boot_params bp;		/* Standard x86 boot params */
 	/* Optional boot data belongs after boot_params, in the zeroed tail. */
 	unsigned long boot_lps;		/* Host delay loops per second */
@@ -171,15 +170,6 @@ void mk_e820_promote(void);
 
 /* Initialize boot context tracking in spawn kernel */
 void mk_init_boot_context(phys_addr_t ctx_phys);
-
-/*
- * Control block: spawn context, trampoline page and identity page
- * tables, plus slack for alignment. Sized once so the whole thing is
- * one contiguous range the spawn kernel can reserve with a single call.
- */
-#define MK_CTRL_PGTABLE_PAGES	64
-#define MK_CTRL_BLOCK_SIZE	(SZ_16K + MK_VIRTIO_TABLE_SIZE + \
-				 (3 + MK_CTRL_PGTABLE_PAGES) * PAGE_SIZE)
 
 #ifdef CONFIG_MULTIKERNEL
 /* NMI on an offline pool CPU: honor a pending force halt */

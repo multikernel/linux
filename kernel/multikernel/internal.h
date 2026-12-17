@@ -364,8 +364,6 @@ int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base);
 int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_shrink(phys_addr_t start, size_t size);
 int mk_pool_mem_undo(void);
-phys_addr_t mk_pool_mem_zalloc(size_t size);
-void mk_pool_mem_zfree(phys_addr_t phys, size_t size);
 phys_addr_t mk_pool_mem_alloc(size_t size, int node);
 void mk_pool_mem_free(phys_addr_t addr, size_t size);
 struct resource *mk_pool_chunk_resource(phys_addr_t addr);
@@ -598,7 +596,7 @@ int mk_doorbell_block_alloc(struct mk_instance *child);
 void mk_doorbell_reset(struct mk_instance *child);
 void mk_doorbell_destroy(struct mk_instance *peer);
 
-/* virtio.c: table in the control block, boot tree nodes */
+/* virtio.c: the table, boot tree nodes */
 int mk_virtio_table_alloc(struct mk_instance *instance);
 void mk_virtio_table_reset(struct mk_instance *instance);
 int mk_virtio_emit_nodes(struct mk_instance *instance, void *fdt);

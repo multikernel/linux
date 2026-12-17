@@ -46,8 +46,26 @@
 
 #include "internal.h"
 
-/* Set in spawn kernels: the context this kernel booted from */
-static struct mk_spawn_context *mk_boot_context __ro_after_init;
+/* Set in spawn kernels, once the context this kernel booted from checked out */
+static bool mk_boot_context_valid __ro_after_init;
+
+/*
+ * What an instance boots through: the context, the trampoline page and
+ * the pages of the identity page table, in that order. It is pool memory,
+ * which no kernel has in its allocator.
+ */
+#define MK_BOOT_PGTABLE_PAGES	64
+#define MK_BOOT_AREA_SIZE	(sizeof(struct mk_spawn_context) + \
+				 (1 + MK_BOOT_PGTABLE_PAGES) * PAGE_SIZE)
+
+static void *mk_boot_area(struct mk_instance *instance)
+{
+	if (!instance->arch.boot_area)
+		instance->arch.boot_area = mk_pool_mem_zalloc(MK_BOOT_AREA_SIZE);
+	if (!instance->arch.boot_area)
+		return NULL;
+	return phys_to_virt(instance->arch.boot_area);
+}
 
 static size_t mk_trampoline_size(void)
 {
@@ -57,24 +75,34 @@ static size_t mk_trampoline_size(void)
 
 /*
  * The page table the boot CPU runs on from its park cell to the kernel: the
- * instance's memory at its physical addresses, and the park code, which is
- * where the CPU is when it switches to this table.
+ * instance's memory and what it boots through at their physical addresses,
+ * and the park code, which is where the CPU is when it switches to this
+ * table.
  */
 static int mk_spawn_ident_pgtable(struct mk_instance *instance)
 {
 	phys_addr_t code_phys = mk_park_code_phys();
+	void *area = mk_boot_area(instance);
 	struct mk_range *region;
 	struct mk_ident_pgtable *pgt;
 	int ret;
 
 	if (instance->arch.ident_pgt)
 		return 0;
+	if (!area)
+		return -ENOMEM;
 
-	pgt = mk_pgtable_build(instance, NULL, MK_CTRL_PGTABLE_PAGES);
+	pgt = mk_pgtable_build(area + sizeof(struct mk_spawn_context) + PAGE_SIZE,
+			       MK_BOOT_PGTABLE_PAGES);
 	if (IS_ERR(pgt))
 		return PTR_ERR(pgt);
 
 	ret = mk_pgtable_map(pgt, code_phys, code_phys);
+	if (ret)
+		goto err_free;
+
+	ret = mk_pgtable_map_ident(pgt, instance->arch.boot_area,
+				   instance->arch.boot_area + MK_BOOT_AREA_SIZE);
 	if (ret)
 		goto err_free;
 
@@ -103,10 +131,7 @@ static int mk_spawn_trampoline(struct mk_instance *instance)
 	if (instance->arch.trampoline_va)
 		return 0;
 
-	va = mk_instance_ctrl_alloc(instance, PAGE_SIZE, PAGE_SIZE);
-	if (!va)
-		return -ENOMEM;
-
+	va = mk_boot_area(instance) + sizeof(struct mk_spawn_context);
 	phys = virt_to_phys(va);
 	memcpy(va, multikernel_relocate_kernel_start, mk_trampoline_size());
 
@@ -140,16 +165,10 @@ static int mk_spawn_context(struct mk_instance *instance)
 	if (instance->arch.spawn_ctx)
 		return 0;
 
-	ctx = mk_instance_ctrl_alloc(instance, sizeof(*ctx), PAGE_SIZE);
-	if (!ctx)
-		return -ENOMEM;
-
+	ctx = mk_boot_area(instance);
 	memset(ctx, 0, sizeof(*ctx));
 	/* The spawn checks this against where it found the context */
 	ctx->self_phys = virt_to_phys(ctx);
-	/* The memory the spawn must leave alone */
-	ctx->ctrl_phys = instance->ctrl_phys;
-	ctx->ctrl_size = MK_CTRL_BLOCK_SIZE;
 
 	instance->arch.spawn_ctx = ctx;
 	return 0;
@@ -212,12 +231,11 @@ static void mk_spawn_calibration(struct mk_spawn_context *ctx, int cpu)
  * every CPU the instance owns, into the trampoline.
  *
  * Each resource is stored in the instance as soon as it is built and is
- * never unwound, even when the spawn itself fails: all of them are carved
- * from the instance's control block, which only ever grows, and a partial
- * spawn may already have released its boot CPU into the trampoline, so
- * tearing it down would free memory a CPU is executing. A retry picks up
- * exactly where this attempt stopped; everything is returned to the pool
- * together when the instance's memory is torn down.
+ * never unwound, even when the spawn itself fails: a partial spawn may
+ * already have released its boot CPU into the trampoline, so tearing it
+ * down would free memory a CPU is executing. A retry picks up exactly
+ * where this attempt stopped; everything is returned to the pool together
+ * when the instance's memory is torn down.
  *
  * Return: 0 once the boot CPU took the command, a negative errno otherwise.
  */
@@ -271,9 +289,6 @@ err:
  * mk_arch_release_instance - Free an instance's spawn resources
  * @instance: Instance being torn down, every CPU it started parked
  *
- * The page table's pages, the trampoline and the spawn context are carved
- * from the instance's control block, which the caller returns to the pool
- * as one allocation; only what describes them is dropped here.
  */
 void mk_arch_release_instance(struct mk_instance *instance)
 {
@@ -281,6 +296,11 @@ void mk_arch_release_instance(struct mk_instance *instance)
 	instance->arch.ident_pgt = NULL;
 	instance->arch.trampoline_va = NULL;
 	instance->arch.spawn_ctx = NULL;
+
+	if (instance->arch.boot_area) {
+		mk_pool_mem_zfree(instance->arch.boot_area, MK_BOOT_AREA_SIZE);
+		instance->arch.boot_area = 0;
+	}
 }
 
 /**
@@ -301,8 +321,8 @@ void __init mk_arch_register_cpu(u64 phys_id)
  * mk_init_boot_context - Take over the context a spawn kernel booted from
  * @ctx_phys: Where the context should be, going by the boot_params pointer
  *
- * Called early in a spawn kernel. The context is pool memory, which is
- * ordinary RAM to this kernel and in its direct map already.
+ * Called early in a spawn kernel. The context is the host's pool memory,
+ * which is not RAM to this kernel and so not in its direct map.
  */
 void __init mk_init_boot_context(phys_addr_t ctx_phys)
 {
@@ -313,7 +333,11 @@ void __init mk_init_boot_context(phys_addr_t ctx_phys)
 		return;
 	}
 
-	ctx = __va(ctx_phys);
+	ctx = early_memremap(ctx_phys, sizeof(*ctx));
+	if (!ctx) {
+		pr_err("Failed to map the boot context at %pa\n", &ctx_phys);
+		return;
+	}
 
 	/*
 	 * The caller found the context by subtracting this kernel's
@@ -327,10 +351,10 @@ void __init mk_init_boot_context(phys_addr_t ctx_phys)
 	if (ctx->self_phys != ctx_phys) {
 		pr_err("Boot context at %pa is stamped %pa: host and spawn kernels must be built from the same source\n",
 		       &ctx_phys, &ctx->self_phys);
-		return;
+		goto out;
 	}
 
-	mk_boot_context = ctx;
+	mk_boot_context_valid = true;
 
 	/* Values given on the command line stay authoritative */
 	if (!preset_lpj && ctx->boot_lps)
@@ -340,17 +364,8 @@ void __init mk_init_boot_context(phys_addr_t ctx_phys)
 			DIV_ROUND_CLOSEST_ULL(ctx->boot_apic_hz, HZ);
 
 	mk_park_table_set_boot(ctx->park_table);
-
-	/*
-	 * The host's control area (this context, the host's boot trampoline,
-	 * the identity page tables) sits in our memory and is handed to us
-	 * as ordinary RAM. Keep the page allocator away from it: the next
-	 * spawn of this instance boots from it.
-	 */
-	if (ctx->ctrl_phys && ctx->ctrl_size &&
-	    memblock_reserve(ctx->ctrl_phys, ctx->ctrl_size))
-		pr_err("Failed to reserve control area %pa (%lu bytes)\n",
-		       &ctx->ctrl_phys, ctx->ctrl_size);
+out:
+	early_memunmap(ctx, sizeof(*ctx));
 }
 
 /*
@@ -526,7 +541,7 @@ static void __noreturn mk_spawn_stop_this_cpu(void)
 
 static int __init mk_spawn_reboot_init(void)
 {
-	if (!mk_boot_context)
+	if (!mk_boot_context_valid)
 		return 0;
 
 	mk_native_ops = machine_ops;

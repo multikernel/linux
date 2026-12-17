@@ -64,9 +64,6 @@ int mk_msi_proxy_move(u32 domain, u32 rid, u32 event, u64 phys_cpu);
 void mk_msi_proxy_unmap(u32 domain, u32 rid);
 #endif
 
-/* Nothing of arm64's lives in the control block, only the virtio table */
-#define MK_CTRL_BLOCK_SIZE	PAGE_ALIGN(MK_VIRTIO_TABLE_SIZE)
-
 /* The node an instance reaches its host's ITSs through, for its MSIs */
 #define MK_ITS_PROXY_COMPATIBLE	"multikernel,gic-v3-its"
 

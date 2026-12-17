@@ -3,8 +3,8 @@
  * Multikernel instance memory
  *
  * An instance is given regions of the pool's memory. Each region has an
- * allocator of its own, which the instance's kernel image, its initrd and
- * its control block come from.
+ * allocator of its own, which the instance's kernel image and its initrd
+ * come from.
  */
 
 #define pr_fmt(fmt) "multikernel: " fmt
@@ -276,7 +276,7 @@ int mk_instance_add_memory_region(struct mk_instance *instance,
  * mk_instance_abort_memory_removal() if the region has to stay.
  *
  * Return: 0 on success, -ENOENT if no region matches exactly, -EBUSY if the
- * instance's kernel image or control block lives in it.
+ * instance's kernel image lives in it.
  */
 int mk_instance_begin_memory_removal(struct mk_instance *instance,
 				     phys_addr_t phys_addr, size_t size)
@@ -295,7 +295,7 @@ int mk_instance_begin_memory_removal(struct mk_instance *instance,
 
 	ret = mk_range_close(region);
 	if (ret)
-		pr_err("%pa-%pa stays with instance %d (%s): its kernel image or control block lives there\n",
+		pr_err("%pa-%pa stays with instance %d (%s): its kernel image lives there\n",
 		       &phys_addr, &end, instance->id, instance->name);
 	return ret;
 }

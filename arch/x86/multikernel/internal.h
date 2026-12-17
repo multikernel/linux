@@ -11,14 +11,12 @@ struct mk_instance;
 /* pgtable.c: page tables a CPU runs on between kernels */
 struct mk_ident_pgtable {
 	pgd_t *pgd;
-	struct mk_instance *instance;
 	void *arena;
 	int nr_pages;
 	int max_pages;
 };
 
-struct mk_ident_pgtable *mk_pgtable_build(struct mk_instance *instance,
-					  void *arena, int max_pages);
+struct mk_ident_pgtable *mk_pgtable_build(void *arena, int max_pages);
 int mk_pgtable_map(struct mk_ident_pgtable *pgt, unsigned long virt,
 		   unsigned long phys);
 int mk_pgtable_map_ident(struct mk_ident_pgtable *pgt, unsigned long start,

@@ -67,9 +67,6 @@ static inline void mk_wrap_hart_entry(unsigned int cpu, unsigned long *entry,
 
 #endif
 
-/* Nothing of RISC-V's lives in the control block, only the virtio table */
-#define MK_CTRL_BLOCK_SIZE	PAGE_ALIGN(MK_VIRTIO_TABLE_SIZE)
-
 #endif /* !__ASSEMBLY__ */
 
 #endif /* _ASM_RISCV_MULTIKERNEL_H */

@@ -5,7 +5,7 @@
  * A CPU on its way into a kernel, or waiting for one in its park cell,
  * runs on a page table no kernel owns: 2M executable mappings of the few
  * pages it executes and reads meanwhile. The pages of such a table come
- * from the memory it serves, an instance's control block or the park
+ * from the memory it serves, what an instance boots through or the park
  * table, and go back with that as a whole.
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc.
@@ -32,14 +32,7 @@ static void *mk_pgtable_page(struct mk_ident_pgtable *pgt)
 	if (pgt->nr_pages >= pgt->max_pages)
 		return NULL;
 
-	if (pgt->arena)
-		page = pgt->arena + pgt->nr_pages * PAGE_SIZE;
-	else
-		page = mk_instance_ctrl_alloc(pgt->instance, PAGE_SIZE,
-					      PAGE_SIZE);
-	if (!page)
-		return NULL;
-
+	page = pgt->arena + pgt->nr_pages * PAGE_SIZE;
 	pgt->nr_pages++;
 	return memset(page, 0, PAGE_SIZE);
 }
@@ -117,15 +110,13 @@ int mk_pgtable_map_ident(struct mk_ident_pgtable *pgt, unsigned long start,
 
 /**
  * mk_pgtable_build - Start a page table
- * @instance: Instance whose control block the pages come from, or NULL
- * @arena: Memory the pages come from if there is no @instance
+ * @arena: Memory the pages come from
  * @max_pages: How many pages the table may take
  *
  * Return: the table, to kfree() when no more is mapped into it, or an
  * ERR_PTR().
  */
-struct mk_ident_pgtable *mk_pgtable_build(struct mk_instance *instance,
-					  void *arena, int max_pages)
+struct mk_ident_pgtable *mk_pgtable_build(void *arena, int max_pages)
 {
 	struct mk_ident_pgtable *pgt;
 
@@ -133,7 +124,6 @@ struct mk_ident_pgtable *mk_pgtable_build(struct mk_instance *instance,
 	if (!pgt)
 		return ERR_PTR(-ENOMEM);
 
-	pgt->instance = instance;
 	pgt->arena = arena;
 	pgt->max_pages = max_pages;
 

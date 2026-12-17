@@ -200,7 +200,7 @@ static DEFINE_MUTEX(mk_chunk_map_lock);
  *
  * A chunk is hot-removed from this kernel, be it one of the pool or the
  * one an architecture parks CPUs in. What this kernel keeps there for
- * itself, the park area and each instance's control block, it reads,
+ * itself, the park area and what it shares with each instance, it reads,
  * writes and executes through __va(), so exactly those pages come back.
  * The lock keeps two mappers from populating the same page table page,
  * and holding the online memory stable keeps memory hotplug out of it.

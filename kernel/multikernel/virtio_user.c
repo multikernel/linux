@@ -106,28 +106,17 @@ static void mk_vu_add_region(struct mk_vu_file *f, u64 start, u64 end)
 	f->num_regions++;
 }
 
-/* What the process may map: the instance's memory without its control block */
+/* What the process may map: the instance's memory */
 static void mk_vu_snapshot_regions(struct mk_vu_file *f)
 {
 	struct mk_instance *instance = f->hdev->instance;
-	u64 ctrl_start = instance->ctrl_phys;
-	u64 ctrl_end = ctrl_start + MK_CTRL_BLOCK_SIZE;
 	struct mk_range *region;
 
 	lockdep_assert_held(&f->lock);
 	f->num_regions = 0;
 	guard(mutex)(&mk_resources_lock);
-	list_for_each_entry(region, &instance->res.memory, list) {
-		u64 start = region->res.start;
-		u64 end = region->res.end + 1;
-
-		if (ctrl_start >= end || ctrl_end <= start) {
-			mk_vu_add_region(f, start, end);
-			continue;
-		}
-		mk_vu_add_region(f, start, ctrl_start);
-		mk_vu_add_region(f, ctrl_end, end);
-	}
+	list_for_each_entry(region, &instance->res.memory, list)
+		mk_vu_add_region(f, region->res.start, region->res.end + 1);
 }
 
 static void mk_vu_drop_regions(struct mk_vu_file *f, u64 start, u64 size)

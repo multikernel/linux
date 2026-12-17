@@ -284,7 +284,7 @@ struct mk_instance {
 
 	struct list_head virtio_devices;	/* struct mk_virtio_dev, served by the host */
 	int virtio_device_count;
-	void *virtio_table;			/* struct mk_virtio_table in the control block */
+	void *virtio_table;			/* struct mk_virtio_table, pool memory */
 	struct mk_virtio_host *virtio_host;	/* device model state, host side */
 
 	/*
@@ -327,15 +327,6 @@ struct mk_instance {
 
 	/* Reused across re-spawns, see mk_arch_release_instance() */
 	struct mk_instance_arch arch;
-
-	/*
-	 * Control block: host-owned boot structures the spawn kernel must
-	 * never allocate over. Carved from one contiguous range so the spawn
-	 * kernel can reserve it from its allocator with a single entry.
-	 */
-	void *ctrl_va;
-	phys_addr_t ctrl_phys;
-	size_t ctrl_used;
 
 	/*
 	 * CPUs handed to this instance's kernel and not yet seen parked
@@ -404,8 +395,8 @@ bool mk_force_halt_armed(void);
 int mk_register_stop_notifier(struct notifier_block *nb);
 int mk_unregister_stop_notifier(struct notifier_block *nb);
 
-void *mk_instance_ctrl_alloc(struct mk_instance *instance, size_t size,
-			     size_t align);
+phys_addr_t mk_pool_mem_zalloc(size_t size);
+void mk_pool_mem_zfree(phys_addr_t phys, size_t size);
 
 /* For kexec */
 int mk_instance_alloc_manifest(struct mk_instance *instance);
@@ -695,10 +686,6 @@ static inline bool mk_range_preserved(phys_addr_t base, u64 size)
  *    between logical CPU numbers and physical CPU IDs. The second
  *    returns a negative error code for a CPU this kernel has no number
  *    for.
- *  - MK_CTRL_BLOCK_SIZE: size of the per-instance control block that
- *    holds the arch's boot structures (spawn context, trampolines, page
- *    tables), carved from instance memory and reserved from the spawn
- *    kernel's allocator.
  *  - struct mk_instance_arch: the arch's per-instance spawn state,
  *    opaque to the core.
  *

@@ -119,7 +119,7 @@ static int mk_park_build_pgtable(struct mk_park_table *t)
 	struct mk_ident_pgtable *pgt;
 	int ret;
 
-	pgt = mk_pgtable_build(NULL, arena, MK_PARK_PGTABLE_PAGES);
+	pgt = mk_pgtable_build(arena, MK_PARK_PGTABLE_PAGES);
 	if (IS_ERR(pgt))
 		return PTR_ERR(pgt);
 

@@ -2,6 +2,7 @@
 /*
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved
  */
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/libfdt.h>
 #include <linux/slab.h>
@@ -21,6 +22,7 @@ int mk_virtio_table_alloc(struct mk_instance *instance)
 {
 	struct mk_virtio_table *table;
 	struct mk_virtio_dev *vdev;
+	phys_addr_t phys;
 	int i = 0;
 
 	if (instance->virtio_table)
@@ -34,11 +36,11 @@ int mk_virtio_table_alloc(struct mk_instance *instance)
 		vdev->db_block = block;
 	}
 
-	table = mk_instance_ctrl_alloc(instance, MK_VIRTIO_TABLE_SIZE, PAGE_SIZE);
-	if (!table)
+	phys = mk_pool_mem_zalloc(MK_VIRTIO_TABLE_SIZE);
+	if (!phys)
 		return -ENOMEM;
 
-	memset(table, 0, MK_VIRTIO_TABLE_SIZE);
+	table = phys_to_virt(phys);
 	table->magic = MK_VIRTIO_TABLE_MAGIC;
 	table->version = MK_VIRTIO_TABLE_VERSION;
 	table->entry_size = MK_VIRTIO_ENTRY_SIZE;
@@ -76,6 +78,12 @@ void mk_virtio_devices_free(struct mk_instance *instance)
 		kfree(vdev);
 	}
 	instance->virtio_device_count = 0;
+
+	if (instance->virtio_table) {
+		mk_pool_mem_zfree(virt_to_phys(instance->virtio_table),
+				  MK_VIRTIO_TABLE_SIZE);
+		instance->virtio_table = NULL;
+	}
 }
 
 void mk_virtio_table_reset(struct mk_instance *instance)
@@ -116,7 +124,7 @@ int mk_virtio_emit_nodes(struct mk_instance *instance, void *fdt)
 	if (!table)
 		return 0;
 
-	base = instance->ctrl_phys + ((void *)table - instance->ctrl_va);
+	base = virt_to_phys(table);
 	for (i = 0; i < table->num_devices; i++) {
 		u64 phys = base + MK_VIRTIO_ENTRY_OFFSET(i);
 		fdt64_t reg[2] = { cpu_to_fdt64(phys), cpu_to_fdt64(MK_VIRTIO_ENTRY_SIZE) };

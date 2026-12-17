@@ -328,6 +328,9 @@ static int mk_reserved_add_instances(struct mk_reserved_ranges *r)
 		if (!ret && instance->chan.phys)
 			ret = mk_reserved_add(r, instance->chan.phys,
 					      PAGE_ALIGN(sizeof(struct mk_shared_data)));
+		if (!ret && instance->virtio_table)
+			ret = mk_reserved_add(r, virt_to_phys(instance->virtio_table),
+					      PAGE_ALIGN(MK_VIRTIO_TABLE_SIZE));
 		if (!ret && instance->manifest_phys)
 			ret = mk_reserved_add(r, instance->manifest_phys,
 					      MK_MANIFEST_SIZE);

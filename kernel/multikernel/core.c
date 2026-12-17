@@ -526,22 +526,8 @@ void mk_instance_free_memory(struct mk_instance *instance)
 	if (!instance)
 		return;
 
-	/*
-	 * The arch's boot structures are all carved from the control block,
-	 * so they are returned to the pool as one allocation rather than
-	 * individually. Freeing them piecemeal would punch holes in the
-	 * block's bitmap and leave the rest of it allocated.
-	 */
 	if (!list_empty(&instance->res.memory))
 		mk_instance_release_spawn_state(instance);
-	if (instance->ctrl_va) {
-		mk_chunk_unmap(instance->ctrl_phys, MK_CTRL_BLOCK_SIZE);
-		mk_instance_mem_free(instance, instance->ctrl_va, MK_CTRL_BLOCK_SIZE);
-		instance->ctrl_va = NULL;
-		instance->ctrl_phys = 0;
-		instance->ctrl_used = 0;
-	}
-
 	mk_instance_free_regions(instance);
 }
 
@@ -591,61 +577,6 @@ int mk_instance_reserve_resources(struct mk_instance *instance,
 /**
  * Per-instance memory pool management
  */
-
-/**
- * mk_instance_ctrl_alloc() - Allocate from the instance control block
- * @instance: Instance to allocate from
- * @size: Allocation size
- * @align: Required alignment
- *
- * The arch's boot structures (spawn context, trampolines, park area) live
- * in instance memory, which the spawn kernel sees as RAM. They are carved
- * from one contiguous block so the spawn kernel can reserve it from its
- * allocator with a single entry; otherwise its page allocator recycles them
- * while it runs, and the CPUs have nothing valid left to park on when it
- * shuts down.
- *
- * The block lives as long as the instance; individual allocations are never
- * freed, since all of them are reused across re-spawns anyway.
- */
-void *mk_instance_ctrl_alloc(struct mk_instance *instance, size_t size,
-			     size_t align)
-{
-	size_t off;
-
-	if (!instance)
-		return NULL;
-
-	if (!instance->ctrl_va) {
-		void *va = mk_instance_mem_alloc(instance, MK_CTRL_BLOCK_SIZE,
-					     PAGE_SIZE);
-
-		if (!va) {
-			pr_err("Failed to allocate control block for instance %d\n",
-			       instance->id);
-			return NULL;
-		}
-		if (mk_chunk_map(virt_to_phys(va), MK_CTRL_BLOCK_SIZE)) {
-			mk_instance_mem_free(instance, va, MK_CTRL_BLOCK_SIZE);
-			return NULL;
-		}
-
-		memset(va, 0, MK_CTRL_BLOCK_SIZE);
-		instance->ctrl_va = va;
-		instance->ctrl_phys = virt_to_phys(va);
-		instance->ctrl_used = 0;
-	}
-
-	off = ALIGN(instance->ctrl_used, align);
-	if (off + size > MK_CTRL_BLOCK_SIZE) {
-		pr_err("Instance %d control block exhausted (%zu used, %zu requested)\n",
-		       instance->id, instance->ctrl_used, size);
-		return NULL;
-	}
-
-	instance->ctrl_used = off + size;
-	return instance->ctrl_va + off;
-}
 
 static void *mk_instance_mem_alloc_range(struct mk_instance *instance, size_t size,
 					 size_t align, phys_addr_t min, phys_addr_t max)
