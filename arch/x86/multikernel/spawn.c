@@ -121,41 +121,17 @@ err_free:
 	return ret;
 }
 
-static int mk_spawn_trampoline(struct mk_instance *instance)
+/* Run only at its physical address, on the identity page table */
+static void mk_spawn_trampoline(struct mk_instance *instance)
 {
-	struct mk_ident_pgtable *pgt = instance->arch.ident_pgt;
-	unsigned long phys;
 	void *va;
-	int ret;
 
 	if (instance->arch.trampoline_va)
-		return 0;
+		return;
 
 	va = mk_boot_area(instance) + sizeof(struct mk_spawn_context);
-	phys = virt_to_phys(va);
 	memcpy(va, multikernel_relocate_kernel_start, mk_trampoline_size());
-
-	ret = set_memory_x((unsigned long)va, 1);
-	if (ret)
-		return ret;
-
-	ret = mk_pgtable_map(pgt, (unsigned long)va, phys);
-	if (ret)
-		return ret;
-
-	/*
-	 * On re-spawn, the CPU entering this trampoline is parked in the
-	 * previously shut down spawn kernel and fetches through that kernel's
-	 * direct map, which sits at the default base while ours may be
-	 * randomized (CONFIG_RANDOMIZE_MEMORY). Map the default-base address
-	 * too so those fetches survive the CR3 switch to this page table.
-	 */
-	ret = mk_pgtable_map(pgt, mk_default_page_offset() + phys, phys);
-	if (ret)
-		return ret;
-
 	instance->arch.trampoline_va = va;
-	return 0;
 }
 
 static int mk_spawn_context(struct mk_instance *instance)
@@ -254,9 +230,7 @@ int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance)
 	if (ret)
 		goto err;
 
-	ret = mk_spawn_trampoline(instance);
-	if (ret)
-		goto err;
+	mk_spawn_trampoline(instance);
 
 	ret = mk_spawn_context(instance);
 	if (ret)
@@ -401,7 +375,7 @@ int mk_wake_prepare(phys_addr_t code_phys)
 	memcpy((void *)page, multikernel_relocate_kernel_start,
 	       mk_trampoline_size());
 
-	ret = set_memory_rox(page, 1);
+	ret = set_memory_ro(page, 1);
 	if (ret)
 		goto err_free;
 

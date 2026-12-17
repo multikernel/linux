@@ -23,7 +23,6 @@ int mk_pgtable_map_ident(struct mk_ident_pgtable *pgt, unsigned long start,
 			 unsigned long end);
 int mk_map_2m(pgd_t *pgd, struct mk_ident_pgtable *pgt, unsigned long virt,
 	      unsigned long phys, pteval_t prot);
-unsigned long mk_default_page_offset(void);
 
 /* park.c: the park table */
 void mk_park_table_set_boot(phys_addr_t phys);

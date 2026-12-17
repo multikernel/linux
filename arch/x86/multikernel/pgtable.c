@@ -134,15 +134,3 @@ struct mk_ident_pgtable *mk_pgtable_build(void *arena, int max_pages)
 	}
 	return pgt;
 }
-
-/*
- * Direct map base used by kernels that do not randomize memory layout.
- * Spawn kernels never receive KASLR_FLAG (the vmlinux boot path does not
- * set it), so this is where their direct map always sits, regardless of
- * their CONFIG_RANDOMIZE_MEMORY setting.
- */
-unsigned long mk_default_page_offset(void)
-{
-	return pgtable_l5_enabled() ? __PAGE_OFFSET_BASE_L5 :
-				      __PAGE_OFFSET_BASE_L4;
-}
