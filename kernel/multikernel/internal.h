@@ -161,7 +161,12 @@ struct mk_dt_config {
 
 extern struct mutex mk_instance_mutex;
 extern struct idr mk_instance_idr;
-extern struct list_head mk_instance_list;
+
+/* Made by this kernel: not its own record, and not the one of its host */
+static inline bool mk_instance_is_child(const struct mk_instance *instance)
+{
+	return mk_self && instance->parent == mk_self;
+}
 
 /* core.c */
 struct mk_instance *mk_instance_alloc(int id, const char *name);

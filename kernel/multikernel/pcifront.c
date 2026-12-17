@@ -90,7 +90,7 @@ static int mk_pcifront_ask(struct mk_pcifront_bus *fb, unsigned int devfn,
 		.size = size,
 		.val = *val,
 	};
-	struct mk_instance *host = READ_ONCE(host_instance);
+	struct mk_instance *host = mk_host();
 	struct mk_pci_cfg_payload ack;
 	int ret;
 
@@ -761,7 +761,7 @@ int __init mk_pcifront_init(void)
 		return 0;
 	done = true;
 
-	if (!host_instance) {
+	if (!mk_host()) {
 		pr_err("No ring to the host, no PCI for this instance\n");
 		return 0;
 	}

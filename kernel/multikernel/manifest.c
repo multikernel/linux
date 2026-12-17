@@ -128,10 +128,10 @@ static int mk_manifest_collect_cpus(struct mk_instance *target,
 				    struct mk_cpu_set *pool)
 {
 	struct mk_instance *other;
-	int ret;
+	int id, ret;
 
 	scoped_guard(mutex, &mk_instance_mutex) {
-		list_for_each_entry(other, &mk_instance_list, list) {
+		idr_for_each_entry(&mk_instance_idr, other, id) {
 			if (other == target)
 				continue;
 			ret = mk_cpus_snapshot(&other->res, pool);
@@ -326,7 +326,7 @@ static int mk_reserved_add_instances(struct mk_reserved_ranges *r,
 				     struct mk_instance *instance)
 {
 	struct mk_instance *other;
-	int ret = 0;
+	int id, ret = 0;
 
 	if (mk_self->ipi_data)
 		ret = mk_reserved_add_ring(r, mk_self);
@@ -340,7 +340,7 @@ static int mk_reserved_add_instances(struct mk_reserved_ranges *r,
 		return ret;
 
 	guard(mutex)(&mk_instance_mutex);
-	list_for_each_entry(other, &mk_instance_list, list) {
+	idr_for_each_entry(&mk_instance_idr, other, id) {
 		if (other == mk_self || other == instance)
 			continue;
 		if (other->ipi_data)

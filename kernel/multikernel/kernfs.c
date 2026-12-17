@@ -34,7 +34,6 @@
 static struct kernfs_root *mk_kernfs_root;
 struct kernfs_node *mk_root_kn;
 struct kernfs_node *mk_instances_kn;
-LIST_HEAD(mk_instance_list);
 DEFINE_MUTEX(mk_instance_mutex);
 DEFINE_IDR(mk_instance_idr);               /* ID allocator for instances */
 
@@ -249,6 +248,7 @@ int mk_create_instance_from_dtb(const char *name, int id, const void *fdt,
 	instance = mk_instance_alloc(0, name);
 	if (!instance)
 		return -ENOMEM;
+	instance->parent = mk_self;
 
 	mk_dt_config_init(&config);
 	ret = mk_dt_parse_resources(fdt, resources_node, &config);
@@ -274,7 +274,7 @@ int mk_create_instance_from_dtb(const char *name, int id, const void *fdt,
 	if (ret)
 		goto err_del_dir;
 
-	list_add_tail(&instance->list, &mk_instance_list);
+	list_add_tail(&instance->list, &mk_self->children);
 	kernfs_activate(instance->kn);
 	mk_instance_set_state(instance, MK_STATE_READY);
 	mk_dt_config_free(&config);
@@ -373,10 +373,10 @@ static int mk_init_fs_context(struct fs_context *fc)
 static void mk_kernfs_register_boot_instances(void)
 {
 	struct mk_instance *instance;
-	int ret;
+	int id, ret;
 
 	mutex_lock(&mk_instance_mutex);
-	list_for_each_entry(instance, &mk_instance_list, list) {
+	idr_for_each_entry(&mk_instance_idr, instance, id) {
 		if (instance->kn || !instance->name[0])
 			continue;
 

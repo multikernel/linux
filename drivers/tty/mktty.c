@@ -296,7 +296,7 @@ static DEFINE_SPINLOCK(mktty_spawn_msg_lock);
 
 static ssize_t mktty_spawn_send(const u8 *buf, size_t count)
 {
-	struct mk_instance *host = READ_ONCE(host_instance);
+	struct mk_instance *host = mk_host();
 	struct mktty_message *msg = &mktty_spawn_msg;
 	size_t sent, chunk;
 	int ret = 0;
@@ -401,13 +401,13 @@ static struct console mktty_spawn_console = {
 };
 
 /*
- * host_instance is restored at early_initcall, so this cannot be a
+ * The host record is restored at early_initcall, so this cannot be a
  * console_initcall. Being an early_initcall too still puts it ahead of
  * smp_init(), and the link order (kernel/ before drivers/) after the restore.
  */
 static int __init mktty_spawn_console_init(void)
 {
-	if (host_instance)
+	if (mk_host())
 		register_console(&mktty_spawn_console);
 	return 0;
 }
@@ -459,6 +459,6 @@ err_port:
 
 static int __init mktty_init(void)
 {
-	return host_instance ? mktty_spawn_init() : mktty_host_init();
+	return mk_host() ? mktty_spawn_init() : mktty_host_init();
 }
 device_initcall(mktty_init);

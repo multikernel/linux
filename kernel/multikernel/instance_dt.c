@@ -38,10 +38,6 @@
 struct mk_instance *mk_self;
 EXPORT_SYMBOL_GPL(mk_self);
 
-/* This spawn's record of the kernel that spawned it, NULL in the host */
-struct mk_instance *host_instance;
-EXPORT_SYMBOL_GPL(host_instance);
-
 static int __init mk_dt_instance_info(const void *fdt, int *instance_id,
 				      const char **instance_name)
 {
@@ -262,7 +258,7 @@ static int __init mk_restore_host_instance(void)
 		goto err_free;
 	}
 	mk_instance_set_state(hi, MK_STATE_ACTIVE);
-	host_instance = hi;
+	mk_self->parent = hi;
 	return 0;
 
 err_free:
@@ -378,7 +374,7 @@ static int __init mk_self_restore_spawn(void)
 	if (ret)
 		pr_warn("No host instance, nothing can be sent to the host: %d\n",
 			ret);
-	else if (host_instance->chan.rx && mk_ipi_request_irq(host_instance))
+	else if (mk_host()->chan.rx && mk_ipi_request_irq(mk_host()))
 		pr_err("No interrupt for messages from the host, none will be taken\n");
 
 	pr_info("Restored self instance %d ('%s') from the boot tree\n", id,

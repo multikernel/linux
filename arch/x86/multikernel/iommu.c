@@ -139,7 +139,7 @@ int mk_irte_write(u64 unit, u32 index, u32 mask, u64 low, u64 high)
 	/* The entry is in this kernel's table, loaded once it claims the unit */
 	if (mk_host_fenced())
 		return 0;
-	host = READ_ONCE(host_instance);
+	host = mk_host();
 	if (!host)
 		return -ENODEV;
 	ret = mk_request_poll(host, MK_MSG_IO, MK_IO_IRTE_WRITE, &req,

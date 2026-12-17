@@ -42,12 +42,6 @@ static void mk_instance_notify_stopped(struct mk_instance *instance)
 /* Woken whenever an instance stops being active */
 static DECLARE_WAIT_QUEUE_HEAD(mk_stopped_wq);
 
-/* A kernel's own record borrows nothing from the pool */
-static bool mk_instance_borrows(struct mk_instance *instance)
-{
-	return instance != mk_self && instance != host_instance;
-}
-
 /*
  * While a backup that will take a core of this kernel is active, a CPU
  * that stops here saves its registers for it; a plain park needs none.
@@ -102,7 +96,8 @@ static void mk_instance_free_manifest(struct mk_instance *instance)
 static void mk_instance_release(struct kref *kref)
 {
 	struct mk_instance *instance = container_of(kref, struct mk_instance, refcount);
-	bool borrows = mk_instance_borrows(instance);
+	/* Only a child has what it has from the pool */
+	bool borrows = mk_instance_is_child(instance);
 
 	if (borrows) {
 		mk_cpus_move(&instance->res, &mk_pool, &instance->res.cpus);
@@ -168,6 +163,7 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 	instance->state = MK_STATE_READY;
 	mk_resources_init(&instance->res);
 	mutex_init(&instance->image_lock);
+	INIT_LIST_HEAD(&instance->children);
 	INIT_LIST_HEAD(&instance->list);
 	INIT_LIST_HEAD(&instance->virtio_devices);
 	kref_init(&instance->refcount);
@@ -183,9 +179,9 @@ err_free_instance:
  * mk_instance_publish - Make a constructed instance findable
  * @instance: Instance from mk_instance_alloc()
  *
- * Registers the instance in the IDR under its exact id and adds it
- * to the instance list. On failure the instance is untouched and
- * still owned by the caller.
+ * Registers the record of this kernel, or of its host, in the IDR under
+ * its exact id. On failure the instance is untouched and still owned by
+ * the caller.
  *
  * Returns 0 on success, negative error code on failure.
  */
@@ -200,7 +196,6 @@ int mk_instance_publish(struct mk_instance *instance)
 		mutex_unlock(&mk_instance_mutex);
 		return ret;
 	}
-	list_add(&instance->list, &mk_instance_list);
 	mutex_unlock(&mk_instance_mutex);
 
 	mk_instance_set_state(instance, MK_STATE_READY);
@@ -263,13 +258,14 @@ void mk_instance_set_state(struct mk_instance *instance,
 struct mk_instance *mk_instance_find_by_name(const char *name)
 {
 	struct mk_instance *instance;
+	int id;
 
 	lockdep_assert_held(&mk_instance_mutex);
 
 	if (!name)
 		return NULL;
 
-	list_for_each_entry(instance, &mk_instance_list, list) {
+	idr_for_each_entry(&mk_instance_idr, instance, id) {
 		if (instance->name && strcmp(instance->name, name) == 0)
 			return instance;
 	}
@@ -368,10 +364,7 @@ bool multikernel_allow_emergency_restart(void)
 	bool has_active_spawn = false;
 
 	mutex_lock(&mk_instance_mutex);
-	list_for_each_entry(instance, &mk_instance_list, list) {
-		if (instance == mk_self || instance == host_instance)
-			continue;
-
+	list_for_each_entry(instance, &mk_self->children, list) {
 		if (instance->state == MK_STATE_ACTIVE ||
 		    instance->state == MK_STATE_LOADED) {
 			has_active_spawn = true;
@@ -774,7 +767,7 @@ static bool mk_host_is_fenced;
  */
 void __noreturn mk_halt_to_pool(void)
 {
-	struct mk_instance *host = READ_ONCE(host_instance);
+	struct mk_instance *host = mk_host();
 
 	if (host)
 		mk_send_message_to(host, MK_MSG_SYSTEM, MK_SYS_HALTED, NULL, 0);
@@ -899,7 +892,7 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
 			return;
 
 		/* Only the kernel that spawned this one may stop it */
-		if (from != host_instance) {
+		if (from != mk_host()) {
 			pr_warn("Shutdown requested by instance %d, which did not spawn this kernel\n",
 				from->id);
 			return;
@@ -921,7 +914,7 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
 		 * A kernel reports its own halt and no other: the ring the
 		 * notice came in on says whose it is, so it carries nothing.
 		 */
-		if (from != host_instance)
+		if (from != mk_host())
 			mk_settle_halted_later(from);
 		break;
 	default:
@@ -1071,9 +1064,9 @@ core_initcall(mk_spawn_panic_init);
  * A fenced host is gone for good, which leaves this kernel the root of
  * the machine: everything that follows from that is done here. This
  * kernel takes ID 0, as a host booted there has it, and the host leaves
- * the instance namespace and host_instance. The record itself is never
- * freed: a reader that loaded host_instance just before may still send
- * to it, which the silent host then never answers.
+ * the instance namespace and the tree. The record itself is never freed:
+ * a reader that loaded it from mk_host() just before may still send to
+ * it, which the silent host then never answers.
  */
 static void mk_promote(struct mk_instance *host)
 {
@@ -1092,7 +1085,6 @@ static void mk_promote(struct mk_instance *host)
 
 	mutex_lock(&mk_instance_mutex);
 	old_id = mk_self->id;
-	list_del_init(&host->list);
 	idr_replace(&mk_instance_idr, mk_self, 0);
 	idr_remove(&mk_instance_idr, old_id);
 	WRITE_ONCE(mk_self->id, 0);
@@ -1101,7 +1093,7 @@ static void mk_promote(struct mk_instance *host)
 	self_kn = mk_self->kn;
 	mk_self->kn = NULL;
 	WRITE_ONCE(mk_host_is_fenced, true);
-	WRITE_ONCE(host_instance, NULL);
+	WRITE_ONCE(mk_self->parent, NULL);
 	mutex_unlock(&mk_instance_mutex);
 
 	mk_instance_remove_dir(host, host_kn);
@@ -1116,7 +1108,7 @@ int mk_instance_force_halt(struct mk_instance *instance)
 	int mk_id = instance->id;
 	int ret;
 
-	if (instance == mk_self || instance == host_instance) {
+	if (!mk_instance_is_child(instance)) {
 		pr_err("Cannot force halt this kernel or its host (id %d)\n",
 		       mk_id);
 		return -EINVAL;

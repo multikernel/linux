@@ -590,7 +590,7 @@ static int mk_hotplug_queue(struct mk_instance *from, u32 operation, u64 seq,
 		return -EINVAL;
 
 	/* Only the kernel that spawned this one says what it runs on */
-	if (from != host_instance)
+	if (from != mk_host())
 		return -EPERM;
 
 	hp = kmalloc_obj(*hp, GFP_ATOMIC);

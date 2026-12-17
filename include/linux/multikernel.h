@@ -367,7 +367,14 @@ struct mk_instance {
 	void *framebuffer;
 
 	struct kernfs_node *kn;
-	struct list_head list;		/* mk_instance_list */
+	/*
+	 * The records of a kernel are a tree three levels deep at most: its
+	 * host, itself, and the children it made. @parent is this kernel's
+	 * record for a child, and the host's record for this kernel's own.
+	 */
+	struct mk_instance *parent;
+	struct list_head children;
+	struct list_head list;		/* in @parent->children */
 	struct kref refcount;
 };
 
@@ -379,10 +386,13 @@ extern struct mk_instance *mk_self;
 
 /*
  * A spawn's record of the kernel that spawned it, NULL in the host. Once
- * fenced, the host is out of the instance namespace, and the record only
- * tracks its parked CPUs.
+ * fenced, the host is out of the tree, and the record only tracks its
+ * parked CPUs.
  */
-extern struct mk_instance *host_instance;
+static inline struct mk_instance *mk_host(void)
+{
+	return mk_self ? READ_ONCE(mk_self->parent) : NULL;
+}
 
 struct mk_instance *mk_instance_get(struct mk_instance *instance);
 bool mk_host_fenced(void);

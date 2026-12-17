@@ -438,11 +438,10 @@ static int mk_dt_pool_members(struct mk_cpu_set *members)
 	 */
 	guard(mutex)(&mk_instance_mutex);
 	ret = mk_cpus_snapshot(&mk_pool, members);
-	list_for_each_entry(instance, &mk_instance_list, list) {
+	list_for_each_entry(instance, &mk_self->children, list) {
 		if (ret)
 			break;
-		if (instance != mk_self)
-			ret = mk_cpus_snapshot(&instance->res, members);
+		ret = mk_cpus_snapshot(&instance->res, members);
 	}
 	return ret;
 }
