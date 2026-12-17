@@ -29,6 +29,8 @@
 #include <linux/multikernel.h>
 #include <linux/of_fdt.h>
 
+#include "internal.h"
+
 static_assert(MK_MANIFEST_SIZE + SZ_64K <= MK_BOOT_DTB_SIZE);
 
 /* What the loader's tree knows and nobody else does */

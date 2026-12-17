@@ -18,6 +18,8 @@
 #include <linux/ktime.h>
 #include <linux/multikernel.h>
 
+#include "internal.h"
+
 struct mk_msg_type_handler {
 	struct list_head list;
 	u32 msg_type;

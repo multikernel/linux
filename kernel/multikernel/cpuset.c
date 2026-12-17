@@ -134,29 +134,3 @@ int mk_cpu_set_copy(struct mk_cpu_set *dst, const struct mk_cpu_set *src)
 	dst->nr = nr;
 	return 0;
 }
-
-/**
- * mk_cpu_set_format() - Format a set as a human-readable ID list
- * @buf: Output buffer
- * @size: Buffer size
- * @set: Set to format
- *
- * Writes "none" for an empty set, a comma-separated list of physical
- * IDs otherwise. Output is truncated to @size. Returns the number of
- * characters written.
- */
-int mk_cpu_set_format(char *buf, size_t size, const struct mk_cpu_set *set)
-{
-	unsigned int i;
-	int len = 0;
-
-	if (mk_cpu_set_empty(set))
-		return scnprintf(buf, size, "none");
-
-	for (i = 0; i < set->nr; i++) {
-		len += scnprintf(buf + len, size - len, "%s%llu",
-				 i ? "," : "", set->ids[i]);
-	}
-
-	return len;
-}

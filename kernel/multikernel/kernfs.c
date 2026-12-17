@@ -43,7 +43,6 @@ static const char * const mk_state_strings[] = {
 	[MK_STATE_READY]   = "ready",
 	[MK_STATE_LOADED]  = "loaded",
 	[MK_STATE_ACTIVE]  = "active",
-	[MK_STATE_FAILED]  = "failed",
 	[MK_STATE_FENCED]  = "fenced",
 };
 

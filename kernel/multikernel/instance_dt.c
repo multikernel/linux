@@ -394,7 +394,7 @@ out:
  *
  * Returns: 0 on success, negative error code on failure
  */
-int __init mk_instance_restore_from_manifest(void)
+static int __init mk_instance_restore_from_manifest(void)
 {
 	if (!mk_manifest_phys())
 		return mk_self_init_host();

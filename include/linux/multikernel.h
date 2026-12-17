@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (C) 2025 Multikernel Technologies, Inc. All rights reserved
+ *
+ * What the rest of the kernel and the architectures see of multikernel.
+ * What only kernel/multikernel/ uses is in its internal.h.
  */
 #ifndef _LINUX_MULTIKERNEL_H
 #define _LINUX_MULTIKERNEL_H
@@ -27,22 +30,30 @@ struct mk_shared_arch {
 };
 #endif
 
-/**
- * Physical CPU identifiers
+struct irq_affinity_desc;
+struct kimage;
+struct mk_instance;
+struct notifier_block;
+struct pci_bus;
+struct pci_dev;
+struct pci_host_bridge;
+
+/*
+ * Physical CPU IDs
  *
- * Instances are described by the physical IDs of their CPUs (APIC ID on
- * x86, MPIDR on arm64, hartid on riscv). Physical IDs are sparse 64-bit
- * values, so they cannot be used as bit positions in NR_CPUS-sized
- * bitmaps; a set is a small array instead. Entries keep insertion order,
- * so the first CPU of a device tree list stays the instance's boot CPU.
+ * CPUs are named across kernels by their physical IDs (APIC ID on x86,
+ * MPIDR on arm64, hartid on riscv). Those are sparse 64-bit values, and
+ * some name CPUs this kernel has no logical number for, so a set is a
+ * small array and not a cpumask. It keeps insertion order: the first CPU
+ * of an instance is its boot CPU.
  */
 typedef u64 mk_phys_cpu_t;
 
 #define MK_PHYS_CPU_INVALID	(~(mk_phys_cpu_t)0)
 
 struct mk_cpu_set {
-	unsigned int nr;	/* Entries in use */
-	unsigned int cap;	/* Allocated capacity */
+	unsigned int nr;
+	unsigned int cap;
 	mk_phys_cpu_t *ids;
 };
 
@@ -55,7 +66,6 @@ bool mk_cpu_set_del(struct mk_cpu_set *set, mk_phys_cpu_t id);
 bool mk_cpu_set_contains(const struct mk_cpu_set *set, mk_phys_cpu_t id);
 int mk_cpu_set_copy(struct mk_cpu_set *dst, const struct mk_cpu_set *src);
 int mk_cpu_set_add_all(struct mk_cpu_set *dst, const struct mk_cpu_set *src);
-int mk_cpu_set_format(char *buf, size_t size, const struct mk_cpu_set *set);
 
 static inline unsigned int mk_cpu_set_count(const struct mk_cpu_set *set)
 {
@@ -78,42 +88,27 @@ static inline mk_phys_cpu_t mk_cpu_set_first(const struct mk_cpu_set *set)
 	     (((id) = (set)->ids[(i)]), true);				\
 	     (i)++)
 
-/**
- * Multikernel IPI interface
+/*
+ * What a kernel shares with one child instance
  */
 
-/* Maximum data size that can be transferred via IPI */
 #define MK_MAX_DATA_SIZE 4096
 
-/* IPI ring buffer size - must be power of 2 for efficient modulo */
+/* A power of 2 */
 #define MK_IPI_RING_SIZE 64
 
-/* Data structure for passing parameters via IPI */
 struct mk_ipi_data {
-	u64 sender_cpu;          /* Physical ID of the CPU that sent this IPI */
-	unsigned int type;      /* User-defined type identifier */
-	size_t data_size;        /* Size of the data */
-	char buffer[MK_MAX_DATA_SIZE]; /* Actual data buffer */
+	u64 sender_cpu;		/* Physical ID */
+	unsigned int type;
+	size_t data_size;
+	char buffer[MK_MAX_DATA_SIZE];
 };
 
-/* IPI ring buffer for queuing messages */
 struct mk_ipi_ring {
-	atomic_t head;                          /* Producer index */
-	atomic_t tail;                          /* Consumer index */
-	struct mk_ipi_data entries[MK_IPI_RING_SIZE]; /* Ring buffer entries */
+	atomic_t head;		/* Producer index */
+	atomic_t tail;		/* Consumer index */
+	struct mk_ipi_data entries[MK_IPI_RING_SIZE];
 };
-
-/* The spawn boot tree's fixed budget, shared by allocator and writer */
-#define MK_MANIFEST_SIZE SZ_256K
-/* Room the manifest leaves for a user-provided host tree */
-#define MK_HOST_TREE_MAX SZ_128K
-/*
- * Room for an instance's boot device tree where a kernel boots from one, a
- * segment of its kimage: the manifest with the architecture's boot nodes
- * on top. The tree is rebuilt in place on every spawn, as the memory grant
- * can have changed since the load.
- */
-#define MK_BOOT_DTB_SIZE SZ_512K
 
 /*
  * Doorbell lines of a link, one direction. A line is a pending bit its
@@ -141,240 +136,38 @@ struct mk_doorbell_dir {
 };
 
 /*
- * Shared with one child instance. Each ring has producers in one kernel
- * only, so a kernel that dies mid-send can wedge nothing but its own link,
- * which is cleared when the child is executed again.
+ * Each ring has producers in one kernel only, so a kernel that dies
+ * mid-send can wedge nothing but its own link, which is cleared when the
+ * child is executed again.
  */
 struct mk_shared_data {
 	struct mk_ipi_ring to_child;
 	struct mk_ipi_ring to_parent;
 	/*
-	 * Force-halt marker, host-owned. Armed before the host NMIs the
-	 * instance's CPUs and cleared with the rest of this struct when
-	 * the instance is re-executed, so it cannot be consumed early the
-	 * way a ring message can, and a repeated force halt still reaches
-	 * CPUs the first one missed.
+	 * Host-owned and cleared only when the instance is re-executed, so
+	 * it cannot be consumed early the way a ring message can, and a
+	 * repeated force halt still reaches CPUs the first one missed.
 	 */
 	u32 force_halt;
 	struct mk_doorbell_dir db_to_child;
 	struct mk_doorbell_dir db_to_parent;
-	/* What the architecture's kernels tell each other, last as its size is theirs */
+	/* Last, as its size is the architecture's */
 	struct mk_shared_arch arch;
 };
 
-struct mk_instance;
+/* The spawn boot tree's fixed budget, shared by allocator and writer */
+#define MK_MANIFEST_SIZE SZ_256K
+/*
+ * Room for an instance's boot device tree where a kernel boots from one, a
+ * segment of its kimage: the manifest with the architecture's boot nodes
+ * on top. The tree is rebuilt in place on every spawn, as the memory grant
+ * can have changed since the load.
+ */
+#define MK_BOOT_DTB_SIZE SZ_512K
 
 /*
- * Each kernel numbers the kernels it talks to its own way, so @from, the
- * kernel whose ring the message came in on, is what an answer goes to,
- * never an ID the sender wrote into the message.
+ * Memory and what a holder has
  */
-typedef void (*mk_ipi_callback_t)(struct mk_ipi_data *data, struct mk_instance *from,
-				  void *ctx);
-
-struct mk_ipi_handler;
-
-struct mk_ipi_handler *multikernel_register_handler(mk_ipi_callback_t callback,
-						    void *ctx,
-						    unsigned int ipi_type);
-void multikernel_unregister_handler(struct mk_ipi_handler *handler);
-
-/* Looking an instance up by ID takes a mutex; with a reference held, use mk_ipi_send() */
-int mk_ipi_send_by_id(int instance_id, void *data, size_t data_size, unsigned long type);
-
-void generic_multikernel_interrupt(void);
-
-/* Drain the message ring where the doorbell interrupt cannot be taken */
-void mk_ipi_poll(struct mk_instance *peer);
-bool mk_ipi_in_drain(void);
-
-struct mk_instance;
-int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
-		unsigned long type);
-
-int mk_ipi_rx_add(struct mk_instance *instance);
-int mk_ipi_request_irq(struct mk_instance *peer);
-void mk_ipi_rx_del(struct mk_instance *instance);
-
-/*
- * Multikernel Messaging System
- */
-
-/**
- * Message type definitions - organized by category
- */
-
-/* Top-level message categories */
-#define MK_MSG_IO           0x1000
-#define MK_MSG_RESOURCE     0x2000
-#define MK_MSG_SYSTEM       0x3000
-#define MK_MSG_USER         0x4000
-#define MK_MSG_NETWORK      0x5000
-#define MK_MSG_PCI          0x6000
-
-/*
- * MK_MSG_IO is the architecture's: how an instance has its host route
- * its interrupts depends on the interrupt controller, so the subtypes
- * and their payloads are defined by the architecture that uses them.
- */
-
-/* Resource management subtypes */
-#define MK_RES_CPU_ADD      (MK_MSG_RESOURCE + 1)
-#define MK_RES_CPU_REMOVE   (MK_MSG_RESOURCE + 2)
-#define MK_RES_MEM_ADD      (MK_MSG_RESOURCE + 3)
-#define MK_RES_MEM_REMOVE   (MK_MSG_RESOURCE + 4)
-#define MK_RES_QUERY        (MK_MSG_RESOURCE + 5)
-#define MK_RES_DEVICE_ADD   (MK_MSG_RESOURCE + 6)
-#define MK_RES_DEVICE_REMOVE (MK_MSG_RESOURCE + 7)
-
-/* System management subtypes */
-#define MK_SYS_SHUTDOWN     (MK_MSG_SYSTEM + 2)
-#define MK_SYS_HALTED       (MK_MSG_SYSTEM + 4)  /* My CPUs are about to park */
-
-/* Network/vsock subtypes */
-#define MK_NET_VSOCK_PKT    (MK_MSG_NETWORK + 1)  /* vsock packet */
-#define MK_NET_DATA_READY   (MK_MSG_NETWORK + 2)  /* Data available notification */
-
-/* PCI config space of a lent function, served by the kernel that lent it */
-#define MK_PCI_CFG_READ     (MK_MSG_PCI + 1)
-#define MK_PCI_CFG_WRITE    (MK_MSG_PCI + 2)
-
-/* The message answers the request whose @seq it carries */
-#define MK_MSG_REPLY        BIT(0)
-
-/**
- * Core message structure
- */
-struct mk_message {
-	u32 msg_type;           /* Message type identifier */
-	u32 msg_subtype;        /* Subtype for specific operations */
-	u64 seq;                /* Of a request, echoed by its reply; 0 if none is awaited */
-	u32 payload_len;        /* Length of payload data */
-	u32 flags;              /* MK_MSG_* */
-	u8 payload[];           /* Variable payload (up to remaining IPI buffer) */
-};
-
-/**
- * Payload structures for specific message types
- */
-
-/* CPU resource operations */
-struct mk_cpu_resource_payload {
-	u64 cpu_id;             /* Physical CPU ID */
-	u32 numa_node;          /* NUMA node (optional) */
-	u32 flags;              /* Reserved */
-};
-
-/* Memory resource operations */
-struct mk_mem_resource_payload {
-	u64 start_pfn;          /* Starting page frame number */
-	u64 nr_pages;           /* Number of pages */
-	u32 numa_node;          /* NUMA node */
-	u32 mem_type;           /* MK_MEM_* */
-};
-
-/* Memory types: onlined for the kernel's own use, or as movable without it */
-#define MK_MEM_NORMAL           0x01
-
-/*
- * A PCI bus as a root bus of another kernel: its windows as the cells of
- * a devicetree "ranges" property, the base of its 1MB ECAM window, and
- * whether its DMA is coherent.
- */
-#define MK_PCI_BUS_MAX_WINDOWS	16
-#define MK_PCI_BUS_COHERENT	BIT(0)
-struct mk_pci_bus_desc {
-	u64 ecam;               /* 0 if none */
-	u32 flags;              /* MK_PCI_BUS_* */
-	u32 nr_ranges;          /* Cells used in ranges */
-	__be32 ranges[MK_PCI_BUS_MAX_WINDOWS * 7];
-};
-
-#define MK_PCI_LABEL_LEN 32
-
-/* PCI device resource operations */
-struct mk_device_resource_payload {
-	u16 domain;             /* PCI domain */
-	u8 bus;                 /* PCI bus */
-	u8 devfn;               /* PCI device and function (combined) */
-	u32 flags;              /* Device flags */
-	char driver_override[64]; /* Target driver name for binding */
-	/* Device add to a running instance, which may lack the function and its bus */
-	u16 vendor;
-	u16 device;
-	struct mk_pci_bus_desc bus_desc;
-	char label[MK_PCI_LABEL_LEN];	/* Its name where it was pooled, "" if none */
-};
-
-/* Device flags */
-#define MK_DEVICE_BIND_VFIO     0x01  /* Bind to VFIO driver */
-#define MK_DEVICE_BIND_STUB     0x02  /* Bind to pci-stub driver */
-
-/* PCI config space access, request and answer */
-struct mk_pci_cfg_payload {
-	u16 domain;
-	u8 bus;
-	u8 devfn;
-	u16 where;              /* Offset in config space */
-	u8 size;                /* 1, 2 or 4 bytes */
-	u32 val;                /* Value written, or read in the answer */
-	int result;             /* Answer: PCIBIOS_* */
-};
-
-/* Shutdown request payload */
-struct mk_shutdown_payload {
-	u32 flags;
-};
-
-#define MK_SHUTDOWN_GRACEFUL  0x01
-
-/**
- * Message handler callback type
- *
- * A non-zero @seq is a request: its sender waits for mk_reply() to @from
- * with that @seq. Replies themselves never reach a handler.
- */
-typedef void (*mk_msg_handler_t)(struct mk_instance *from, u32 msg_type, u32 subtype,
-				 u64 seq, void *payload, u32 payload_len, void *ctx);
-
-/* Looking an instance up by ID may sleep; with a reference held, use _to() */
-struct mk_instance;
-int mk_send_message(int instance_id, u32 msg_type, u32 subtype,
-		    void *payload, u32 payload_len);
-int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
-		       void *payload, u32 payload_len);
-
-/*
- * A request and its reply. The reply is matched to the request by the
- * instance it comes from and the sequence number the request went out
- * with, never by anything in a payload: a kernel can only answer what it
- * was asked itself. mk_request() sleeps until the reply is in, and
- * mk_request_poll() polls the ring for it, so it works with interrupts off.
- */
-int mk_request(struct mk_instance *to, u32 msg_type, u32 subtype,
-	       void *payload, u32 payload_len, void *reply, u32 reply_len,
-	       unsigned int timeout_ms);
-int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
-		    void *payload, u32 payload_len, void *reply, u32 reply_len);
-int mk_reply(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
-	     void *payload, u32 payload_len);
-
-int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx);
-void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler);
-
-/* CPU resource management - these wait for operation to complete */
-int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags);
-int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id);
-
-/* Memory resource management */
-int mk_send_mem_add(int instance_id, u64 start_pfn, u64 nr_pages,
-		    u32 numa_node, u32 mem_type);
-int mk_send_mem_remove(int instance_id, u64 start_pfn, u64 nr_pages);
-
-/* PCI device resource management */
-int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
-		       const char *driver_override, u32 flags);
-int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn);
 
 /**
  * struct mk_range - physically contiguous memory with an allocator over it
@@ -399,7 +192,7 @@ struct mk_range {
  *	   where its resource is the parent of every region carved out of it
  * @node: NUMA node the chunk was taken from
  * @movable: taken from ZONE_MOVABLE, and onlined there when it is returned
- * @claimed: was never this kernel's RAM, see mk_pool_mem_claim()
+ * @claimed: was never this kernel's RAM
  */
 struct mk_chunk {
 	struct mk_range range;
@@ -407,6 +200,11 @@ struct mk_chunk {
 	bool movable;
 	bool claimed;
 };
+
+struct mk_chunk *mk_chunk_take(size_t size, int node, const char *name);
+void mk_chunk_return(struct mk_chunk *chunk);
+int mk_chunk_map(phys_addr_t start, size_t size);
+void mk_chunk_unmap(phys_addr_t start, size_t size);
 
 /**
  * struct mk_resources - what one holder has
@@ -430,178 +228,54 @@ struct mk_resources {
 
 extern struct mutex mk_resources_lock;
 
-/**
- * struct mk_mem_request - memory asked for, where a holder has ranges
- * @base: the range to claim when @claim, else unused
- * @size: bytes
- * @node: NUMA node to take it from, NUMA_NO_NODE for any
- * @claim: the memory is at @base and no kernel runs on it
- */
-struct mk_mem_request {
-	u64 base;
-	u64 size;
-	int node;
-	bool claim;
-};
-
 /*
- * The park world's one lock: every CPU start and park confirmation.
- * Spawn, hotplug repark and parked-confirmation run from different
- * syscall paths with no common lock, and who counts as started must not
- * change under any of them. This kernel's, not the pool's: a backup
- * confirms its host's CPUs parked before it has a pool.
+ * Every CPU start and park confirmation. Spawn, hotplug repark and
+ * parked-confirmation run from different syscall paths with no common
+ * lock, and who counts as started must not change under any of them.
+ * This kernel's, not the pool's: a backup confirms its host's CPUs parked
+ * before it has a pool.
  */
 extern struct mutex mk_park_lock;
 
-struct mk_chunk *mk_chunk_take(size_t size, int node, const char *name);
-struct mk_chunk *mk_chunk_claim(phys_addr_t start, size_t size, int node,
-				const char *name);
-void mk_chunk_return(struct mk_chunk *chunk);
-void mk_chunk_drop(struct mk_chunk *chunk);
-int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base);
-int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
-int mk_pool_mem_shrink(phys_addr_t start, size_t size);
-int mk_pool_mem_undo(void);
-int mk_chunk_map(phys_addr_t start, size_t size);
-void mk_chunk_unmap(phys_addr_t start, size_t size);
-phys_addr_t mk_pool_mem_zalloc(size_t size);
-void mk_pool_mem_zfree(phys_addr_t phys, size_t size);
-phys_addr_t mk_pool_mem_alloc(size_t size, int node);
-void mk_pool_mem_free(phys_addr_t addr, size_t size);
-struct resource *mk_pool_chunk_resource(phys_addr_t addr);
-int mk_pool_walk_chunks(int (*fn)(struct mk_chunk *, void *), void *data);
-
-
-/**
- * Multikernel Instance States
- */
-enum mk_instance_state {
-	MK_STATE_EMPTY = 0,     /* Instance directory exists but no DTB */
-	MK_STATE_READY,         /* DTB loaded, resources reserved */
-	MK_STATE_LOADED,        /* Kernel loaded, ready to start */
-	MK_STATE_ACTIVE,        /* Kernel running */
-	MK_STATE_FAILED,        /* Error occurred */
-	MK_STATE_FENCED,        /* The host, its CPUs parked by this kernel */
-};
-
-/**
- * The self instance: the record describing this running kernel.
- * In the host kernel its id is 0; in a spawn kernel it is the
- * spawned instance's id (1, 2, etc.) until it fences its host and
- * takes 0.
- */
-extern struct mk_instance *mk_self;
-
-/**
- * The host instance: this spawn's record of the kernel that spawned
- * it, or NULL in the host itself. "Is this the host" is a pointer
- * test against it. Once fenced, the host is out of the instance
- * namespace, and the record only tracks its parked CPUs.
- */
-extern struct mk_instance *host_instance;
-
-/**
- * PCI device specification
- *
- * Represents a single PCI device that should be accessible to an instance.
- * Format: vendor:device@domain:bus:slot.func
- */
 /*
- * A PCI host bridge as the instance device tree describes it: the
- * kernel that spawned this one knows the platform topology exactly and
- * writes down each root bus an assigned device sits under, so a spawn
- * kernel creates its root buses instead of probing for them. Window
- * flags use the devicetree PCI encoding: bits 25:24 are the space
- * (1 IO, 2 MEM32, 3 MEM64) and bit 30 marks prefetchable.
+ * Instances
  */
-struct mk_pci_device {
-	char label[MK_PCI_LABEL_LEN];	/* Name it had where it was pooled, "" if none */
-	u16 vendor;        /* PCI vendor ID */
-	u16 device;        /* PCI device ID */
-	u16 domain;        /* PCI domain number */
-	u8 bus;            /* PCI bus number */
-	u8 slot;           /* PCI slot number */
-	u8 func;           /* PCI function number */
-	struct list_head list;  /* Link to device list */
-};
 
-/**
- * Platform device specification
- *
- * Represents a single platform/ACPI device that should be accessible to an instance.
- * Platform devices are identified by ACPI HID (Hardware ID) or device name.
- *
- * Examples:
- *   - i8042 keyboard controller: hid="PNP0303" or name="i8042"
- *   - Serial port: hid="PNP0501"
- *   - RTC: hid="PNP0B00"
- */
-#define MK_PLATFORM_DEVICE_ID_LEN 16
-#define MK_PLATFORM_DEVICE_NAME_LEN 32
-struct mk_platform_device {
-	char hid[MK_PLATFORM_DEVICE_ID_LEN];      /* ACPI Hardware ID (e.g., "PNP0303") */
-	char name[MK_PLATFORM_DEVICE_NAME_LEN];   /* Platform device name (e.g., "i8042") */
-	struct list_head list;                     /* Link to device list */
+enum mk_instance_state {
+	MK_STATE_EMPTY = 0,	/* Created, no resources yet */
+	MK_STATE_READY,		/* Resources reserved */
+	MK_STATE_LOADED,	/* Kernel loaded */
+	MK_STATE_ACTIVE,	/* Kernel running */
+	MK_STATE_FENCED,	/* The host, its CPUs parked by this kernel */
 };
 
 #define MK_VIRTIO_DEV_NAME_LEN 16
 
-/* A virtio device the host serves to an instance over shared memory */
-struct mk_virtio_dev {
-	u32 device_id;
-	u32 num_queues;
-	u32 queue_size;
-	u32 db_block;
-	char name[MK_VIRTIO_DEV_NAME_LEN];
-	struct list_head list;
-};
-
-/**
- * Complete multikernel device tree configuration
- *
- * This structure handles memory size requirements and CPU assignment
- * parsed from device tree blobs.
- */
-struct mk_dt_config {
-	/* The CPUs and devices asked for; memory is asked for by size */
-	struct mk_resources res;
-	struct mk_mem_request mem;
-
-	struct list_head virtio_devices;     /* List of struct mk_virtio_dev */
-	int virtio_device_count;
-};
-
-/**
- * Multikernel Instance Structure
- *
- * Each instance represents a potential or active multikernel with
- * its own resource allocation and state management.
- */
 struct mk_instance {
-	int id;                         /* Kernel-assigned instance ID */
-	char *name;                     /* User-provided instance name */
-	enum mk_instance_state state;   /* Current state */
+	int id;
+	char *name;
+	enum mk_instance_state state;
 
 	/* What it holds; its memory is the regions it was given */
 	struct mk_resources res;
-	unsigned int next_region;          /* Number the next region is named by */
+	unsigned int next_region;	/* Number the next region is named by */
 
-	struct list_head virtio_devices;     /* struct mk_virtio_dev, served by the host */
+	struct list_head virtio_devices;	/* struct mk_virtio_dev, served by the host */
 	int virtio_device_count;
-	void *virtio_table;                  /* struct mk_virtio_table in the control block */
-	struct mk_virtio_host *virtio_host;  /* device model state, host side */
+	void *virtio_table;			/* struct mk_virtio_table in the control block */
+	struct mk_virtio_host *virtio_host;	/* device model state, host side */
 
 	/*
-	 * IPI communication buffer. ipi_data is set only while the ring can
-	 * be addressed: always for this kernel's own records, and on the host
-	 * while an image is loaded for the instance. A child has a ring,
-	 * allocated as it is created, only if its chosen node asked for one.
+	 * @ipi_data is set only while the ring can be addressed: always for
+	 * this kernel's own records, and on the host while an image is
+	 * loaded for the instance. A child has a ring, allocated as it is
+	 * created, only if its chosen node asked for one.
 	 */
-	struct mk_shared_data *ipi_data; /* IPI shared memory buffer (virtual address) */
-	phys_addr_t ipi_phys;           /* IPI buffer physical address */
-	u32 ipi_pages;                  /* IPI buffer size in pages */
-	bool ipi_rx;                    /* Its ring is drained: set while it runs */
-	unsigned int ipi_irq;           /* The message line of the link to it */
+	struct mk_shared_data *ipi_data;
+	phys_addr_t ipi_phys;
+	u32 ipi_pages;
+	bool ipi_rx;			/* Its ring is drained: set while it runs */
+	unsigned int ipi_irq;		/* The message line of the link to it */
 	struct mk_doorbell_rx *doorbell; /* Lines this kernel takes from the instance */
 	/*
 	 * Host side only: the page the instance's boot tree is written to at
@@ -612,7 +286,6 @@ struct mk_instance {
 	/* It halted or left a request unanswered: nothing more is sent to it */
 	bool silent;
 
-	/* Kexec integration */
 	/*
 	 * Serializes load, unload and start of this instance, and so
 	 * protects @kimage and @cmdline. Not the kexec lock: that one is for
@@ -620,16 +293,16 @@ struct mk_instance {
 	 * waiting, which would let no two instances be set up at once.
 	 */
 	struct mutex image_lock;
-	struct kimage *kimage;          /* Associated kimage object */
+	struct kimage *kimage;
 	/*
 	 * The command line its current or last run was started with, when
 	 * the start brought one to replace the image's. NULL when the run
 	 * booted with the image's own.
 	 */
 	char *cmdline;
-	unsigned long cmdline_len;  /* With the terminating NUL */
+	unsigned long cmdline_len;	/* With the terminating NUL */
 
-	/* Arch spawn state, reused across re-spawns, freed on pool destroy */
+	/* Reused across re-spawns, see mk_arch_release_instance() */
 	struct mk_instance_arch arch;
 
 	/*
@@ -644,185 +317,52 @@ struct mk_instance {
 	/*
 	 * CPUs handed to this instance's kernel and not yet seen parked
 	 * again. They must be confirmed parked before the image is rewritten
-	 * and they pin the pool until they are. Membership is per CPU
-	 * because it changes one CPU at a time: hotplug moves CPUs in and out
-	 * while the instance runs, and a stopped instance can gain CPUs that
-	 * still sit in the host pool.
+	 * and they pin the pool until they are. Not @res.cpus: hotplug moves
+	 * CPUs in and out while the instance runs, and a stopped instance
+	 * can gain CPUs that still sit in the pool.
 	 */
 	struct mk_cpu_set *cpus_started;
 
 	/*
-	 * The host tree user space handed over in the instance-create
-	 * overlay's chosen node: the machine's CPUs, RAM and PCI devices as
-	 * the loader sees them, kept as a small device tree whose root is
-	 * the multikernel,host-tree node. Emitted under the spawn's boot
-	 * /chosen; the spawn enumerates its possible CPUs from its cpus
-	 * property, and a backup's user space reads the rest after fencing
-	 * the host. NULL when not given.
+	 * The host tree user space handed over at creation: the machine's
+	 * CPUs, RAM and PCI devices as the loader sees them, a small device
+	 * tree whose root is the multikernel,host-tree node. The spawn
+	 * enumerates its possible CPUs from it, and a backup's user space
+	 * reads the rest after fencing the host. NULL when not given.
 	 */
 	void *host_tree;
 	size_t host_tree_len;
 	bool dumps_host;		/* its host tree carries a vmcore node */
 	bool may_fence;			/* its run was started to fence this kernel */
-	/* A simple-framebuffer node from that chosen node, or NULL */
+	/* A simple-framebuffer node given at creation, or NULL */
 	void *framebuffer;
 
-	/* Sysfs representation */
-	struct kernfs_node *kn;            /* Kernfs node for this instance */
-
-	/* List management */
-	struct list_head list;          /* Link to global instance list */
-
-	/* Reference counting */
-	struct kref refcount;           /* Reference count for cleanup */
+	struct kernfs_node *kn;
+	struct list_head list;		/* mk_instance_list */
+	struct kref refcount;
 };
 
-/**
- * Device Tree Parsing Functions
+/*
+ * The record of this running kernel. Its id is 0 in the host, and in a
+ * spawn the id its host gave it, until it fences its host and takes 0.
  */
-
-int mk_dt_parse(const void *fdt, struct mk_dt_config *config);
-
-/**
- * mk_dt_config_init() - Initialize a device tree configuration
- * @config: Configuration structure to initialize
- *
- * Initializes all fields to safe defaults.
- */
-void mk_dt_config_init(struct mk_dt_config *config);
-
-/**
- * mk_dt_config_free() - Free device tree configuration resources
- * @config: Configuration to free
- *
- * Frees any dynamically allocated resources in the configuration.
- */
-void mk_dt_config_free(struct mk_dt_config *config);
-
-/**
- * Sysfs Interface Functions
- */
-
-/**
- * mk_kernfs_init() - Initialize multikernel kernfs interface
- *
- * Creates /sys/kernel/multikernel/ directory and sets up
- * the kernfs infrastructure for multikernel instances.
- *
- * Returns 0 on success, negative error code on failure.
- */
-int mk_kernfs_init(void);
-
-/**
- * mk_instance_find_by_name() - Find an existing instance by name
- * @name: Instance name to find
- *
- * Returns pointer to mk_instance if found, NULL otherwise.
- * Caller must hold appropriate locks.
- */
-struct mk_instance *mk_instance_find_by_name(const char *name);
-
-/**
- * mk_instance_get() - Increment reference count
- * @instance: Instance to reference
- *
- * Returns the instance pointer for convenience.
- */
-struct mk_instance *mk_instance_get(struct mk_instance *instance);
-int mk_instance_alloc_manifest(struct mk_instance *instance);
-
-/**
- * mk_halt_to_pool() - Halt this spawn kernel, returning its CPUs to the pool
- *
- * Notifies the host and parks every CPU in the pool wait loop, keeping
- * the instance re-spawnable. Never returns.
- */
-void __noreturn mk_halt_to_pool(void);
-
-/**
- * mk_instance_reserve_resources() - Reserve CPU and memory resources for instance
- * @instance: Instance to reserve resources for
- * @config: Device tree configuration with memory size and CPU assignment
- *
- * Allocates the specified memory size from the multikernel pool, creates
- * memory regions, and copies CPU assignment.
- *
- * Returns 0 on success, negative error code on failure.
- */
-int mk_instance_reserve_resources(struct mk_instance *instance,
-				  const struct mk_dt_config *config);
-
-/**
- * mk_instance_free_memory() - Free all reserved memory regions
- * @instance: Instance to free memory for
- *
- * Returns all reserved memory regions back to the multikernel pool
- * and removes them from the resource hierarchy.
- */
-void mk_instance_free_memory(struct mk_instance *instance);
-
-
-int mk_instance_alloc_memory(struct mk_instance *instance, size_t size, int node);
-void mk_instance_free_regions(struct mk_instance *instance);
-phys_addr_t mk_instance_pool_alloc(struct mk_instance *instance, size_t size,
-				   size_t align, phys_addr_t min,
-				   phys_addr_t max);
-void mk_instance_pool_free(struct mk_instance *instance, phys_addr_t phys,
-			   size_t size);
-int mk_instance_add_memory_region(struct mk_instance *instance,
-				  phys_addr_t phys_addr, size_t size);
-int mk_instance_remove_memory_region(struct mk_instance *instance,
-				     phys_addr_t phys_addr, size_t size);
-int mk_instance_begin_memory_removal(struct mk_instance *instance,
-				     phys_addr_t phys_addr, size_t size);
-void mk_instance_abort_memory_removal(struct mk_instance *instance,
-				      phys_addr_t phys_addr, size_t size);
-void mk_instance_finish_memory_removal(struct mk_instance *instance,
-				       phys_addr_t phys_addr, size_t size);
-
-void *mk_instance_mem_alloc(struct mk_instance *instance, size_t size, size_t align);
-void mk_instance_mem_free(struct mk_instance *instance, void *virt_addr, size_t size);
-
-/**
- * String conversion helpers
- */
-const char *mk_state_to_string(enum mk_instance_state state);
-
-/**
- * Kexec Integration Functions
- *
- * These functions bridge the gap between the sysfs instance management
- * and the kexec multikernel system.
- */
-
-struct kimage;
-int mk_instance_start(struct mk_instance *instance, struct kimage *image);
+extern struct mk_instance *mk_self;
 
 /*
- * The declarations below are referenced from always-built code (kexec,
- * PCI and platform device probing, SMP setup), so they carry stubs for
- * the CONFIG_MULTIKERNEL=n build.
+ * A spawn's record of the kernel that spawned it, NULL in the host. Once
+ * fenced, the host is out of the instance namespace, and the record only
+ * tracks its parked CPUs.
  */
-struct kimage;
-struct notifier_block;
-struct pci_bus;
-struct pci_dev;
+extern struct mk_instance *host_instance;
 
-#ifdef CONFIG_MULTIKERNEL
-bool multikernel_allow_emergency_restart(void);
-bool mk_instance_alive(struct mk_instance *instance);
-int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms);
-int mk_instance_force_halt(struct mk_instance *instance);
-int mk_fence_host(struct mk_instance *host);
+struct mk_instance *mk_instance_get(struct mk_instance *instance);
+bool mk_host_fenced(void);
+
+/* Park every CPU of this spawn where its host can start them again */
+void __noreturn mk_halt_to_pool(void);
+
 bool mk_has_pending_shutdown(void);
 bool mk_force_halt_armed(void);
-bool mk_crash_notes_wanted(void);
-
-/* Instance lookup and reference counting */
-struct mk_instance *mk_instance_find(int mk_id);
-void mk_instance_put(struct mk_instance *instance);
-void mk_instance_set_state(struct mk_instance *instance,
-			   enum mk_instance_state state);
 
 /*
  * Stop notifiers run in process context once an instance is no longer
@@ -831,11 +371,114 @@ void mk_instance_set_state(struct mk_instance *instance,
 int mk_register_stop_notifier(struct notifier_block *nb);
 int mk_unregister_stop_notifier(struct notifier_block *nb);
 
-/* The PCI root buses of a spawn kernel's tree */
-#define MK_PCI_HOST_BRIDGE	"multikernel,pci-host-bridge"
+void *mk_instance_ctrl_alloc(struct mk_instance *instance, size_t size,
+			     size_t align);
+
+/* For kexec */
+int mk_instance_alloc_manifest(struct mk_instance *instance);
+int mk_manifest_finalize(struct kimage *image);
+int mk_instance_start(struct mk_instance *instance, struct kimage *image);
+bool mk_instance_alive(struct mk_instance *instance);
+int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms);
+int mk_instance_force_halt(struct mk_instance *instance);
+int mk_fence_host(struct mk_instance *host);
+
+/*
+ * IPI ring: raw data to a peer
+ *
+ * Each kernel numbers the kernels it talks to its own way, so @from, the
+ * kernel whose ring the message came in on, is what an answer goes to,
+ * never an ID the sender wrote into the message.
+ */
+typedef void (*mk_ipi_callback_t)(struct mk_ipi_data *data, struct mk_instance *from,
+				  void *ctx);
+
+struct mk_ipi_handler;
+
+struct mk_ipi_handler *multikernel_register_handler(mk_ipi_callback_t callback,
+						    void *ctx,
+						    unsigned int ipi_type);
+void multikernel_unregister_handler(struct mk_ipi_handler *handler);
+
+/* Looking an instance up by ID takes a mutex; with a reference held, use mk_ipi_send() */
+int mk_ipi_send_by_id(int instance_id, void *data, size_t data_size, unsigned long type);
+int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
+		unsigned long type);
+
+void generic_multikernel_interrupt(void);
+
+/*
+ * Doorbell lines of the link to @peer: mk_doorbell_ring() raises one of
+ * its lines, mk_doorbell_irq() gives the interrupt of one it raises here.
+ */
+void mk_doorbell_ring(struct mk_instance *peer, unsigned int line);
+unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
+			     const struct irq_affinity_desc *affinity);
+
+/*
+ * Messages: typed, on top of the IPI ring
+ */
+
+#define MK_MSG_IO           0x1000
+#define MK_MSG_RESOURCE     0x2000
+#define MK_MSG_SYSTEM       0x3000
+#define MK_MSG_NETWORK      0x5000
+#define MK_MSG_PCI          0x6000
+
+/*
+ * MK_MSG_IO is the architecture's: how an instance has its host route
+ * its interrupts depends on the interrupt controller, so the subtypes
+ * and their payloads are defined by the architecture that uses them.
+ */
+
+#define MK_NET_VSOCK_PKT    (MK_MSG_NETWORK + 1)
+
+/* The message answers the request whose @seq it carries */
+#define MK_MSG_REPLY        BIT(0)
+
+struct mk_message {
+	u32 msg_type;
+	u32 msg_subtype;
+	u64 seq;		/* Of a request, echoed by its reply; 0 if none is awaited */
+	u32 payload_len;
+	u32 flags;		/* MK_MSG_* */
+	u8 payload[];
+};
+
+/*
+ * A non-zero @seq is a request: its sender waits for mk_reply() to @from
+ * with that @seq. Replies themselves never reach a handler.
+ */
+typedef void (*mk_msg_handler_t)(struct mk_instance *from, u32 msg_type, u32 subtype,
+				 u64 seq, void *payload, u32 payload_len, void *ctx);
+
+int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx);
+void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler);
+
+/* Looking an instance up by ID may sleep */
+int mk_send_message(int instance_id, u32 msg_type, u32 subtype,
+		    void *payload, u32 payload_len);
+
+/*
+ * A request and its reply. The reply is matched to the request by the
+ * instance it comes from and the sequence number the request went out
+ * with, never by anything in a payload: a kernel can only answer what it
+ * was asked itself. mk_request() sleeps until the reply is in, and
+ * mk_request_poll() polls the ring for it, so it works with interrupts off.
+ */
+int mk_request(struct mk_instance *to, u32 msg_type, u32 subtype,
+	       void *payload, u32 payload_len, void *reply, u32 reply_len,
+	       unsigned int timeout_ms);
+int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
+		    void *payload, u32 payload_len, void *reply, u32 reply_len);
+int mk_reply(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
+	     void *payload, u32 payload_len);
+
+/*
+ * PCI
+ */
 
 /* The ECAM windows of this kernel's buses, for a spawn's tree */
-struct resource;
 u64 mk_pci_ecam_window(const struct resource *res, u64 first,
 		       unsigned int busnr);
 
@@ -845,11 +488,6 @@ int mk_pcifront_init(void);
 int mk_pcifront_config(unsigned int domain, unsigned int bus,
 		       unsigned int devfn, int where, int size, u32 *val,
 		       bool write);
-void mk_pcifront_host_fenced(void);
-int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn, u16 vendor,
-			     u16 device, const char *label,
-			     const struct mk_pci_bus_desc *desc);
-int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn);
 #else
 static inline int mk_pcifront_init(void)
 {
@@ -861,23 +499,7 @@ static inline int mk_pcifront_config(unsigned int domain, unsigned int bus,
 {
 	return -ENODEV;
 }
-static inline int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn,
-					   u16 vendor, u16 device,
-					   const char *label,
-					   const struct mk_pci_bus_desc *desc)
-{
-	return -ENODEV;
-}
-static inline int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn)
-{
-	return -ENODEV;
-}
-static inline void mk_pcifront_host_fenced(void)
-{
-}
 #endif
-
-bool mk_host_fenced(void);
 
 /*
  * PCI functions this kernel let go of, held for instances. A lease gives
@@ -891,26 +513,80 @@ struct mk_lease *mk_lease_lock(struct mk_instance *instance,
 void mk_lease_unlock(struct mk_lease *lease);
 int mk_lease_allow_msi(struct mk_lease *lease, phys_addr_t doorbell);
 
-/* Kimage-based access to the instance memory pool */
+/*
+ * Host-side virtio device model. A backend module serves one virtio
+ * device id for every instance entry that names it. bind runs when the
+ * entry exists, start when the driver reached DRIVER_OK with its queues
+ * enabled, stop on reset, exec, or teardown, kick from hardirq for a
+ * queue the driver rang, config_written after the driver changed config
+ * space and before it reads it again. The device model writes @features
+ * into the entry before bind; bind fills the config space.
+ */
+struct mk_virtio_hdev;
+
+struct mk_virtio_backend {
+	u32 device_id;
+	const char *name;
+	u64 features;
+	int (*bind)(struct mk_virtio_hdev *hdev);
+	void (*unbind)(struct mk_virtio_hdev *hdev);
+	int (*start)(struct mk_virtio_hdev *hdev);
+	void (*stop_prepare)(struct mk_virtio_hdev *hdev);
+	void (*stop)(struct mk_virtio_hdev *hdev);
+	void (*kick)(struct mk_virtio_hdev *hdev, unsigned int queue);
+	void (*config_written)(struct mk_virtio_hdev *hdev);
+	struct list_head list;
+};
+
+struct mk_virtio_hdev {
+	struct mk_instance *instance;
+	struct mk_virtio_entry *entry;
+	unsigned int index;
+	unsigned int line;	/* first doorbell line of the device's block */
+	unsigned int num_queues;
+	char name[MK_VIRTIO_DEV_NAME_LEN];
+	const struct mk_virtio_backend *backend;
+	void *priv;
+	bool started;
+};
+
+int mk_virtio_register_backend(struct mk_virtio_backend *backend);
+void mk_virtio_unregister_backend(struct mk_virtio_backend *backend);
+void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue);
+void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev);
+
+/*
+ * Called from code that is built without CONFIG_MULTIKERNEL too
+ */
+#ifdef CONFIG_MULTIKERNEL
+bool multikernel_allow_emergency_restart(void);
+bool mk_crash_notes_wanted(void);
+
+struct mk_instance *mk_instance_find(int mk_id);
+void mk_instance_put(struct mk_instance *instance);
+void mk_instance_set_state(struct mk_instance *instance,
+			   enum mk_instance_state state);
+
+/* From the memory of the instance a kimage is loaded for */
 void *mk_kimage_alloc(struct kimage *image, size_t size, size_t align,
 		      phys_addr_t min, phys_addr_t max);
 void mk_kimage_free(struct kimage *image, void *virt_addr, size_t size);
 
-/* Device probe filtering against the instance's allowlist */
+/*
+ * Whether this kernel may touch a device at all. A spawn must not even
+ * read the config space of a PCI function that is not its own.
+ */
 bool mk_pci_should_probe(struct pci_bus *bus, int devfn);
 bool mk_platform_device_allowed(const char *name, const char *hid);
-
-/* Early CPU registration from the manifest (spawn kernels) */
-void mk_register_cpus_from_manifest(void);
-
-/* Accept the manifest handed over at boot (spawn kernels) */
-void mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len);
 
 /* True in a kernel another kernel spawned, i.e. one that booted with a manifest */
 bool mk_spawned(void);
 
-/* Build the manifest for a spawn (host, kexec path) */
-int mk_manifest_finalize(struct kimage *image);
+/* Accept the manifest handed over at boot */
+void mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len);
+
+/* Before topology_init_possible_cpus() */
+void mk_register_cpus_from_manifest(void);
 
 /* Memory a device keeps using after this kernel is gone; no spawn may reuse it */
 int mk_preserve_range(phys_addr_t base, u64 size);
@@ -953,6 +629,16 @@ static inline bool mk_platform_device_allowed(const char *name, const char *hid)
 {
 	return true;
 }
+static inline bool mk_spawned(void)
+{
+	return false;
+}
+static inline void mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len)
+{
+}
+static inline void mk_register_cpus_from_manifest(void)
+{
+}
 static inline int mk_preserve_range(phys_addr_t base, u64 size)
 {
 	return 0;
@@ -961,161 +647,9 @@ static inline bool mk_range_preserved(phys_addr_t base, u64 size)
 {
 	return false;
 }
-static inline void mk_register_cpus_from_manifest(void)
-{
-}
-static inline void mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len)
-{
-}
-static inline bool mk_spawned(void)
-{
-	return false;
-}
 #endif
 
-/**
- * Version and Compatibility
- */
-#define MK_FDT_COMPATIBLE "multikernel-v1"
-
-/**
- * Property Names
- */
-#define MK_DT_RESOURCE_MEMORY   "memory-bytes"
-#define MK_DT_RESOURCE_CPUS     "cpus"
-#define MK_DT_RESOURCE_DEVICES  "devices"
-#define MK_DT_RESOURCE_NUMA     "numa-nodes"
-#define MK_DT_IPI_BUFFER        "multikernel,ipi-buffer"
-/* What the host allows a run, in the /chosen it boots with: MK_BOOT_* */
-#define MK_DT_FLAGS             "multikernel,flags"
-#define MK_BOOT_MAY_FENCE       BIT(0)	/* KEXEC_MK_START_MAY_FENCE */
-
-/**
- * Manifest Integration Functions
- *
- * These functions build the instance device tree into the manifest on
- * the host side, and restore an instance from it on the spawn side.
- */
-
-
-
-/**
- * mk_instance_restore_from_manifest() - Restore this instance from the manifest
- *
- * Called during multikernel initialization to restore DTBs that were
- * placed in the manifest by the host kernel.
- *
- * Returns: 0 on success, negative error code on failure
- */
-int __init mk_instance_restore_from_manifest(void);
-
 /*
- * mk_register_cpus_from_manifest() registers CPUs from the manifest during SMP
- * configuration, before topology_init_possible_cpus(); it is declared
- * above with the CONFIG_MULTIKERNEL stubs.
- */
-
-/**
- * PCI Device Enforcement Functions
- */
-
-/**
- * mk_pci_should_probe() - Check if PCI probing should occur at a location
- * @bus: PCI bus
- * @devfn: PCI device/function number
- *
- * Called BEFORE any PCI config space reads to determine if probing
- * should proceed. This prevents config space accesses to devices
- * that are not in the whitelist, avoiding hardware conflicts on bare metal.
- *
- * Returns: true if probing should proceed, false to skip entirely
- *
- * Declared above with the CONFIG_MULTIKERNEL stubs.
- */
-
-/**
- * mk_platform_device_allowed() - Check if a platform device is allowed by DTB allowlist
- * @name: Platform device name (e.g., "i8042", "serial8250")
- * @hid: ACPI Hardware ID if available (e.g., "PNP0303"), can be NULL
- *
- * Checks if the specified platform device is allowed according to the DTB
- * configuration in the self instance. If no self instance exists or no
- * platform device restrictions are configured, all devices are allowed.
- *
- * The check matches against either the device name or ACPI HID for portability.
- *
- * Returns: true if device is allowed, false otherwise
- *
- * Declared above with the CONFIG_MULTIKERNEL stubs.
- */
-
-/*
- * Doorbell lines of the link to @peer: mk_doorbell_ring() raises one of
- * its lines, mk_doorbell_irq() gives the interrupt of one it raises here.
- */
-struct irq_affinity_desc;
-
-void mk_doorbell_ring(struct mk_instance *peer, unsigned int line);
-void mk_doorbell_poll(struct mk_instance *peer, unsigned int line);
-unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
-			     const struct irq_affinity_desc *affinity);
-
-/* Host-served virtio devices: table in the control block, boot tree nodes */
-int mk_virtio_table_alloc(struct mk_instance *instance);
-void mk_virtio_table_reset(struct mk_instance *instance);
-int mk_virtio_emit_nodes(struct mk_instance *instance, void *fdt);
-void mk_virtio_devices_free(struct mk_instance *instance);
-
-/*
- * Host-side device model. A backend module serves one virtio device id
- * for every instance entry that names it. bind runs when the entry
- * exists, start when the driver reached DRIVER_OK with its queues
- * enabled, stop on reset, exec, or teardown, kick from hardirq for a
- * queue the driver rang, config_written after the driver changed config
- * space and before it reads it again. The device model writes @features
- * into the entry before bind; bind fills the config space.
- */
-struct mk_virtio_hdev;
-struct mk_virtio_host;
-
-struct mk_virtio_backend {
-	u32 device_id;
-	const char *name;
-	u64 features;
-	int (*bind)(struct mk_virtio_hdev *hdev);
-	void (*unbind)(struct mk_virtio_hdev *hdev);
-	int (*start)(struct mk_virtio_hdev *hdev);
-	void (*stop_prepare)(struct mk_virtio_hdev *hdev);
-	void (*stop)(struct mk_virtio_hdev *hdev);
-	void (*kick)(struct mk_virtio_hdev *hdev, unsigned int queue);
-	void (*config_written)(struct mk_virtio_hdev *hdev);
-	struct list_head list;
-};
-
-struct mk_virtio_hdev {
-	struct mk_instance *instance;
-	struct mk_virtio_entry *entry;
-	unsigned int index;
-	unsigned int line;	/* first doorbell line of the device's block */
-	unsigned int num_queues;
-	char name[MK_VIRTIO_DEV_NAME_LEN];
-	const struct mk_virtio_backend *backend;
-	void *priv;
-	bool started;
-};
-
-int mk_virtio_register_backend(struct mk_virtio_backend *backend);
-void mk_virtio_unregister_backend(struct mk_virtio_backend *backend);
-void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue);
-void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev);
-int mk_virtio_claim(struct mk_instance *instance, const char *name,
-		    const struct mk_virtio_backend *backend, void *priv);
-void mk_virtio_unclaim(const struct mk_virtio_backend *backend, void *priv);
-
-void *mk_instance_ctrl_alloc(struct mk_instance *instance, size_t size,
-			     size_t align);
-
-/**
  * Architecture interface
  *
  * What an architecture that selects ARCH_SUPPORTS_MULTIKERNEL provides.
@@ -1125,16 +659,15 @@ void *mk_instance_ctrl_alloc(struct mk_instance *instance, size_t size,
  * Through <asm/multikernel.h>:
  *
  *  - arch_cpu_physical_id() / arch_cpu_from_physical_id(): translate
- *    between logical CPU numbers and the physical CPU IDs (APIC ID,
- *    MPIDR, hartid) that name CPUs across kernel instances. The second
+ *    between logical CPU numbers and physical CPU IDs. The second
  *    returns a negative error code for a CPU this kernel has no number
  *    for.
  *  - MK_CTRL_BLOCK_SIZE: size of the per-instance control block that
  *    holds the arch's boot structures (spawn context, trampolines, page
  *    tables), carved from instance memory and reserved from the spawn
  *    kernel's allocator.
- *  - struct mk_instance_arch: the arch's per-instance spawn state
- *    (boot context, trampolines), opaque to the core.
+ *  - struct mk_instance_arch: the arch's per-instance spawn state,
+ *    opaque to the core.
  *  - struct mk_shared_arch: what the arch's kernels tell each other in
  *    the area their message rings live in, opaque to the core.
  *
@@ -1142,10 +675,6 @@ void *mk_instance_ctrl_alloc(struct mk_instance *instance, size_t size,
  * from a device tree also sets MULTIKERNEL_FW_PARK, and gets the common
  * part of both, at the end of this file.
  */
-struct kimage;
-struct pci_bus;
-struct pci_dev;
-struct pci_host_bridge;
 
 /*
  * Required
@@ -1246,8 +775,6 @@ phys_addr_t mk_arch_cpu_msi_doorbell(mk_phys_cpu_t phys_cpu);
  */
 u64 mk_arch_pci_bus_ecam(struct pci_bus *bus);
 
-/* The register base of the IOMMU unit a function sits behind, or 0 if none */
-
 /*
  * Arch part of setting up a root bus of a spawn kernel, its bridge not
  * yet registered. An architecture whose PCI code expects its own sysdata
@@ -1296,9 +823,6 @@ static inline int mk_arch_park_regions(u64 *pairs, int max)
 /* The boot tree is the manifest when another kernel wrote it */
 void mk_spawn_accept_boot_tree(phys_addr_t dt_phys);
 
-/* Machine RAM this kernel may be handed later, before memory is laid out */
-void mk_register_ram(phys_addr_t start, u64 size);
-
 /* Where the linear map starts: @dram_start, or lower for RAM registered to come */
 phys_addr_t mk_linear_map_start(phys_addr_t dram_start);
 
@@ -1338,10 +862,6 @@ int mk_build_boot_dtb(struct kimage *image, struct mk_instance *instance,
 		      int (*arch_nodes)(void *fdt, struct mk_instance *instance));
 #else
 static inline void mk_spawn_accept_boot_tree(phys_addr_t dt_phys)
-{
-}
-
-static inline void mk_register_ram(phys_addr_t start, u64 size)
 {
 }
 
