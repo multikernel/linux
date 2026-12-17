@@ -19,7 +19,7 @@
  *    interrupt, which takes a cache of what MAP resolved: the PCI device
  *    cannot be looked up there.
  *
- * Both answers are MK_IO_MSI_ACK. There is no unmap: what the host maps
+ * There is no unmap: what the host maps
  * for a device, its events and the doorbell window in the device's IOMMU
  * domain, is part of the instance's lease on the device and goes with it.
  *
@@ -36,8 +36,6 @@
 #define pr_fmt(fmt) "mk_its: " fmt
 
 #include <linux/cleanup.h>
-#include <linux/completion.h>
-#include <linux/delay.h>
 #include <linux/irqchip/arm-gic-v3.h>
 #include <linux/irqdomain.h>
 #include <linux/list.h>
@@ -53,35 +51,23 @@
 #include "internal.h"
 
 #define MK_MSI_MAP_TIMEOUT_MS	5000
-/* As long as the ITS driver gives one of its own commands */
-#define MK_MSI_MOVE_TIMEOUT_US	USEC_PER_SEC
-#define MK_MSI_MOVE_POLL_US	10
 
 /* MK_MSG_IO subtypes: MSI routing through the host */
 #define MK_IO_MSI_MAP		(MK_MSG_IO + 5)	/* Route a device's MSI to one of my CPUs */
-#define MK_IO_MSI_ACK		(MK_MSG_IO + 6)	/* Answer: the interrupt number, or an error */
 #define MK_IO_MSI_MOVE		(MK_MSG_IO + 7)	/* Move a routed MSI to another of my CPUs */
 
 /*
- * @rid is the device as the instance sees it on its PCI bus, @event the
- * MSI data it will write.
+ * A request, and the reply to it. @rid is the device as the instance sees
+ * it on its PCI bus, @event the MSI data it will write.
  */
 struct mk_io_msi_payload {
-	u32 request;            /* MK_IO_MSI_MAP or MK_IO_MSI_MOVE, echoed in the ACK */
 	u32 domain;             /* PCI domain */
 	u32 rid;                /* bus << 8 | devfn */
 	u32 event;
 	u64 phys_cpu;           /* Target CPU, one of the sender's */
-	u64 doorbell;           /* ACK of a MAP: address the device writes the event to */
-	int result;             /* ACK: LPI INTID of a MAP, 0 of a MOVE, or -errno */
+	u64 doorbell;           /* Reply to a MAP: address the device writes the event to */
+	int result;             /* Reply: LPI INTID of a MAP, 0 of a MOVE, or -errno */
 };
-
-static bool mk_msi_same_request(const struct mk_io_msi_payload *a,
-				const struct mk_io_msi_payload *b)
-{
-	return a->request == b->request && a->domain == b->domain &&
-	       a->rid == b->rid && a->event == b->event;
-}
 
 static struct pci_dev *mk_msi_pdev(u32 domain, u32 rid)
 {
@@ -95,6 +81,7 @@ static struct pci_dev *mk_msi_pdev(u32 domain, u32 rid)
 struct mk_msi_work {
 	struct work_struct work;
 	struct mk_instance *instance;
+	u64 seq;
 	struct mk_io_msi_payload req;
 };
 
@@ -233,7 +220,7 @@ static int mk_msi_map_for(struct mk_instance *instance,
 		goto unlock;
 	}
 
-	/* Before the ACK, which the instance waits for to program the vector */
+	/* Before the reply, which the instance waits for to program the vector */
 	ret = mk_lease_allow_msi(lease, doorbell) ?: lpi;
 	req->doorbell = doorbell;
 
@@ -256,7 +243,7 @@ static void mk_msi_map_work(struct work_struct *work)
 		       PCI_SLOT(req->rid), PCI_FUNC(req->rid), req->event,
 		       req->result);
 
-	mk_send_message_to(w->instance, MK_MSG_IO, MK_IO_MSI_ACK, req, sizeof(*req));
+	mk_reply(w->instance, MK_MSG_IO, MK_IO_MSI_MAP, w->seq, req, sizeof(*req));
 	mk_instance_put(w->instance);
 	kfree(w);
 }
@@ -266,7 +253,7 @@ static void mk_msi_map_work(struct work_struct *work)
  * lease takes it to unlink. Without a route the instance never mapped the
  * device, or no longer holds it.
  */
-static void mk_msi_move(struct mk_instance *from,
+static void mk_msi_move(struct mk_instance *from, u64 seq,
 			const struct mk_io_msi_payload *req)
 {
 	struct mk_io_msi_payload ack = *req;
@@ -283,63 +270,16 @@ static void mk_msi_move(struct mk_instance *from,
 			ack.result = its_foreign_move(route->lease, route->msi_domain,
 						      route->dev_id, req->event, cpu);
 	}
-	mk_send_message_to(from, MK_MSG_IO, MK_IO_MSI_ACK, &ack, sizeof(ack));
+	mk_reply(from, MK_MSG_IO, MK_IO_MSI_MOVE, seq, &ack, sizeof(ack));
 }
 
 /*
  * Instance side
  */
 
-/* On the requester's stack until the answer is in, or given up on */
-struct mk_msi_request {
-	struct list_head list;
-	struct completion done;
-	struct mk_io_msi_payload msg;	/* the request, then its answer */
-};
-
-static LIST_HEAD(mk_msi_requests);
-static DEFINE_RAW_SPINLOCK(mk_msi_requests_lock);
-
-static void mk_msi_answer(const struct mk_io_msi_payload *answer)
+/* Ask the host, and take its reply in place of the request */
+static int mk_msi_request(u32 subtype, struct mk_io_msi_payload *req, bool poll)
 {
-	struct mk_msi_request *r;
-
-	guard(raw_spinlock_irqsave)(&mk_msi_requests_lock);
-
-	list_for_each_entry(r, &mk_msi_requests, list) {
-		if (mk_msi_same_request(&r->msg, answer)) {
-			r->msg = *answer;
-			complete(&r->done);
-			return;
-		}
-	}
-}
-
-static bool mk_msi_wait_sleeping(struct mk_msi_request *r)
-{
-	return wait_for_completion_timeout(&r->done,
-					   msecs_to_jiffies(MK_MSI_MAP_TIMEOUT_MS));
-}
-
-static bool mk_msi_wait_polling(struct mk_msi_request *r)
-{
-	struct mk_instance *host = READ_ONCE(host_instance);
-	unsigned int waited;
-
-	for (waited = 0; waited < MK_MSI_MOVE_TIMEOUT_US;
-	     waited += MK_MSI_MOVE_POLL_US) {
-		mk_ipi_poll(host);
-		if (try_wait_for_completion(&r->done))
-			return true;
-		udelay(MK_MSI_MOVE_POLL_US);
-	}
-	return false;
-}
-
-static int mk_msi_request(struct mk_io_msi_payload *req,
-			  bool (*wait)(struct mk_msi_request *r))
-{
-	struct mk_msi_request r;
 	struct mk_instance *host;
 	int ret;
 
@@ -347,25 +287,14 @@ static int mk_msi_request(struct mk_io_msi_payload *req,
 	host = READ_ONCE(host_instance);
 	if (!host || mk_host_fenced())
 		return -ENODEV;
-	r.msg = *req;
-	init_completion(&r.done);
 
-	scoped_guard(raw_spinlock_irqsave, &mk_msi_requests_lock)
-		list_add(&r.list, &mk_msi_requests);
-
-	ret = mk_send_message_to(host, MK_MSG_IO, req->request, req,
-				 sizeof(*req));
-	if (!ret && !wait(&r))
-		ret = -ETIMEDOUT;
-
-	/* Off the list before the stack frame goes: a late answer finds nothing */
-	scoped_guard(raw_spinlock_irqsave, &mk_msi_requests_lock)
-		list_del(&r.list);
-
-	if (ret)
-		return ret;
-	*req = r.msg;
-	return req->result;
+	if (poll)
+		ret = mk_request_poll(host, MK_MSG_IO, subtype, req, sizeof(*req),
+				      req, sizeof(*req));
+	else
+		ret = mk_request(host, MK_MSG_IO, subtype, req, sizeof(*req),
+				 req, sizeof(*req), MK_MSI_MAP_TIMEOUT_MS);
+	return ret ? ret : req->result;
 }
 
 /*
@@ -444,13 +373,12 @@ static int mk_msi_map_remote(u32 domain, u32 rid, u32 event, u64 phys_cpu,
 			     phys_addr_t *doorbell)
 {
 	struct mk_io_msi_payload req = {
-		.request = MK_IO_MSI_MAP,
 		.domain = domain,
 		.rid = rid,
 		.event = event,
 		.phys_cpu = phys_cpu,
 	};
-	int ret = mk_msi_request(&req, mk_msi_wait_sleeping);
+	int ret = mk_msi_request(MK_IO_MSI_MAP, &req, false);
 
 	if (ret >= 0)
 		*doorbell = req.doorbell;
@@ -530,7 +458,6 @@ int mk_msi_proxy_map(u32 domain, u32 rid, u32 event, u64 phys_cpu,
 int mk_msi_proxy_move(u32 domain, u32 rid, u32 event, u64 phys_cpu)
 {
 	struct mk_io_msi_payload req = {
-		.request = MK_IO_MSI_MOVE,
 		.domain = domain,
 		.rid = rid,
 		.event = event,
@@ -554,7 +481,7 @@ int mk_msi_proxy_move(u32 domain, u32 rid, u32 event, u64 phys_cpu)
 		}
 	}
 
-	ret = mk_msi_request(&req, mk_msi_wait_polling);
+	ret = mk_msi_request(MK_IO_MSI_MOVE, &req, true);
 	if (ret)
 		return ret;
 
@@ -630,7 +557,7 @@ void mk_msi_proxy_rebind(void)
 }
 
 static void mk_msi_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
-			       void *payload, u32 payload_len, void *ctx)
+			       u64 seq, void *payload, u32 payload_len, void *ctx)
 {
 	struct mk_io_msi_payload *p = payload;
 	struct mk_msi_work *w;
@@ -644,15 +571,13 @@ static void mk_msi_msg_handler(struct mk_instance *from, u32 msg_type, u32 subty
 		if (!w)
 			return;
 		w->instance = mk_instance_get(from);
+		w->seq = seq;
 		w->req = *p;
 		INIT_WORK(&w->work, mk_msi_map_work);
 		schedule_work(&w->work);
 		break;
 	case MK_IO_MSI_MOVE:
-		mk_msi_move(from, p);
-		break;
-	case MK_IO_MSI_ACK:
-		mk_msi_answer(p);
+		mk_msi_move(from, seq, p);
 		break;
 	}
 }

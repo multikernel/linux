@@ -83,8 +83,6 @@ static int mk_pcifront_ask(struct mk_pcifront_bus *fb, unsigned int devfn,
 			   int *result)
 {
 	struct mk_pci_cfg_payload req = {
-		.seq = mk_request_seq(),
-		.sender_instance_id = mk_self->id,
 		.domain = fb->domain,
 		.bus = fb->busnr,
 		.devfn = devfn,
@@ -98,8 +96,8 @@ static int mk_pcifront_ask(struct mk_pcifront_bus *fb, unsigned int devfn,
 
 	if (!host)
 		return -ENODEV;
-	ret = mk_request_sync(host, MK_MSG_PCI, subtype, req.seq,
-			      &req, sizeof(req), &ack, sizeof(ack));
+	ret = mk_request_poll(host, MK_MSG_PCI, subtype, &req, sizeof(req),
+			      &ack, sizeof(ack));
 	if (ret)
 		return ret;
 

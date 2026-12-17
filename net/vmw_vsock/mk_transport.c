@@ -458,7 +458,7 @@ static void mk_vsock_rx_work_fn(struct work_struct *work)
 static DECLARE_WORK(mk_vsock_rx_work, mk_vsock_rx_work_fn);
 
 static void mk_vsock_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
-				 void *payload, u32 payload_len, void *ctx)
+				 u64 seq, void *payload, u32 payload_len, void *ctx)
 {
 	struct virtio_vsock_hdr *hdr;
 	struct sk_buff *skb;

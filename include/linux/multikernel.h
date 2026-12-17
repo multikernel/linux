@@ -226,12 +226,10 @@ void mk_ipi_rx_del(struct mk_instance *instance);
 #define MK_RES_QUERY        (MK_MSG_RESOURCE + 5)
 #define MK_RES_DEVICE_ADD   (MK_MSG_RESOURCE + 6)
 #define MK_RES_DEVICE_REMOVE (MK_MSG_RESOURCE + 7)
-#define MK_RES_ACK          (MK_MSG_RESOURCE + 0x100)  /* Response/acknowledgment */
 
 /* System management subtypes */
 #define MK_SYS_SHUTDOWN     (MK_MSG_SYSTEM + 2)
-#define MK_SYS_SHUTDOWN_ACK (MK_MSG_SYSTEM + 3)
-#define MK_SYS_HALTED       (MK_MSG_SYSTEM + 4)  /* Voluntary halt notification */
+#define MK_SYS_HALTED       (MK_MSG_SYSTEM + 4)  /* My CPUs are about to park */
 
 /* Network/vsock subtypes */
 #define MK_NET_VSOCK_PKT    (MK_MSG_NETWORK + 1)  /* vsock packet */
@@ -240,7 +238,9 @@ void mk_ipi_rx_del(struct mk_instance *instance);
 /* PCI config space of a lent function, served by the kernel that lent it */
 #define MK_PCI_CFG_READ     (MK_MSG_PCI + 1)
 #define MK_PCI_CFG_WRITE    (MK_MSG_PCI + 2)
-#define MK_PCI_CFG_ACK      (MK_MSG_PCI + 3)  /* Answer to either */
+
+/* The message answers the request whose @seq it carries */
+#define MK_MSG_REPLY        BIT(0)
 
 /**
  * Core message structure
@@ -248,8 +248,9 @@ void mk_ipi_rx_del(struct mk_instance *instance);
 struct mk_message {
 	u32 msg_type;           /* Message type identifier */
 	u32 msg_subtype;        /* Subtype for specific operations */
-	u64 msg_id;             /* Optional message ID for correlation */
+	u64 seq;                /* Of a request, echoed by its reply; 0 if none is awaited */
 	u32 payload_len;        /* Length of payload data */
+	u32 flags;              /* MK_MSG_* */
 	u8 payload[];           /* Variable payload (up to remaining IPI buffer) */
 };
 
@@ -262,7 +263,6 @@ struct mk_cpu_resource_payload {
 	u64 cpu_id;             /* Physical CPU ID */
 	u32 numa_node;          /* NUMA node (optional) */
 	u32 flags;              /* Reserved */
-	int sender_instance_id; /* Sender instance ID for ACK */
 };
 
 /* Memory resource operations */
@@ -271,7 +271,6 @@ struct mk_mem_resource_payload {
 	u64 nr_pages;           /* Number of pages */
 	u32 numa_node;          /* NUMA node */
 	u32 mem_type;           /* MK_MEM_* */
-	int sender_instance_id; /* Sender instance ID for ACK */
 };
 
 /* Memory types: onlined for the kernel's own use, or as movable without it */
@@ -300,7 +299,6 @@ struct mk_device_resource_payload {
 	u8 devfn;               /* PCI device and function (combined) */
 	u32 flags;              /* Device flags */
 	char driver_override[64]; /* Target driver name for binding */
-	int sender_instance_id; /* Sender instance ID for ACK */
 	/* Device add to a running instance, which may lack the function and its bus */
 	u16 vendor;
 	u16 device;
@@ -312,17 +310,8 @@ struct mk_device_resource_payload {
 #define MK_DEVICE_BIND_VFIO     0x01  /* Bind to VFIO driver */
 #define MK_DEVICE_BIND_STUB     0x02  /* Bind to pci-stub driver */
 
-/* Resource operation response/ACK */
-struct mk_resource_ack {
-	u32 operation;          /* Original operation (MK_RES_CPU_ADD, etc.) */
-	u32 result;             /* Result code: 0 = success, negative = error */
-	u64 resource_id;        /* Physical CPU ID, memory PFN, etc. */
-};
-
 /* PCI config space access, request and answer */
 struct mk_pci_cfg_payload {
-	u64 seq;                /* From mk_request_seq(), echoed in the answer */
-	int sender_instance_id;
 	u16 domain;
 	u8 bus;
 	u8 devfn;
@@ -335,19 +324,18 @@ struct mk_pci_cfg_payload {
 /* Shutdown request payload */
 struct mk_shutdown_payload {
 	u32 flags;
-	int sender_instance_id;
 };
 
 #define MK_SHUTDOWN_GRACEFUL  0x01
 
 /**
  * Message handler callback type
+ *
+ * A non-zero @seq is a request: its sender waits for mk_reply() to @from
+ * with that @seq. Replies themselves never reach a handler.
  */
 typedef void (*mk_msg_handler_t)(struct mk_instance *from, u32 msg_type, u32 subtype,
-				 void *payload, u32 payload_len, void *ctx);
-
-/* Opaque type for pending message tracking */
-struct mk_pending_msg;
+				 u64 seq, void *payload, u32 payload_len, void *ctx);
 
 /* Looking an instance up by ID may sleep; with a reference held, use _to() */
 struct mk_instance;
@@ -357,25 +345,22 @@ int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
 		       void *payload, u32 payload_len);
 
 /*
- * A request that waits for its answer by polling the ring, so it works
- * with interrupts off. The caller puts @seq, from mk_request_seq(), in
- * its payload; the handler of the answer gives it back to
- * mk_request_answer(), which copies the answer in and ends the wait.
+ * A request and its reply. The reply is matched to the request by the
+ * instance it comes from and the sequence number the request went out
+ * with, never by anything in a payload: a kernel can only answer what it
+ * was asked itself. mk_request() sleeps until the reply is in, and
+ * mk_request_poll() polls the ring for it, so it works with interrupts off.
  */
-u64 mk_request_seq(void);
-int mk_request_sync(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
-		    void *payload, u32 payload_len, void *answer, u32 answer_len);
-void mk_request_answer(u64 seq, const void *answer, u32 answer_len);
+int mk_request(struct mk_instance *to, u32 msg_type, u32 subtype,
+	       void *payload, u32 payload_len, void *reply, u32 reply_len,
+	       unsigned int timeout_ms);
+int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
+		    void *payload, u32 payload_len, void *reply, u32 reply_len);
+int mk_reply(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
+	     void *payload, u32 payload_len);
 
 int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx);
 void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler);
-
-/* A request whose sender sleeps until its answer is in */
-struct mk_pending_msg *mk_msg_pending_add(u32 msg_type, u32 operation, u64 resource_id);
-bool mk_msg_pending_complete(u32 msg_type, u32 operation, u64 resource_id, int result);
-int mk_msg_pending_wait(struct mk_pending_msg *pending, unsigned long timeout_ms);
-int mk_msg_pending_wait_interruptible(struct mk_pending_msg *pending,
-				      unsigned long timeout_ms);
 
 /* CPU resource management - these wait for operation to complete */
 int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags);

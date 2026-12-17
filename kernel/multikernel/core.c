@@ -39,6 +39,9 @@ static void mk_instance_notify_stopped(struct mk_instance *instance)
 	blocking_notifier_call_chain(&mk_stop_notifiers, 0, instance);
 }
 
+/* Woken whenever an instance stops being active */
+static DECLARE_WAIT_QUEUE_HEAD(mk_stopped_wq);
+
 /* A kernel's own record borrows nothing from the pool */
 static bool mk_instance_borrows(struct mk_instance *instance)
 {
@@ -241,8 +244,10 @@ void mk_instance_set_state(struct mk_instance *instance,
 	mk_instance_track_dump(instance, old_state, state);
 
 	/* Whatever stopped it, its ring is no longer ours to drain */
-	if (old_state == MK_STATE_ACTIVE)
+	if (old_state == MK_STATE_ACTIVE) {
 		mk_ipi_rx_del(instance);
+		wake_up_all(&mk_stopped_wq);
+	}
 
 	pr_debug("Instance %d (%s) state: %s -> %s\n",
 		 instance->id, instance->name,
@@ -710,7 +715,7 @@ void mk_kimage_free(struct kimage *image, void *virt_addr, size_t size)
  *
  * 1. Graceful shutdown (MK_SYS_SHUTDOWN via MULTIKERNEL_VECTOR):
  *    - Host sends shutdown message to spawn kernel
- *    - Spawn kernel receives message, sends ACK while still able to communicate
+ *    - Spawn kernel halts, and says so while still able to communicate
  *    - Spawn kernel parks all its CPUs in the pool wait loop
  *    - Works when spawn kernel is responsive
  *
@@ -727,25 +732,27 @@ struct mk_shutdown_work {
 };
 
 
-/*
- * Notify the parent that this kernel is going down, while messaging
- * still works, then park every CPU in the pool wait loop. The subtype
- * distinguishes a reply to a host-requested shutdown (SHUTDOWN_ACK)
- * from a voluntary halt the parent never asked for (HALTED); both mean
- * "my CPUs are about to park on my context".
+/* Set once the parent has asked this kernel to shut down */
+static int mk_halt_requested;
+
+static bool mk_host_is_fenced;
+
+/**
+ * mk_halt_to_pool - Halt this spawn kernel, returning its CPUs to the pool
+ *
+ * Called from the spawn kernel's machine halt path, once its devices are
+ * shut down. A halt cannot stay contained in this kernel, whether the
+ * parent asked for it or not: the parent owns the instance's lifecycle,
+ * and without notice it would consider the instance running forever. Tell
+ * it while messaging still works that this kernel's CPUs are about to
+ * park, then park every one of them in the pool wait loop.
  */
-static void __noreturn mk_notify_down_and_park(u32 subtype)
+void __noreturn mk_halt_to_pool(void)
 {
 	struct mk_instance *host = READ_ONCE(host_instance);
-	struct mk_resource_ack ack;
-
-	ack.operation = MK_SYS_SHUTDOWN;
-	ack.result = 0;
-	ack.resource_id = mk_self->id;
 
 	if (host)
-		mk_send_message_to(host, MK_MSG_SYSTEM, subtype, &ack,
-				   sizeof(ack));
+		mk_send_message_to(host, MK_MSG_SYSTEM, MK_SYS_HALTED, NULL, 0);
 
 	pr_info("Multikernel instance %d shutting down\n", mk_self->id);
 
@@ -757,28 +764,6 @@ static void __noreturn mk_notify_down_and_park(u32 subtype)
 	mk_arch_enter_pool_state(NULL);
 }
 
-/* Set once the parent has asked this kernel to shut down */
-static int mk_halt_requested;
-
-static bool mk_host_is_fenced;
-
-/**
- * mk_halt_to_pool - Halt this spawn kernel, returning its CPUs to the pool
- *
- * Called from the spawn kernel's machine halt path, once its devices are
- * shut down. A halt the parent asked for is answered as such. A voluntary
- * exit cannot stay contained in this kernel: the parent owns the
- * instance's lifecycle, and without notice it would consider the instance
- * running forever. Send the parent a HALTED event. Then park every CPU in
- * the pool wait loop.
- */
-void __noreturn mk_halt_to_pool(void)
-{
-	if (READ_ONCE(mk_halt_requested))
-		mk_notify_down_and_park(MK_SYS_SHUTDOWN_ACK);
-	mk_notify_down_and_park(MK_SYS_HALTED);
-}
-
 /* As reboot(2) halts, so that this kernel's drivers shut their devices down */
 static void mk_shutdown_work_fn(struct work_struct *work)
 {
@@ -786,7 +771,7 @@ static void mk_shutdown_work_fn(struct work_struct *work)
 
 	kfree(sw);
 
-	/* Only the first request is answered, the halt it starts answers it */
+	/* Only the first request starts a halt */
 	if (xchg(&mk_halt_requested, 1))
 		return;
 
@@ -860,9 +845,9 @@ static void mk_halted_work_fn(struct work_struct *work)
 }
 
 /*
- * Settle an instance that halted with nobody waiting for it. Deferred to a
- * workqueue because instance lookup takes a mutex and the CPUs still need
- * time to reach the park loop, while the notice arrives in IPI context.
+ * Settle an instance that said it halted. Deferred to a workqueue because
+ * instance lookup takes a mutex and the CPUs still need time to reach the
+ * park loop, while the notice arrives in IPI context.
  */
 static void mk_settle_halted_later(struct mk_instance *instance)
 {
@@ -877,30 +862,9 @@ static void mk_settle_halted_later(struct mk_instance *instance)
 	schedule_work(&aw->work);
 }
 
-/*
- * A kernel may only report its own halt. It is told apart by the ring the
- * notice came in on, not by the ID it wrote into the notice: the notice
- * stays in memory the sender can still write, so act on from->id only.
- */
-static bool mk_halt_notice_from(struct mk_instance *from,
-				struct mk_resource_ack *ack)
-{
-	u64 id = READ_ONCE(ack->resource_id);
-
-	if (from != host_instance && id == from->id)
-		return true;
-
-	pr_warn_ratelimited("Instance %d reported the halt of instance %llu, ignored\n",
-			    from->id, id);
-	return false;
-}
-
 static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
-				  void *payload, u32 payload_len, void *ctx)
+				  u64 seq, void *payload, u32 payload_len, void *ctx)
 {
-	if (msg_type != MK_MSG_SYSTEM)
-		return;
-
 	switch (subtype) {
 	case MK_SYS_SHUTDOWN: {
 		struct mk_shutdown_payload *req = payload;
@@ -927,36 +891,14 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
 		schedule_work(&sw->work);
 		break;
 	}
-	case MK_SYS_SHUTDOWN_ACK: {
-		struct mk_resource_ack *ack = payload;
-
-		if (payload_len < sizeof(*ack))
-			return;
-		if (!mk_halt_notice_from(from, ack))
-			return;
+	case MK_SYS_HALTED:
 		/*
-		 * Reply to a shutdown this kernel requested: wake the
-		 * requester, which waits for the instance's CPUs to park
-		 * and settles its state itself. A requester that did not
-		 * wait, or gave up, left that to this handler.
+		 * A kernel reports its own halt and no other: the ring the
+		 * notice came in on says whose it is, so it carries nothing.
 		 */
-		if (!mk_msg_pending_complete(MK_MSG_SYSTEM, MK_SYS_SHUTDOWN,
-					     from->id, ack->result))
+		if (from != host_instance)
 			mk_settle_halted_later(from);
 		break;
-	}
-	case MK_SYS_HALTED: {
-		struct mk_resource_ack *ack = payload;
-
-		if (payload_len < sizeof(*ack))
-			return;
-		if (!mk_halt_notice_from(from, ack))
-			return;
-
-		/* The instance halted itself; nobody is waiting on it */
-		mk_settle_halted_later(from);
-		break;
-	}
 	default:
 		break;
 	}
@@ -967,10 +909,10 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
  * @instance: Instance to halt
  * @timeout_ms: How long to wait for it, 0 to only ask
  *
- * Sends a shutdown message to the spawn kernel, which stops its own CPUs,
- * and waits for the acknowledgment. The timeout bounds the wait and nothing
- * else: a request that was sent stays in effect, and the instance is
- * settled whenever its acknowledgment arrives.
+ * Sends a shutdown message to the spawn kernel, which stops its own CPUs
+ * and says so, and waits until the instance is seen stopped. The timeout
+ * bounds the wait and nothing else: a request that was sent stays in
+ * effect, and the instance is settled whenever it reports its halt.
  *
  * Use when: The spawn kernel is responsive and able to process messages.
  *
@@ -982,8 +924,8 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
  */
 int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms)
 {
-	struct mk_shutdown_payload payload;
-	struct mk_pending_msg *pending = NULL;
+	struct mk_shutdown_payload payload = { .flags = MK_SHUTDOWN_GRACEFUL };
+	long left;
 	int ret;
 
 	if (instance == mk_self)
@@ -992,31 +934,17 @@ int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms)
 	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE)
 		return 0;
 
-	payload.flags = MK_SHUTDOWN_GRACEFUL;
-	payload.sender_instance_id = mk_self->id;
-
-	if (timeout_ms) {
-		pending = mk_msg_pending_add(MK_MSG_SYSTEM, MK_SYS_SHUTDOWN,
-					     instance->id);
-		if (!pending)
-			return -ENOMEM;
-	}
-
 	ret = mk_send_message_to(instance, MK_MSG_SYSTEM, MK_SYS_SHUTDOWN,
 				 &payload, sizeof(payload));
-	if (ret < 0) {
-		if (pending)
-			mk_msg_pending_wait(pending, 0);
+	if (ret < 0 || !timeout_ms)
 		return ret;
-	}
-	if (!pending)
-		return 0;
 
-	ret = mk_msg_pending_wait_interruptible(pending, timeout_ms);
-	if (ret == 0)
-		ret = mk_instance_settle_halted(instance);
-
-	return ret;
+	left = wait_event_interruptible_timeout(mk_stopped_wq,
+			READ_ONCE(instance->state) != MK_STATE_ACTIVE,
+			msecs_to_jiffies(timeout_ms));
+	if (left < 0)
+		return -EINTR;
+	return left ? 0 : -ETIMEDOUT;
 }
 
 /**

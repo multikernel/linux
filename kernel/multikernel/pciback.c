@@ -94,8 +94,10 @@ static DEFINE_RAW_SPINLOCK(mk_pciback_lock);
 
 struct mk_pciback_work {
 	struct work_struct work;
+	struct mk_instance *from;
 	struct mk_pci_cfg_payload req;
 	u32 subtype;
+	u64 seq;
 };
 
 static struct mk_pciback_dev *mk_pciback_find(int instance_id, u16 domain,
@@ -342,14 +344,6 @@ static void mk_pciback_put(struct mk_pciback_dev *d)
 	kfree(d);
 }
 
-static void mk_pciback_answer(struct mk_instance *instance,
-			      struct mk_pci_cfg_payload *ack)
-{
-	ack->sender_instance_id = mk_self->id;
-	mk_send_message_to(instance, MK_MSG_PCI, MK_PCI_CFG_ACK, ack,
-			   sizeof(*ack));
-}
-
 /*
  * The slow way: the requester is not known here (it was lent nothing),
  * or this kernel's own config access goes over the ring.
@@ -358,15 +352,10 @@ static void mk_pciback_work_fn(struct work_struct *work)
 {
 	struct mk_pciback_work *w = container_of(work, struct mk_pciback_work, work);
 	struct mk_pci_cfg_payload *ack = &w->req;
-	struct mk_instance *instance;
 	struct mk_pciback_dev *d;
 
-	instance = mk_instance_find(ack->sender_instance_id);
-	if (!instance)
-		goto out;
-
 	scoped_guard(raw_spinlock_irqsave, &mk_pciback_lock) {
-		d = mk_pciback_find(instance->id, ack->domain, ack->bus,
+		d = mk_pciback_find(w->from->id, ack->domain, ack->bus,
 				    ack->devfn);
 		if (d)
 			refcount_inc(&d->ref);
@@ -380,64 +369,54 @@ static void mk_pciback_work_fn(struct work_struct *work)
 		ack->val = ~0U;
 	}
 
-	mk_pciback_answer(instance, ack);
-	mk_instance_put(instance);
-out:
+	mk_reply(w->from, MK_MSG_PCI, w->subtype, w->seq, ack, sizeof(*ack));
+	mk_instance_put(w->from);
 	kfree(w);
 }
 
-static void mk_pciback_defer(const struct mk_pci_cfg_payload *req, u32 subtype)
+static void mk_pciback_defer(struct mk_instance *from, u32 subtype, u64 seq,
+			     const struct mk_pci_cfg_payload *req)
 {
 	struct mk_pciback_work *w = kzalloc(sizeof(*w), GFP_ATOMIC);
 
 	if (!w)
 		return;
+	w->from = mk_instance_get(from);
 	w->req = *req;
 	w->subtype = subtype;
+	w->seq = seq;
 	INIT_WORK(&w->work, mk_pciback_work_fn);
 	schedule_work(&w->work);
 }
 
-static void mk_pciback_request(const struct mk_pci_cfg_payload *req,
-			       u32 subtype)
+/* What @from may reach is what it was lent, whatever its request says */
+static void mk_pciback_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
+				   u64 seq, void *payload, u32 payload_len, void *ctx)
 {
-	struct mk_pci_cfg_payload ack = *req;
+	struct mk_pci_cfg_payload ack;
 	struct mk_pciback_dev *d;
 
+	if (payload_len < sizeof(ack))
+		return;
+	if (subtype != MK_PCI_CFG_READ && subtype != MK_PCI_CFG_WRITE)
+		return;
+	memcpy(&ack, payload, sizeof(ack));
+
 	if (mk_manifest_phys()) {
-		mk_pciback_defer(req, subtype);
+		mk_pciback_defer(from, subtype, seq, &ack);
 		return;
 	}
 
 	guard(raw_spinlock_irqsave)(&mk_pciback_lock);
 
-	d = mk_pciback_find(req->sender_instance_id, req->domain, req->bus,
-			    req->devfn);
+	d = mk_pciback_find(from->id, ack.domain, ack.bus, ack.devfn);
 	if (!d) {
-		mk_pciback_defer(req, subtype);
+		mk_pciback_defer(from, subtype, seq, &ack);
 		return;
 	}
 
 	mk_pciback_do(d, subtype, &ack);
-	mk_pciback_answer(d->instance, &ack);
-}
-
-static void mk_pciback_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
-				   void *payload, u32 payload_len, void *ctx)
-{
-	if (payload_len < sizeof(struct mk_pci_cfg_payload))
-		return;
-
-	switch (subtype) {
-	case MK_PCI_CFG_READ:
-	case MK_PCI_CFG_WRITE:
-		mk_pciback_request(payload, subtype);
-		break;
-	case MK_PCI_CFG_ACK:
-		mk_request_answer(((struct mk_pci_cfg_payload *)payload)->seq,
-				  payload, sizeof(struct mk_pci_cfg_payload));
-		break;
-	}
+	mk_reply(from, MK_MSG_PCI, subtype, seq, &ack, sizeof(ack));
 }
 
 /*

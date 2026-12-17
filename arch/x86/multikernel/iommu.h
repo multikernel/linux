@@ -13,21 +13,18 @@ struct pci_dev;
 
 /* MK_MSG_IO subtypes: interrupt remapping through the host */
 #define MK_IO_IRTE_WRITE	(MK_MSG_IO + 8)	/* Write a remapping entry I composed */
-#define MK_IO_IRTE_ACK		(MK_MSG_IO + 9)	/* Answer: 0 or an error */
 
 /*
- * MK_IO_IRTE_WRITE and its MK_IO_IRTE_ACK: have the host write an interrupt
- * remapping entry of a unit. What @low and @high hold is the vendor's.
+ * MK_IO_IRTE_WRITE: have the host write an interrupt remapping entry of a
+ * unit. What @low and @high hold is the vendor's. The reply is an int, 0
+ * or -errno.
  */
 struct mk_irte_payload {
-	u64 seq;
 	u64 unit;		/* register base of the unit */
 	u64 low;
 	u64 high;
 	u32 index;
 	u32 mask;		/* with a zero entry: clear 1 << mask entries */
-	int result;		/* ACK: 0 or -errno */
-	int sender_instance_id;
 };
 
 int mk_irte_write(u64 unit, u32 index, u32 mask, u64 low, u64 high);

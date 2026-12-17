@@ -490,40 +490,18 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
  * Requests from another kernel
  */
 
-static u64 mk_pci_resource_id(u16 domain, u8 bus, u8 devfn)
-{
-	return ((u32)domain << 16) | (bus << 8) | devfn;
-}
-
 /* A request, carried from the interrupt it arrived in to a worker */
 struct mk_hotplug_work {
 	struct work_struct work;
-	int sender_instance_id;
+	struct mk_instance *from;
+	u64 seq;
 	u32 operation;
-	u64 resource_id;
 	union {
 		struct mk_cpu_resource_payload cpu;
 		struct mk_mem_resource_payload mem;
 		struct mk_device_resource_payload dev;
 	} req;
 };
-
-/* What the sender waits on, which it worked out the same way */
-static u64 mk_hotplug_resource_id(const struct mk_hotplug_work *hp)
-{
-	const struct mk_device_resource_payload *dev = &hp->req.dev;
-
-	switch (hp->operation) {
-	case MK_RES_CPU_ADD:
-	case MK_RES_CPU_REMOVE:
-		return hp->req.cpu.cpu_id;
-	case MK_RES_MEM_ADD:
-	case MK_RES_MEM_REMOVE:
-		return hp->req.mem.start_pfn;
-	default:
-		return mk_pci_resource_id(dev->domain, dev->bus, dev->devfn);
-	}
-}
 
 static int mk_hotplug_device_add(struct mk_device_resource_payload *dev)
 {
@@ -574,20 +552,11 @@ static int mk_hotplug_run(struct mk_hotplug_work *hp)
 static void mk_hotplug_work_fn(struct work_struct *work)
 {
 	struct mk_hotplug_work *hp = container_of(work, struct mk_hotplug_work, work);
-	struct mk_resource_ack ack = {
-		.operation = hp->operation,
-		.resource_id = hp->resource_id,
-	};
-	int ret;
+	int result = mk_hotplug_run(hp);
 
-	ack.result = mk_hotplug_run(hp);
-
-	ret = mk_send_message(hp->sender_instance_id, MK_MSG_RESOURCE, MK_RES_ACK,
-			      &ack, sizeof(ack));
-	if (ret < 0)
-		pr_warn("Failed to send ACK op=0x%x resource=%llu: %d\n",
-			hp->operation, hp->resource_id, ret);
-
+	mk_reply(hp->from, MK_MSG_RESOURCE, hp->operation, hp->seq, &result,
+		 sizeof(result));
+	mk_instance_put(hp->from);
 	kfree(hp);
 }
 
@@ -595,27 +564,24 @@ static void mk_hotplug_work_fn(struct work_struct *work)
  * Called in the interrupt a request arrived in, where none of it can be
  * done: hand it to a worker, which answers it.
  */
-static int mk_hotplug_queue(struct mk_instance *from, u32 operation,
+static int mk_hotplug_queue(struct mk_instance *from, u32 operation, u64 seq,
 			    void *payload, u32 payload_len)
 {
-	struct mk_cpu_resource_payload *cpu = payload;
-	struct mk_mem_resource_payload *mem = payload;
-	struct mk_device_resource_payload *dev = payload;
 	struct mk_hotplug_work *hp;
 	size_t size;
 
 	switch (operation) {
 	case MK_RES_CPU_ADD:
 	case MK_RES_CPU_REMOVE:
-		size = sizeof(*cpu);
+		size = sizeof(hp->req.cpu);
 		break;
 	case MK_RES_MEM_ADD:
 	case MK_RES_MEM_REMOVE:
-		size = sizeof(*mem);
+		size = sizeof(hp->req.mem);
 		break;
 	case MK_RES_DEVICE_ADD:
 	case MK_RES_DEVICE_REMOVE:
-		size = sizeof(*dev);
+		size = sizeof(hp->req.dev);
 		break;
 	default:
 		return -EINVAL;
@@ -624,46 +590,33 @@ static int mk_hotplug_queue(struct mk_instance *from, u32 operation,
 	if (payload_len < size)
 		return -EINVAL;
 
+	/* Only the kernel that spawned this one says what it runs on */
+	if (from != host_instance)
+		return -EPERM;
+
 	hp = kmalloc_obj(*hp, GFP_ATOMIC);
 	if (!hp)
 		return -ENOMEM;
 
 	INIT_WORK(&hp->work, mk_hotplug_work_fn);
-	hp->sender_instance_id = from->id;
+	hp->from = mk_instance_get(from);
+	hp->seq = seq;
 	hp->operation = operation;
 	memcpy(&hp->req, payload, size);
-	hp->resource_id = mk_hotplug_resource_id(hp);
 	schedule_work(&hp->work);
 
 	return 0;
 }
 
 static void mk_resource_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
-				    void *payload, u32 payload_len, void *ctx)
+				    u64 seq, void *payload, u32 payload_len, void *ctx)
 {
-	struct mk_resource_ack *ack = payload;
 	int ret;
 
-	if (msg_type != MK_MSG_RESOURCE)
-		return;
-
-	if (subtype != MK_RES_ACK) {
-		ret = mk_hotplug_queue(from, subtype, payload, payload_len);
-		if (ret < 0)
-			pr_err("Request 0x%x of instance %d not taken: %d\n",
-			       subtype, from->id, ret);
-		return;
-	}
-
-	if (payload_len < sizeof(*ack)) {
-		pr_warn("Invalid ACK payload size: %u\n", payload_len);
-		return;
-	}
-
-	pr_info("ACK op=0x%x resource=%llu result=%d\n",
-		ack->operation, ack->resource_id, (int)ack->result);
-	mk_msg_pending_complete(MK_MSG_RESOURCE, ack->operation,
-				ack->resource_id, ack->result);
+	ret = mk_hotplug_queue(from, subtype, seq, payload, payload_len);
+	if (ret < 0)
+		pr_err("Request 0x%x of instance %d not taken: %d\n",
+		       subtype, from->id, ret);
 }
 
 /*
@@ -858,24 +811,17 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 
 /* Ask a running instance and wait for its answer */
 static int mk_hotplug_request(struct mk_instance *instance, u32 operation,
-			      u64 resource_id, void *payload, u32 payload_len)
+			      void *payload, u32 payload_len)
 {
-	struct mk_pending_msg *pending;
-	int ret;
+	int result, ret;
 
-	pending = mk_msg_pending_add(MK_MSG_RESOURCE, operation, resource_id);
-	if (!pending)
-		return -ENOMEM;
-
-	ret = mk_send_message_to(instance, MK_MSG_RESOURCE, operation, payload,
-				 payload_len);
-	if (ret < 0) {
-		/* Nothing was sent, so only the pending entry goes */
-		mk_msg_pending_wait(pending, 0);
+	ret = mk_request(instance, MK_MSG_RESOURCE, operation, payload,
+			 payload_len, &result, sizeof(result),
+			 MK_HOTPLUG_TIMEOUT_MS);
+	if (ret)
 		return ret;
-	}
-
-	return mk_msg_pending_wait(pending, MK_HOTPLUG_TIMEOUT_MS);
+	/* Its kernel's word, and not an errno this one has to make sense of */
+	return result > 0 ? -EIO : result;
 }
 
 static int mk_stopped_cpu_remove(struct mk_instance *instance,
@@ -908,7 +854,6 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 	struct mk_cpu_set cpus = { .nr = 1, .cap = 1, .ids = &cpu_id };
 	struct mk_cpu_resource_payload payload = {
 		.cpu_id = cpu_id,
-		.sender_instance_id = mk_self->id,
 	};
 	int ret;
 
@@ -917,7 +862,7 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 	if (ret)
 		return ret;
 
-	ret = mk_hotplug_request(instance, MK_RES_CPU_REMOVE, cpu_id, &payload,
+	ret = mk_hotplug_request(instance, MK_RES_CPU_REMOVE, &payload,
 				 sizeof(payload));
 	if (ret < 0)
 		return ret;
@@ -978,7 +923,6 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 		.cpu_id = cpu_id,
 		.numa_node = numa_node,
 		.flags = flags,
-		.sender_instance_id = mk_self->id,
 	};
 	int ret;
 
@@ -1017,7 +961,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 		goto forbid;
 	}
 
-	ret = mk_hotplug_request(instance, MK_RES_CPU_ADD, cpu_id, &payload,
+	ret = mk_hotplug_request(instance, MK_RES_CPU_ADD, &payload,
 				 sizeof(payload));
 	if (ret < 0) {
 		/*
@@ -1088,8 +1032,8 @@ static int mk_running_mem_add(struct mk_instance *instance,
 		goto remove;
 	mk_virtio_user_memory_added(instance, start, size);
 
-	ret = mk_hotplug_request(instance, MK_RES_MEM_ADD, payload->start_pfn,
-				 payload, sizeof(*payload));
+	ret = mk_hotplug_request(instance, MK_RES_MEM_ADD, payload,
+				 sizeof(*payload));
 	/* Without an answer the kernel may still add it, so it stays its own */
 	if (!ret || ret == -ETIMEDOUT)
 		return ret;
@@ -1123,7 +1067,6 @@ int mk_send_mem_add(int instance_id, u64 start_pfn, u64 nr_pages,
 		.nr_pages = nr_pages,
 		.numa_node = numa_node,
 		.mem_type = mem_type,
-		.sender_instance_id = mk_self->id,
 	};
 	struct mk_instance *instance;
 	int ret;
@@ -1151,7 +1094,6 @@ static int mk_running_mem_remove(struct mk_instance *instance, u64 start_pfn,
 	struct mk_mem_resource_payload payload = {
 		.start_pfn = start_pfn,
 		.nr_pages = nr_pages,
-		.sender_instance_id = mk_self->id,
 	};
 	phys_addr_t start = PFN_PHYS(start_pfn);
 	size_t size = PFN_PHYS(nr_pages);
@@ -1162,8 +1104,8 @@ static int mk_running_mem_remove(struct mk_instance *instance, u64 start_pfn,
 	if (ret)
 		return ret;
 
-	ret = mk_hotplug_request(instance, MK_RES_MEM_REMOVE, start_pfn,
-				 &payload, sizeof(payload));
+	ret = mk_hotplug_request(instance, MK_RES_MEM_REMOVE, &payload,
+				 sizeof(payload));
 	if (ret < 0) {
 		mk_instance_abort_memory_removal(instance, start, size);
 		return ret;
@@ -1233,7 +1175,6 @@ static int mk_running_device_add(struct mk_instance *instance,
 		.bus = pdev->bus->number,
 		.devfn = pdev->devfn,
 		.flags = flags,
-		.sender_instance_id = mk_self->id,
 		/* It may not have the function in its tree, nor even its bus */
 		.vendor = pdev->vendor,
 		.device = pdev->device,
@@ -1259,10 +1200,8 @@ static int mk_running_device_add(struct mk_instance *instance,
 		return ret;
 	}
 
-	ret = mk_hotplug_request(instance, MK_RES_DEVICE_ADD,
-				 mk_pci_resource_id(payload.domain, payload.bus,
-						    payload.devfn),
-				 &payload, sizeof(payload));
+	ret = mk_hotplug_request(instance, MK_RES_DEVICE_ADD, &payload,
+				 sizeof(payload));
 	if (ret < 0) {
 		mk_lease_fence(instance, pdev);
 		return ret;
@@ -1335,7 +1274,6 @@ static int mk_running_device_remove(struct mk_instance *instance, u16 domain,
 		.domain = domain,
 		.bus = bus,
 		.devfn = devfn,
-		.sender_instance_id = mk_self->id,
 	};
 	struct pci_dev *pdev;
 	int ret;
@@ -1350,9 +1288,8 @@ static int mk_running_device_remove(struct mk_instance *instance, u16 domain,
 		goto out;
 	}
 
-	ret = mk_hotplug_request(instance, MK_RES_DEVICE_REMOVE,
-				 mk_pci_resource_id(domain, bus, devfn),
-				 &payload, sizeof(payload));
+	ret = mk_hotplug_request(instance, MK_RES_DEVICE_REMOVE, &payload,
+				 sizeof(payload));
 	if (ret < 0)
 		goto out;
 

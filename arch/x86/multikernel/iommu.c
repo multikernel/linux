@@ -14,8 +14,8 @@
  * MK_IO_IRTE_WRITE: the host checks that the function is leased to the
  * spawn and that the interrupt goes to one of its CPUs. Writes may come
  * from irqchip callbacks with interrupts off, so the spawn polls for the
- * MK_IO_IRTE_ACK, while the host answers from a work item, because the
- * lease is a mutex.
+ * reply, while the host answers from a work item, because the lease is a
+ * mutex.
  *
  * A spawn that takes over from its host claims the units, which then load
  * its tables.
@@ -127,17 +127,14 @@ int mk_arch_iommu_claim(u64 base)
 int mk_irte_write(u64 unit, u32 index, u32 mask, u64 low, u64 high)
 {
 	struct mk_irte_payload req = {
-		.seq = mk_request_seq(),
 		.unit = unit,
 		.low = low,
 		.high = high,
 		.index = index,
 		.mask = mask,
-		.sender_instance_id = mk_self->id,
 	};
-	struct mk_irte_payload ack;
 	struct mk_instance *host;
-	int ret;
+	int result, ret;
 
 	/* The entry is in this kernel's table, loaded once it claims the unit */
 	if (mk_host_fenced())
@@ -145,54 +142,48 @@ int mk_irte_write(u64 unit, u32 index, u32 mask, u64 low, u64 high)
 	host = READ_ONCE(host_instance);
 	if (!host)
 		return -ENODEV;
-	ret = mk_request_sync(host, MK_MSG_IO, MK_IO_IRTE_WRITE, req.seq,
-			      &req, sizeof(req), &ack, sizeof(ack));
-	return ret ? ret : ack.result;
+	ret = mk_request_poll(host, MK_MSG_IO, MK_IO_IRTE_WRITE, &req,
+			      sizeof(req), &result, sizeof(result));
+	return ret ? ret : result;
 }
 
 struct mk_irte_work {
 	struct work_struct work;
+	struct mk_instance *from;
+	u64 seq;
 	struct mk_irte_payload req;
 };
 
 static void mk_irte_work_fn(struct work_struct *work)
 {
 	struct mk_irte_work *w = container_of(work, struct mk_irte_work, work);
-	struct mk_irte_payload *req = &w->req;
-	struct mk_instance *instance = mk_instance_find(req->sender_instance_id);
+	int result;
 
-	if (instance) {
-		req->result = mk_iommu_vtd() ? mk_dmar_irte_apply(instance, req) :
-					       mk_amd_vi_irte_apply(instance, req);
-		req->sender_instance_id = mk_self->id;
-		mk_send_message_to(instance, MK_MSG_IO, MK_IO_IRTE_ACK, req, sizeof(*req));
-		mk_instance_put(instance);
-	}
+	result = mk_iommu_vtd() ? mk_dmar_irte_apply(w->from, &w->req) :
+				  mk_amd_vi_irte_apply(w->from, &w->req);
+	mk_reply(w->from, MK_MSG_IO, MK_IO_IRTE_WRITE, w->seq, &result,
+		 sizeof(result));
+	mk_instance_put(w->from);
 	kfree(w);
 }
 
 static void mk_iommu_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
-				 void *payload, u32 payload_len, void *ctx)
+				 u64 seq, void *payload, u32 payload_len, void *ctx)
 {
 	struct mk_irte_payload *p = payload;
 	struct mk_irte_work *w;
 
-	if (payload_len < sizeof(*p))
+	if (subtype != MK_IO_IRTE_WRITE || payload_len < sizeof(*p))
 		return;
 
-	switch (subtype) {
-	case MK_IO_IRTE_WRITE:
-		w = kzalloc_obj(*w, GFP_ATOMIC);
-		if (!w)
-			return;
-		w->req = *p;
-		INIT_WORK(&w->work, mk_irte_work_fn);
-		schedule_work(&w->work);
-		break;
-	case MK_IO_IRTE_ACK:
-		mk_request_answer(p->seq, p, sizeof(*p));
-		break;
-	}
+	w = kzalloc_obj(*w, GFP_ATOMIC);
+	if (!w)
+		return;
+	w->from = mk_instance_get(from);
+	w->seq = seq;
+	w->req = *p;
+	INIT_WORK(&w->work, mk_irte_work_fn);
+	schedule_work(&w->work);
 }
 
 static int __init mk_iommu_init(void)
