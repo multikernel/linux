@@ -15,7 +15,7 @@
 #define MK_PARK_CMD_MOVE	3	/* reserved: move to a new park code page */
 
 #define MK_PARK_MAGIC		0x4b504b4d	/* "MKPK" */
-#define MK_PARK_VERSION		1
+#define MK_PARK_VERSION		2
 #define MK_PARK_PGTABLE_PAGES	16
 
 #ifndef __ASSEMBLY__

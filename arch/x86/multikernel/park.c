@@ -14,10 +14,9 @@
  * CPUs, and like firmware it has memory of its own: a chunk the first
  * kernel takes out of itself and no kernel ever gives back or moves.
  *
- * The table is in every kernel's direct map. The code page is entered
- * there, and the page table it switches to maps the code at the direct
- * map addresses kernels use: the creator's own, and the default base
- * every spawn kernel has.
+ * Every kernel maps the code page at its physical address in init_mm and
+ * enters it there, so the page table it switches to maps the table at
+ * its physical address and nothing else, whichever kernel built it.
  *
  * Copyright (C) 2026 Multikernel Technologies, Inc.
  */
@@ -32,6 +31,7 @@
 #include <linux/init.h>
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
+#include <linux/mem_encrypt.h>
 #include <linux/mm.h>
 #include <linux/multikernel.h>
 #include <linux/mutex.h>
@@ -45,11 +45,12 @@
 
 #include <asm/apic.h>
 #include <asm/multikernel.h>
+#include <asm/tlbflush.h>
 
 #include "internal.h"
 
 typedef void (*mk_cell_park_fn)(unsigned long park_cr3, unsigned long cell_phys,
-				unsigned long code_phys, unsigned long mwait_usable);
+				unsigned long mwait_usable);
 
 /* Set once, when this kernel builds the table or inherits it */
 static struct mk_park_table *mk_park;
@@ -108,14 +109,11 @@ static void mk_park_table_init(struct mk_park_table *t, size_t size,
 	       mk_cell_park_end - mk_cell_park_start);
 }
 
-/*
- * The page table parked CPUs run on: the table at its physical address,
- * and the code page at the direct map addresses it is entered through.
- */
+/* The page table parked CPUs run on: the table at its physical address */
 static int mk_park_build_pgtable(struct mk_park_table *t)
 {
 	void *arena = __va(t->cells_phys + t->nr_cells * PAGE_SIZE);
-	phys_addr_t phys = __pa(t), code = t->code_phys;
+	phys_addr_t phys = __pa(t);
 	struct mk_ident_pgtable *pgt;
 	int ret;
 
@@ -123,9 +121,7 @@ static int mk_park_build_pgtable(struct mk_park_table *t)
 	if (IS_ERR(pgt))
 		return PTR_ERR(pgt);
 
-	ret = mk_pgtable_map_ident(pgt, phys, phys + t->size) ?:
-	      mk_pgtable_map(pgt, (unsigned long)__va(code), code) ?:
-	      mk_pgtable_map(pgt, mk_default_page_offset() + code, code);
+	ret = mk_pgtable_map_ident(pgt, phys, phys + t->size);
 	if (!ret)
 		t->park_cr3 = __pa(pgt->pgd);
 
@@ -133,13 +129,19 @@ static int mk_park_build_pgtable(struct mk_park_table *t)
 	return ret;
 }
 
-/* Make a table, which is mapped, the one this kernel parks and finds CPUs in */
+/*
+ * Make a table, which is mapped, the one this kernel parks and finds CPUs
+ * in. The code page is entered at its physical address, through init_mm:
+ * the mapping stays, so it must not be writable.
+ */
 static int mk_park_table_adopt(struct mk_park_table *t)
 {
 	unsigned long code_va = (unsigned long)__va(t->code_phys);
 	int ret;
 
-	ret = set_memory_ro(code_va, 1) ?: set_memory_x(code_va, 1) ?:
+	ret = set_memory_ro(code_va, 1) ?:
+	      mk_map_2m(init_mm.pgd, NULL, t->code_phys, t->code_phys,
+			__PAGE_KERNEL_LARGE_EXEC & ~_PAGE_RW) ?:
 	      mk_wake_prepare(t->code_phys);
 	if (ret)
 		return ret;
@@ -346,6 +348,10 @@ bool mk_park_ready(void)
 /*
  * Park this CPU in its cell; returns only if it has none. The park code is
  * a copy in the table, which no CFI type hash precedes.
+ *
+ * Only init_mm maps the code page at its physical address, and the CPU
+ * may be on any mm here, such as the one an NMI interrupted. LASS would
+ * refuse to fetch from the lower half at all.
  */
 void __nocfi mk_park_this_cpu(void)
 {
@@ -355,9 +361,11 @@ void __nocfi mk_park_this_cpu(void)
 	if (!cell)
 		return;
 
-	park = (mk_cell_park_fn)__va(mk_park->code_phys);
-	park(mk_park->park_cr3, __pa(cell), mk_park->code_phys,
-	     boot_cpu_has(X86_FEATURE_MWAIT));
+	cr4_clear_bits(X86_CR4_LASS);
+	native_write_cr3(__sme_pa(init_mm.pgd));
+
+	park = (mk_cell_park_fn)mk_park->code_phys;
+	park(mk_park->park_cr3, __pa(cell), boot_cpu_has(X86_FEATURE_MWAIT));
 }
 
 /*

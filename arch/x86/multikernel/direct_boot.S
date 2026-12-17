@@ -163,17 +163,17 @@ SYM_CODE_END(mk_secondary_trampoline)
  * mk_cell_park - Wait in this CPU's park table cell
  *
  * Copied once into the park table's code page, which no kernel ever
- * rewrites, and entered by any kernel through its direct map. Runs with
- * interrupts disabled on the park table's page table, which maps the
- * table and nothing else, so nothing of the kernel that parked us is in
- * use once the cell reads PARKED.
+ * rewrites, and entered by any kernel at its physical address, on that
+ * kernel's init_mm page table. Runs with interrupts disabled on the park
+ * table's page table, which maps the table and nothing else, so nothing
+ * of the kernel that parked us is in use once the cell reads PARKED.
  *
  * A command is claimed by swapping the cell word from (PARKED, cmd) to
  * (RUNNING, NONE), after its arguments are in registers. The CPU then
  * switches to the waker's identity page table, which maps this page
  * too, and jumps to the waker's trampoline.
  *
- * Args: %rdi=park_cr3, %rsi=cell_phys, %rdx=code_phys, %rcx=mwait_usable
+ * Args: %rdi=park_cr3, %rsi=cell_phys, %rdx=mwait_usable
  */
 	.balign 16
 	.globl mk_cell_park_start
@@ -185,8 +185,7 @@ SYM_CODE_START_NOALIGN(mk_cell_park)
 	cli
 
 	movq	%rsi, %r12		/* cell */
-	movq	%rdx, %rbx		/* code page */
-	movq	%rcx, %r15		/* MWAIT usable */
+	movq	%rdx, %r15		/* MWAIT usable */
 
 	/*
 	 * Drop CET with PGE: IBT is armed for the kernel that parks us, and
@@ -210,16 +209,6 @@ SYM_CODE_START_NOALIGN(mk_cell_park)
 	movq	%cr3, %rax
 	movq	%rax, %cr3
 
-	leaq	mk_cell_park_identity - mk_cell_park(%rbx), %rax
-	ANNOTATE_RETPOLINE_SAFE
-	jmp	*%rax
-SYM_CODE_END(mk_cell_park)
-
-/* Registers: R12=cell, RBX=code page, R15=mwait_usable, all identity */
-SYM_CODE_START_LOCAL_NOALIGN(mk_cell_park_identity)
-	UNWIND_HINT_END_OF_STACK
-	ENDBR
-
 	/*
 	 * The descriptor tables of the kernel that parked us are not
 	 * mapped here. Use the cell's own, so that a stray fault stops
@@ -239,7 +228,7 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_cell_park_identity)
 	movq	%rdi, 2(%rdx)
 	lgdt	(%rdx)
 
-	leaq	mk_cell_park_fault - mk_cell_park(%rbx), %rax
+	leaq	mk_cell_park_fault(%rip), %rax
 	leaq	MK_CELL_idt_entries(%r12), %rdi
 	movl	$32, %ecx
 1:	movw	%ax, (%rdi)		/* offset 15:0 */
@@ -256,7 +245,7 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_cell_park_identity)
 	decl	%ecx
 	jnz	1b
 
-	leaq	mk_cell_park_nmi - mk_cell_park(%rbx), %rax
+	leaq	mk_cell_park_nmi(%rip), %rax
 	leaq	MK_CELL_idt_entries + 2 * 16(%r12), %rdi
 	movw	%ax, (%rdi)
 	movq	%rax, %rdx
@@ -340,7 +329,7 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_cell_park_identity)
 	movq	%rdi, %cr3
 	ANNOTATE_RETPOLINE_SAFE
 	jmp	*%r11
-SYM_CODE_END(mk_cell_park_identity)
+SYM_CODE_END(mk_cell_park)
 
 /*
  * A stray fault while parked stops this CPU; the machine keeps running.
@@ -351,7 +340,7 @@ SYM_CODE_START_LOCAL_NOALIGN(mk_cell_park_fault)
 	ENDBR
 	cli
 
-	leaq	mk_cell_park_msg - mk_cell_park(%rbx), %rsi
+	leaq	mk_cell_park_msg(%rip), %rsi
 1:	lodsb
 	testb	%al, %al
 	jz	3f
