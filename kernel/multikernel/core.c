@@ -20,6 +20,8 @@
 #include <linux/vmalloc.h>
 #include "internal.h"
 
+DEFINE_MUTEX(mk_park_lock);
+
 static BLOCKING_NOTIFIER_HEAD(mk_stop_notifiers);
 
 int mk_register_stop_notifier(struct notifier_block *nb)
@@ -345,7 +347,8 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 		return ret;
 	}
 
-	ret = mk_instance_start_boot_cpu(instance, image);
+	scoped_guard(mutex, &mk_park_lock)
+		ret = mk_arch_spawn_instance(image, instance);
 	if (ret) {
 		mk_instance_fence_devices(instance);
 		mk_ipi_rx_del(instance);
@@ -384,16 +387,24 @@ bool multikernel_allow_emergency_restart(void)
  * shutdown before they have reached the park page: they still have to run
  * the rest of the shutdown path, which lives in its own kernel image.
  *
- * Returns 0 when every CPU is parked, -EBUSY if any did not get there.
+ * Returns 0 when every CPU is parked, -EBUSY if any did not get there, or
+ * -ENOMEM if they cannot be listed.
  */
 static int mk_instance_confirm_parked(struct mk_instance *instance)
 {
+	struct mk_cpu_set *cpus = mk_cpu_set_alloc();
 	mk_phys_cpu_t phys_cpu;
 	unsigned int i;
 	int ret, failed = 0;
 
-	/* Empty until the instance first ran, so nothing of it is executing */
-	mk_cpu_set_for_each(i, phys_cpu, instance->cpus_started) {
+	/* Hotplug may take a parked CPU out of the set while this waits */
+	ret = cpus ? mk_cpus_snapshot(&instance->res, cpus) : -ENOMEM;
+	if (ret) {
+		mk_cpu_set_free(cpus);
+		return ret;
+	}
+
+	mk_cpu_set_for_each(i, phys_cpu, cpus) {
 		ret = mk_arch_confirm_parked(phys_cpu);
 		if (ret) {
 			pr_err("Instance %d (%s): CPU %llu is not parked: %d\n",
@@ -402,6 +413,7 @@ static int mk_instance_confirm_parked(struct mk_instance *instance)
 		}
 	}
 
+	mk_cpu_set_free(cpus);
 	return failed ? -EBUSY : 0;
 }
 
@@ -527,7 +539,7 @@ void mk_instance_free_memory(struct mk_instance *instance)
 		return;
 
 	if (!list_empty(&instance->res.memory))
-		mk_instance_release_spawn_state(instance);
+		mk_arch_release_instance(instance);
 	mk_instance_free_regions(instance);
 }
 
@@ -749,7 +761,7 @@ static void mk_instance_cut_off(struct mk_instance *instance)
  * that kernel said: its image, memory, CPUs and devices are taken from an
  * active instance only by asking its kernel, and one that was cut off
  * answers nothing. So a halt stops the instance only once every CPU it
- * started is seen parked. Until then it can be force halted, and that is
+ * owns is seen parked. Until then it can be force halted, and that is
  * all.
  */
 static int mk_instance_settle_halted(struct mk_instance *instance)

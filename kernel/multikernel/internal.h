@@ -251,13 +251,6 @@ int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
 int mk_instance_alloc_ring(struct mk_instance *instance);
 void mk_instance_free_ring(struct mk_instance *instance);
 
-/* park.c */
-int mk_instance_start_boot_cpu(struct mk_instance *instance,
-			       struct kimage *image);
-void mk_instance_release_spawn_state(struct mk_instance *instance);
-int mk_repark_cpu_to_instance(struct mk_instance *instance, mk_phys_cpu_t phys_cpu);
-int mk_repark_cpu_to_host(struct mk_instance *instance, mk_phys_cpu_t phys_cpu);
-
 /* fault.c */
 #ifdef CONFIG_OF
 void mk_fault_publish(void);

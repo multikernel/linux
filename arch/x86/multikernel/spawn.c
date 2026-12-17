@@ -287,7 +287,7 @@ err:
 
 /**
  * mk_arch_release_instance - Free an instance's spawn resources
- * @instance: Instance being torn down, every CPU it started parked
+ * @instance: Instance being torn down, every CPU it owned parked
  *
  */
 void mk_arch_release_instance(struct mk_instance *instance)

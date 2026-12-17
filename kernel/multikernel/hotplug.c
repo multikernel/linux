@@ -828,18 +828,11 @@ static int mk_stopped_cpu_remove(struct mk_instance *instance,
 {
 	int ret;
 
-	/*
-	 * A CPU the instance has already run on is parked on that
-	 * instance's context. Bring it back to the host slot before
-	 * handing it to the pool, or a later spawn would try to wake
-	 * it through a context it no longer watches. No-op for a CPU
-	 * that never left the host slot; on failure the CPU stays
-	 * with the instance rather than entering the pool unreachable.
-	 */
-	ret = mk_repark_cpu_to_host(instance, cpu_id);
+	/* The instance may have been started since its state was read */
+	ret = mk_arch_confirm_parked(cpu_id);
 	if (ret < 0) {
-		pr_err("CPU %llu not reparked to host: %d\n",
-		       cpu_id, ret);
+		pr_err("CPU %llu of instance %d is not parked: %d\n",
+		       cpu_id, instance->id, ret);
 		return ret;
 	}
 
@@ -864,17 +857,10 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 	if (ret < 0)
 		return ret;
 
-	/*
-	 * The spawn kernel parked the CPU on its own context when it went
-	 * offline. Bring it back to the host slot so it can be spawned or
-	 * hot-added elsewhere. If the CPU never claims the repark it still
-	 * watches the instance's context, so it must stay accounted to the
-	 * instance; released to the pool, a later spawn would target a CPU
-	 * that cannot hear the host slot.
-	 */
-	ret = mk_repark_cpu_to_host(instance, cpu_id);
+	/* Offline in its kernel before it has parked; until then it stays */
+	ret = mk_arch_confirm_parked(cpu_id);
 	if (ret < 0) {
-		pr_err("CPU %llu offline in instance %d but not reparked to host: %d\n",
+		pr_err("CPU %llu offline in instance %d but not parked: %d\n",
 		       cpu_id, instance->id, ret);
 		return ret;
 	}
@@ -922,10 +908,6 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 	};
 	int ret;
 
-	/*
-	 * Only a CPU from the assignable pool is parked on the host slot;
-	 * publishing a wakeup for any other CPU can only time out.
-	 */
 	if (!mk_cpus_held(&mk_pool, cpu_id)) {
 		pr_err("CPU %llu is not in this kernel's pool\n",
 		       cpu_id);
@@ -940,40 +922,33 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 		return -EINVAL;
 	}
 
+	/* The pool set must be able to take the CPU back once it parks */
+	ret = mk_cpus_reserve(&mk_pool, 1);
+	if (ret)
+		return ret;
+
 	/* The instance may aim MSIs at the CPU as soon as it has it */
 	ret = mk_instance_allow_cpu_msi(instance, cpu_id);
 	if (ret)
 		return ret;
 
-	/*
-	 * The CPU is parked on the host slot, where the spawn kernel's
-	 * secondary wakeup cannot reach it. Point it at the instance's
-	 * context before asking the instance to online it.
-	 */
-	ret = mk_repark_cpu_to_instance(instance, cpu_id);
-	if (ret < 0) {
-		pr_err("Failed to repark CPU %llu to instance %d: %d\n",
-		       cpu_id, instance->id, ret);
+	/* Its kernel may run on the CPU from the moment it is asked */
+	ret = mk_instance_take_cpu(instance, cpu_id);
+	if (ret)
 		goto forbid;
-	}
 
 	ret = mk_hotplug_request(instance, MK_RES_CPU_ADD, &payload,
 				 sizeof(payload));
-	if (ret < 0) {
-		/*
-		 * Best effort: if the instance never picked the CPU up, it
-		 * is still parked on the instance context and comes home;
-		 * if the instance onlined it despite the error, nothing is
-		 * watching the context and this times out harmlessly.
-		 */
-		mk_repark_cpu_to_host(instance, cpu_id);
-		goto forbid;
-	}
+	if (!ret)
+		return 0;
 
-	if (mk_instance_take_cpu(instance, cpu_id))
-		pr_warn("Failed to track CPU %llu in instance %d\n",
-			cpu_id, instance->id);
-	return 0;
+	/* Whatever it answered, its kernel may have onlined the CPU anyway */
+	if (mk_arch_confirm_parked(cpu_id)) {
+		pr_err("CPU %llu not added to instance %d but not parked: it stays with the instance\n",
+		       cpu_id, instance->id);
+		return ret;
+	}
+	mk_cpus_move_one(&instance->res, &mk_pool, cpu_id);
 
 forbid:
 	mk_instance_forbid_cpu_msi(instance, cpu_id);

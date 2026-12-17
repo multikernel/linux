@@ -219,11 +219,8 @@ struct mk_resources {
 extern struct mutex mk_resources_lock;
 
 /*
- * Every CPU start and park confirmation. Spawn, hotplug repark and
- * parked-confirmation run from different syscall paths with no common
- * lock, and who counts as started must not change under any of them.
- * This kernel's, not the pool's: a backup confirms its host's CPUs parked
- * before it has a pool.
+ * Serializes starting a CPU out of the pool, which spawns and the riscv
+ * hart probe do from paths with no common lock.
  */
 extern struct mutex mk_park_lock;
 
@@ -327,15 +324,6 @@ struct mk_instance {
 
 	/* Reused across re-spawns, see mk_arch_release_instance() */
 	struct mk_instance_arch arch;
-
-	/*
-	 * CPUs handed to this instance's kernel and not yet seen parked
-	 * again. They must be confirmed parked before the image is rewritten
-	 * and they pin the pool until they are. Not @res.cpus: hotplug moves
-	 * CPUs in and out while the instance runs, and a stopped instance
-	 * can gain CPUs that still sit in the pool.
-	 */
-	struct mk_cpu_set *cpus_started;
 
 	/*
 	 * The host tree user space handed over at creation: the machine's
@@ -721,7 +709,7 @@ int mk_arch_fence_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu);
  * mk_park_lock held. The arch keeps its spawn resources in the instance
  * so a re-spawn can reuse them; mk_arch_release_instance() frees them
  * when the instance's memory is torn down, once every CPU the instance
- * started is parked again.
+ * owned is parked again.
  */
 int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance);
 void mk_arch_release_instance(struct mk_instance *instance);

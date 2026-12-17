@@ -3,7 +3,7 @@
 # Makefile for multikernel support
 #
 
-obj-y += core.o cpuset.o chunk.o mem.o pool.o resources.o kernfs.o dts.o instance_dt.o manifest.o ipi.o messaging.o overlay.o hotplug.o baseline.o park.o arch.o lsm.o virtio.o doorbell.o virtio_host.o vring.o
+obj-y += core.o cpuset.o chunk.o mem.o pool.o resources.o kernfs.o dts.o instance_dt.o manifest.o ipi.o messaging.o overlay.o hotplug.o baseline.o arch.o lsm.o virtio.o doorbell.o virtio_host.o vring.o
 obj-$(CONFIG_MULTIKERNEL_FW_PARK) += boot_dtb.o
 obj-$(CONFIG_OF) += of_devices.o fault.o
 obj-$(CONFIG_PCI) += pci.o pciback.o lease.o
