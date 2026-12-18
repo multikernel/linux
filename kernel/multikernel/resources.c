@@ -218,15 +218,24 @@ static struct mk_pci_device *mk_pci_find(const struct list_head *devices,
 
 /* A request names the function it means by its IDs as well */
 static struct mk_pci_device *mk_pci_find_req(const struct list_head *devices,
-					     const struct mk_pci_device *req)
+					     const struct mk_pci_request *req)
 {
 	struct mk_pci_device *dev;
 
-	dev = mk_pci_find(devices, req->domain, req->bus,
-			  PCI_DEVFN(req->slot, req->func));
+	dev = mk_pci_find(devices, req->domain, req->bus, req->devfn);
 	if (dev && dev->vendor == req->vendor && dev->device == req->device)
 		return dev;
 	return NULL;
+}
+
+void mk_pci_requests_free(struct list_head *requests)
+{
+	struct mk_pci_request *req, *tmp;
+
+	list_for_each_entry_safe(req, tmp, requests, list) {
+		list_del(&req->list);
+		kfree(req);
+	}
 }
 
 bool mk_pci_held(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn)
@@ -345,15 +354,14 @@ static void mk_pci_not_held(const struct mk_resources *res, u16 domain, u8 bus,
 static int mk_pci_move_from_tree(struct mk_resources *to,
 				 const struct list_head *requested)
 {
-	struct mk_pci_device *req, *dev;
+	struct mk_pci_request *req;
+	struct mk_pci_device *dev;
 	bool free = true;
 
 	list_for_each_entry(req, requested, list) {
-		u8 devfn = PCI_DEVFN(req->slot, req->func);
-
-		if (!mk_of_pci_free(req->domain, req->bus, devfn)) {
-			mk_pci_not_held(&mk_pool, req->domain,
-					req->bus, devfn);
+		if (!mk_of_pci_free(req->domain, req->bus, req->devfn)) {
+			mk_pci_not_held(&mk_pool, req->domain, req->bus,
+					req->devfn);
 			free = false;
 		}
 	}
@@ -361,8 +369,7 @@ static int mk_pci_move_from_tree(struct mk_resources *to,
 		return -ENOENT;
 
 	list_for_each_entry(req, requested, list) {
-		dev = mk_of_pci_lend(req->domain, req->bus,
-				     PCI_DEVFN(req->slot, req->func));
+		dev = mk_of_pci_lend(req->domain, req->bus, req->devfn);
 		if (IS_ERR(dev))
 			return PTR_ERR(dev);
 
@@ -389,7 +396,7 @@ static void mk_pci_move_to_tree(struct list_head *devices)
  * mk_pci_move() - Move PCI functions from one holder to another
  * @from: holder they leave
  * @to: holder they join
- * @requested: list of struct mk_pci_device naming them, NULL for all
+ * @requested: list of struct mk_pci_request naming them, NULL for all
  *
  * Return: 0 on success, -ENOENT if @from does not hold one of them, or
  * another negative error code.
@@ -397,7 +404,8 @@ static void mk_pci_move_to_tree(struct list_head *devices)
 int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 		const struct list_head *requested)
 {
-	struct mk_pci_device *req, *dev;
+	struct mk_pci_request *req;
+	struct mk_pci_device *dev;
 	LIST_HEAD(moving);
 	bool held = true;
 
@@ -412,7 +420,7 @@ int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 				if (mk_pci_find_req(&from->pci_devices, req))
 					continue;
 				mk_pci_not_held(from, req->domain, req->bus,
-						PCI_DEVFN(req->slot, req->func));
+						req->devfn);
 				held = false;
 			}
 			if (!held)

@@ -107,6 +107,17 @@ struct mk_shutdown_payload {
  * What an instance is asked to have
  */
 
+/* A PCI function a user asks for: no holder has it until it is moved */
+struct mk_pci_request {
+	u16 domain;
+	u8 bus;
+	u8 devfn;
+	u16 vendor;			/* checked against the function at the move */
+	u16 device;
+	char label[MK_PCI_LABEL_LEN];	/* Name to give it, "" for none */
+	struct list_head list;
+};
+
 struct mk_pci_device {
 	char label[MK_PCI_LABEL_LEN];	/* Name it had where it was pooled, "" if none */
 	u16 vendor;
@@ -153,8 +164,9 @@ struct mk_mem_request {
 
 /* The resources node of a device tree, parsed */
 struct mk_dt_config {
-	/* The CPUs and devices asked for; memory is asked for by size */
+	/* The CPUs and platform devices asked for; memory is asked for by size */
 	struct mk_resources res;
+	struct list_head pci_requests;		/* struct mk_pci_request */
 	struct mk_mem_request mem;
 
 	struct list_head virtio_devices;	/* struct mk_virtio_dev */
@@ -334,6 +346,7 @@ void mk_pci_label(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
 int mk_pci_insert(struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
 		  const char *label);
 int mk_pci_erase(struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
+void mk_pci_requests_free(struct list_head *requests);
 int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 		const struct list_head *requested);
 int mk_pci_move_one(struct mk_resources *from, struct mk_resources *to,

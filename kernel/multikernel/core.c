@@ -563,7 +563,7 @@ int mk_instance_reserve_resources(struct mk_instance *instance,
 		pr_warn("Instance %d (%s): created without its CPUs: %d\n",
 			instance->id, instance->name, ret);
 
-	ret = mk_pci_move(&mk_pool, &instance->res, &config->res.pci_devices);
+	ret = mk_pci_move(&mk_pool, &instance->res, &config->pci_requests);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its PCI devices: %d\n",
 			instance->id, instance->name, ret);

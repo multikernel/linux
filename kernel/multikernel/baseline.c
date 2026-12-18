@@ -28,7 +28,8 @@
 
 /* What a baseline asks for, parsed and checked before any of it is moved */
 struct mk_baseline {
-	struct mk_resources res;	/* CPUs and devices; no memory here */
+	struct mk_resources res;	/* CPUs and platform devices; no memory here */
+	struct list_head pci_requests;	/* struct mk_pci_request */
 	struct mk_mem_request *mem;
 	int nr_mem;
 };
@@ -166,10 +167,10 @@ static int mk_baseline_validate_cpus(const struct mk_cpu_set *requested)
 
 static int mk_baseline_parse_pci_device(const void *fdt, int dev_node,
 					const char *dev_name,
-					struct list_head *pci_list)
+					struct list_head *requests)
 {
 	const fdt32_t *vendor_prop, *device_prop;
-	struct mk_pci_device *pci_dev;
+	struct mk_pci_request *req;
 	const char *label;
 	u16 domain;
 	u8 bus, devfn;
@@ -192,26 +193,25 @@ static int mk_baseline_parse_pci_device(const void *fdt, int dev_node,
 	}
 
 	label = fdt_getprop(fdt, dev_node, "label", &len);
-	if (label && strnlen(label, len) >= sizeof(pci_dev->label)) {
+	if (label && strnlen(label, len) >= sizeof(req->label)) {
 		pr_err("PCI device '%s' label is longer than %zu characters\n",
-		       dev_name, sizeof(pci_dev->label) - 1);
+		       dev_name, sizeof(req->label) - 1);
 		return -EINVAL;
 	}
 
-	pci_dev = kzalloc_obj(*pci_dev, GFP_KERNEL);
-	if (!pci_dev)
+	req = kzalloc_obj(*req, GFP_KERNEL);
+	if (!req)
 		return -ENOMEM;
 
 	if (label)
-		strscpy(pci_dev->label, label, sizeof(pci_dev->label));
-	pci_dev->vendor = (u16)fdt32_to_cpu(*vendor_prop);
-	pci_dev->device = (u16)fdt32_to_cpu(*device_prop);
-	pci_dev->domain = domain;
-	pci_dev->bus = bus;
-	pci_dev->slot = PCI_SLOT(devfn);
-	pci_dev->func = PCI_FUNC(devfn);
+		strscpy(req->label, label, sizeof(req->label));
+	req->vendor = (u16)fdt32_to_cpu(*vendor_prop);
+	req->device = (u16)fdt32_to_cpu(*device_prop);
+	req->domain = domain;
+	req->bus = bus;
+	req->devfn = devfn;
 
-	list_add_tail(&pci_dev->list, pci_list);
+	list_add_tail(&req->list, requests);
 	return 0;
 }
 
@@ -234,7 +234,7 @@ static int mk_baseline_parse_platform_device(const void *fdt, int dev_node,
 }
 
 static int mk_baseline_parse_devices(const void *fdt, int resources_node,
-				     struct mk_resources *res)
+				     struct mk_baseline *baseline)
 {
 	int devices_node, dev_node, ret;
 
@@ -255,11 +255,11 @@ static int mk_baseline_parse_devices(const void *fdt, int resources_node,
 
 		if (!strcmp(device_type, "pci")) {
 			ret = mk_baseline_parse_pci_device(fdt, dev_node, dev_name,
-							   &res->pci_devices);
+							   &baseline->pci_requests);
 		} else if (!strcmp(device_type, "platform")) {
 			ret = mk_baseline_parse_platform_device(fdt, dev_node,
 								dev_name,
-								&res->platform_devices);
+								&baseline->res.platform_devices);
 		} else {
 			pr_warn("Unknown device-type '%s' for device '%s', skipping\n",
 				device_type, dev_name);
@@ -358,25 +358,25 @@ static void mk_baseline_discover_cpus(void)
 }
 
 /* A device that stays behind does not fail the baseline */
-static void mk_baseline_initialize_devices(struct list_head *pci_list)
+static void mk_baseline_initialize_devices(struct list_head *requests)
 {
-	struct mk_pci_device *pci_dev;
+	struct mk_pci_request *req;
 	int ret;
 
-	list_for_each_entry(pci_dev, pci_list, list) {
-		ret = mk_pool_device_add(pci_dev->domain, pci_dev->bus,
-					 PCI_DEVFN(pci_dev->slot, pci_dev->func),
-					 pci_dev->label);
+	list_for_each_entry(req, requests, list) {
+		ret = mk_pool_device_add(req->domain, req->bus, req->devfn,
+					 req->label);
 		if (ret)
 			pr_warn("PCI device %04x:%04x@%04x:%02x:%02x.%x not moved into the pool: %d\n",
-				pci_dev->vendor, pci_dev->device, pci_dev->domain,
-				pci_dev->bus, pci_dev->slot, pci_dev->func, ret);
+				req->vendor, req->device, req->domain, req->bus,
+				PCI_SLOT(req->devfn), PCI_FUNC(req->devfn), ret);
 	}
 }
 
 static int mk_baseline_alloc(struct mk_baseline *baseline)
 {
 	mk_resources_init(&baseline->res);
+	INIT_LIST_HEAD(&baseline->pci_requests);
 	baseline->nr_mem = 0;
 	baseline->mem = kcalloc(MK_BASELINE_MAX_MEM_REQS, sizeof(*baseline->mem),
 				GFP_KERNEL);
@@ -386,6 +386,7 @@ static int mk_baseline_alloc(struct mk_baseline *baseline)
 static void mk_baseline_free(struct mk_baseline *baseline)
 {
 	mk_resources_free(&baseline->res);
+	mk_pci_requests_free(&baseline->pci_requests);
 	kfree(baseline->mem);
 }
 
@@ -405,7 +406,7 @@ static int mk_baseline_parse(const void *fdt, int resources_node,
 		return ret;
 	baseline->nr_mem = ret;
 
-	ret = mk_baseline_parse_devices(fdt, resources_node, &baseline->res);
+	ret = mk_baseline_parse_devices(fdt, resources_node, baseline);
 	if (ret)
 		return ret;
 
@@ -457,7 +458,7 @@ static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 	}
 
 	mk_baseline_discover_cpus();
-	mk_baseline_initialize_devices(&baseline->res.pci_devices);
+	mk_baseline_initialize_devices(&baseline->pci_requests);
 	/* They are not bound to anything here, so listing them is all it takes */
 	mk_platform_move(&baseline->res, &mk_pool, NULL);
 	return 0;

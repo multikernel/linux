@@ -30,6 +30,7 @@ void mk_dt_config_init(struct mk_dt_config *config)
 	memset(config, 0, sizeof(*config));
 	config->mem.node = NUMA_NO_NODE;
 	mk_resources_init(&config->res);
+	INIT_LIST_HEAD(&config->pci_requests);
 	INIT_LIST_HEAD(&config->virtio_devices);
 }
 
@@ -42,6 +43,7 @@ void mk_dt_config_free(struct mk_dt_config *config)
 		kfree(vdev);
 	}
 	mk_resources_free(&config->res);
+	mk_pci_requests_free(&config->pci_requests);
 }
 
 static int mk_dt_parse_memory(const void *fdt, int node,
@@ -130,7 +132,7 @@ static int mk_dt_add_pci_device(const void *fdt, int node,
 				u8 devfn)
 {
 	const fdt32_t *vendor, *device;
-	struct mk_pci_device *pci_dev;
+	struct mk_pci_request *req;
 	int vendor_len, device_len;
 
 	vendor = fdt_getprop(fdt, node, "vendor-id", &vendor_len);
@@ -142,18 +144,17 @@ static int mk_dt_add_pci_device(const void *fdt, int node,
 		return -EINVAL;
 	}
 
-	pci_dev = kzalloc_obj(*pci_dev, GFP_KERNEL);
-	if (!pci_dev)
+	req = kzalloc_obj(*req, GFP_KERNEL);
+	if (!req)
 		return -ENOMEM;
 
-	pci_dev->vendor = fdt32_to_cpu(*vendor);
-	pci_dev->device = fdt32_to_cpu(*device);
-	pci_dev->domain = domain;
-	pci_dev->bus = bus;
-	pci_dev->slot = PCI_SLOT(devfn);
-	pci_dev->func = PCI_FUNC(devfn);
+	req->vendor = fdt32_to_cpu(*vendor);
+	req->device = fdt32_to_cpu(*device);
+	req->domain = domain;
+	req->bus = bus;
+	req->devfn = devfn;
 
-	list_add_tail(&pci_dev->list, &config->res.pci_devices);
+	list_add_tail(&req->list, &config->pci_requests);
 	return 0;
 }
 
