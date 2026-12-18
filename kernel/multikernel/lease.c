@@ -293,10 +293,36 @@ int mk_lease_allow_msi(struct mk_lease *lease, phys_addr_t doorbell)
 	return mk_iommu_allow_msi(lease->pdev, doorbell);
 }
 
-static struct pci_dev *mk_lease_find_pdev(const struct mk_pci_device *mine)
+/*
+ * The functions an instance is to be lent, each with a reference. Its
+ * list may change under a device move while the instance starts, so it
+ * is read once, under the lock.
+ */
+static struct pci_dev **mk_instance_pdevs(struct mk_instance *instance,
+					  unsigned int *nr)
 {
-	return pci_get_domain_bus_and_slot(mine->domain, mine->bus,
-					   PCI_DEVFN(mine->slot, mine->func));
+	struct mk_pci_device *mine;
+	struct pci_dev **pdevs;
+	unsigned int n = 0;
+
+	guard(mutex)(&mk_resources_lock);
+	list_for_each_entry(mine, &instance->res.pci_devices, list)
+		n++;
+	pdevs = kcalloc(n, sizeof(*pdevs), GFP_KERNEL);
+	if (!pdevs)
+		return NULL;
+
+	*nr = 0;
+	list_for_each_entry(mine, &instance->res.pci_devices, list) {
+		pdevs[*nr] = pci_get_domain_bus_and_slot(mine->domain, mine->bus,
+				PCI_DEVFN(mine->slot, mine->func));
+		if (!pdevs[*nr])
+			pr_warn("Instance %d: no PCI function %04x:%02x:%02x.%x here to lend\n",
+				instance->id, mine->domain, mine->bus,
+				mine->slot, mine->func);
+		(*nr)++;
+	}
+	return pdevs;
 }
 
 /**
@@ -308,32 +334,54 @@ static struct pci_dev *mk_lease_find_pdev(const struct mk_pci_device *mine)
  */
 int mk_instance_grant_devices(struct mk_instance *instance)
 {
-	struct mk_pci_device *mine;
+	struct pci_dev **pdevs;
+	unsigned int nr = 0, i;
 	int ret = 0;
 
-	list_for_each_entry(mine, &instance->res.pci_devices, list) {
-		struct pci_dev *pdev = mk_lease_find_pdev(mine);
+	pdevs = mk_instance_pdevs(instance, &nr);
+	if (!pdevs)
+		return -ENOMEM;
 
-		if (!pdev) {
-			pr_warn("Instance %d: no PCI function %04x:%02x:%02x.%x here to lend\n",
-				instance->id, mine->domain, mine->bus, mine->slot,
-				mine->func);
+	for (i = 0; i < nr && !ret; i++) {
+		if (!pdevs[i]) {
 			ret = -ENODEV;
 			break;
 		}
-
-		ret = mk_lease_grant(instance, pdev);
+		ret = mk_lease_grant(instance, pdevs[i]);
 		if (ret)
-			pci_err(pdev, "not lent to instance %d: %d\n",
+			pci_err(pdevs[i], "not lent to instance %d: %d\n",
 				instance->id, ret);
-		pci_dev_put(pdev);
-		if (ret)
-			break;
 	}
+
+	for (i = 0; i < nr; i++)
+		pci_dev_put(pdevs[i]);
+	kfree(pdevs);
 
 	if (ret)
 		mk_instance_fence_devices(instance);
 	return ret;
+}
+
+/*
+ * What an instance holds is what its leases say, whatever its list says
+ * at the time: walk the functions mk_pciback has.
+ */
+struct mk_lease_walk {
+	struct mk_instance *instance;
+	phys_addr_t start;
+	size_t size;
+	bool msi;
+};
+
+static int mk_lease_for_each(void *data, int (*fn)(struct device *, void *))
+{
+	return driver_for_each_device(&mk_lease_driver.driver, NULL, data, fn);
+}
+
+static int mk_lease_fence_one(struct device *dev, void *data)
+{
+	mk_lease_fence(data, to_pci_dev(dev));
+	return 0;
 }
 
 /**
@@ -342,16 +390,21 @@ int mk_instance_grant_devices(struct mk_instance *instance)
  */
 void mk_instance_fence_devices(struct mk_instance *instance)
 {
-	struct mk_pci_device *mine;
+	mk_lease_for_each(instance, mk_lease_fence_one);
+}
 
-	list_for_each_entry(mine, &instance->res.pci_devices, list) {
-		struct pci_dev *pdev = mk_lease_find_pdev(mine);
+static int mk_lease_unmap_one(struct device *dev, void *data)
+{
+	const struct mk_lease_walk *walk = data;
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mk_lease *lease;
 
-		if (pdev) {
-			mk_lease_fence(instance, pdev);
-			pci_dev_put(pdev);
-		}
+	lease = mk_lease_lock(walk->instance, pdev);
+	if (lease) {
+		mk_iommu_unmap(pdev, walk->start, walk->size);
+		mk_lease_unlock(lease);
 	}
+	return 0;
 }
 
 /**
@@ -364,21 +417,27 @@ void mk_instance_fence_devices(struct mk_instance *instance)
 void mk_instance_unmap_devices(struct mk_instance *instance,
 			       phys_addr_t start, size_t size)
 {
-	struct mk_pci_device *mine;
+	struct mk_lease_walk walk = {
+		.instance = instance, .start = start, .size = size,
+	};
 
-	list_for_each_entry(mine, &instance->res.pci_devices, list) {
-		struct pci_dev *pdev = mk_lease_find_pdev(mine);
-		struct mk_lease *lease;
+	mk_lease_for_each(&walk, mk_lease_unmap_one);
+}
 
-		if (!pdev)
-			continue;
-		lease = mk_lease_lock(instance, pdev);
-		if (lease) {
-			mk_iommu_unmap(pdev, start, size);
-			mk_lease_unlock(lease);
-		}
-		pci_dev_put(pdev);
+static int mk_lease_map_one(struct device *dev, void *data)
+{
+	const struct mk_lease_walk *walk = data;
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mk_lease *lease;
+	int ret = 0;
+
+	lease = mk_lease_lock(walk->instance, pdev);
+	if (lease) {
+		ret = walk->msi ? mk_lease_allow_msi(lease, walk->start) :
+				  mk_iommu_map(pdev, walk->start, walk->size);
+		mk_lease_unlock(lease);
 	}
+	return ret;
 }
 
 /*
@@ -389,26 +448,12 @@ void mk_instance_unmap_devices(struct mk_instance *instance,
 static int mk_instance_map_leased(struct mk_instance *instance,
 				  phys_addr_t start, size_t size, bool msi)
 {
-	struct mk_pci_device *mine;
-	int ret = 0;
+	struct mk_lease_walk walk = {
+		.instance = instance, .start = start, .size = size, .msi = msi,
+	};
+	int ret;
 
-	list_for_each_entry(mine, &instance->res.pci_devices, list) {
-		struct pci_dev *pdev = mk_lease_find_pdev(mine);
-		struct mk_lease *lease;
-
-		if (!pdev)
-			continue;
-		lease = mk_lease_lock(instance, pdev);
-		if (lease) {
-			ret = msi ? mk_lease_allow_msi(lease, start) :
-				    mk_iommu_map(pdev, start, size);
-			mk_lease_unlock(lease);
-		}
-		pci_dev_put(pdev);
-		if (ret)
-			break;
-	}
-
+	ret = mk_lease_for_each(&walk, mk_lease_map_one);
 	if (ret)
 		mk_instance_unmap_devices(instance, start, size);
 	return ret;

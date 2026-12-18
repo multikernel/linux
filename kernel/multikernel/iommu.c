@@ -211,6 +211,7 @@ static int mk_iommu_check_member(struct device *dev, void *data)
 	if (!mk_lease_held(pdev))
 		return 0;
 
+	guard(mutex)(&mk_resources_lock);
 	list_for_each_entry(mine, &grant->instance->res.pci_devices, list) {
 		if (mine->domain == pci_domain_nr(pdev->bus) &&
 		    mine->bus == pdev->bus->number &&
