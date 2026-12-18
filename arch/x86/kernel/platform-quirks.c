@@ -12,6 +12,7 @@
 #include <asm/multikernel.h>
 #include <asm/bios_ebda.h>
 #include <asm/x86_init.h>
+#include <asm/i8259.h>
 #include <asm/mc146818rtc.h>
 #include <asm/tsc.h>
 #include <asm/pci_x86.h>
@@ -204,6 +205,11 @@ void __init x86_early_init_platform_quirks(void)
 		x86_platform.get_wallclock = get_rtc_noop;
 		x86_platform.set_wallclock = multikernel_set_wallclock;
 		multikernel_setup_calibration();
+		/*
+		 * So is the 8259: probing it writes its masks, and setting it
+		 * up reprograms it.
+		 */
+		legacy_pic = &null_legacy_pic;
 		x86_platform.legacy.devices.pnpbios = 0;
 		x86_platform.legacy.devices.pcspkr = 0;
 		x86_platform.legacy.devices.serial = 0;
