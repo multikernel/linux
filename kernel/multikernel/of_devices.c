@@ -3,17 +3,18 @@
  * Copyright (C) 2026 Multikernel Technologies, Inc. All rights reserved
  *
  * A spawn kernel's devices are the nodes of its boot tree, which gates
- * the platform devices it registers and the PCI slots it probes, and
- * names its network interfaces by their labels.
+ * the platform devices it registers and names its network interfaces by
+ * their labels. Its PCI front end reaches only the slots the tree
+ * describes.
  *
  * Its PCI devices have the tree as their only record: a node without a
  * status property is this kernel's, status = "reserved" marks one lent to
  * an instance of its own, as the devicetree specification spells a device
  * in use by another entity. A device of this kernel is free to lend while
  * none of its drivers has it, as a host's pool device is. Lending and
- * returning are edits to the live tree, so every reader, the probe gate,
- * the trees served to user space and the boot tree of a nested spawn,
- * sees the same ownership.
+ * returning are edits to the live tree, so every reader, the trees
+ * served to user space and the boot tree of a nested spawn, sees the
+ * same ownership.
  */
 
 #include <linux/kernel.h>
@@ -200,37 +201,6 @@ void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn)
 			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 	of_node_put(np);
 }
-
-/**
- * mk_pci_should_probe - Whether a PCI slot is this kernel's to probe
- * @bus: PCI bus
- * @devfn: device/function number
- *
- * Called before any config space read of the slot. A spawn kernel owns
- * exactly the devices its device tree describes under the bus's node,
- * bridges on the way down included, and must not touch any other slot
- * on the fabric it shares. A host probes everything: what it gives away
- * leaves it by explicit hot-unplug.
- *
- * Returns: true if probing should proceed, false to skip entirely
- */
-bool mk_pci_should_probe(struct pci_bus *bus, int devfn)
-{
-	struct device_node *np;
-	bool available;
-
-	if (!mk_parent())
-		return true;
-
-	if (!bus->dev.of_node)
-		return false;
-
-	np = of_pci_find_child_device(bus->dev.of_node, devfn);
-	available = np && of_device_is_available(np);
-	of_node_put(np);
-	return available;
-}
-EXPORT_SYMBOL_GPL(mk_pci_should_probe);
 
 /*
  * A netdev's label is its interface name, the one the device had in the

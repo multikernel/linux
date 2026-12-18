@@ -586,11 +586,7 @@ void *mk_kimage_alloc(struct kimage *image, size_t size, size_t align,
 		      phys_addr_t min, phys_addr_t max);
 void mk_kimage_free(struct kimage *image, void *virt_addr, size_t size);
 
-/*
- * Whether this kernel may touch a device at all. A spawn must not even
- * read the config space of a PCI function that is not its own.
- */
-bool mk_pci_should_probe(struct pci_bus *bus, int devfn);
+/* Whether this kernel may touch a platform device at all */
 bool mk_platform_device_allowed(const char *name, const char *hid);
 
 /* Accept the manifest handed over at boot */
@@ -631,10 +627,6 @@ static inline void *mk_kimage_alloc(struct kimage *image, size_t size,
 static inline void mk_kimage_free(struct kimage *image, void *virt_addr,
 				  size_t size)
 {
-}
-static inline bool mk_pci_should_probe(struct pci_bus *bus, int devfn)
-{
-	return true;
 }
 static inline bool mk_platform_device_allowed(const char *name, const char *hid)
 {

@@ -112,7 +112,7 @@ static int mk_pcifront_direct(struct mk_pcifront_bus *fb, unsigned int devfn,
 {
 	void __iomem *addr;
 
-	if (!fb->ecam || !test_bit(devfn, fb->devfns)) {
+	if (!fb->ecam) {
 		if (subtype == MK_PCI_CFG_READ)
 			*val = ~0U;
 		return PCIBIOS_DEVICE_NOT_FOUND;
@@ -169,6 +169,13 @@ static int mk_pcifront_access(struct mk_pcifront_bus *fb, unsigned int devfn,
 			      int where, int size, u32 *val, u32 subtype)
 {
 	int result, ret;
+
+	/* The host would refuse it too, but only after a trip through a worker */
+	if (!test_bit(devfn, fb->devfns)) {
+		if (subtype == MK_PCI_CFG_READ)
+			*val = ~0U;
+		return PCIBIOS_DEVICE_NOT_FOUND;
+	}
 
 	if (READ_ONCE(mk_pcifront_direct_access))
 		return mk_pcifront_direct(fb, devfn, where, size, val, subtype);
