@@ -160,9 +160,6 @@ bool mk_park_ready(void);
 bool mk_starts_from_cell(u32 apicid);
 int mk_start_from_cell(u32 apicid, unsigned int cpu);
 
-/* Park a pool CPU leaving this kernel (play_dead path) */
-void __noreturn multikernel_play_dead(void);
-
 /* Build a spawn E820 table from the instance's current memory grant */
 int mk_e820_fill(struct mk_instance *instance, struct boot_params *params);
 int mk_e820_emit_firmware_ram(void *fdt);

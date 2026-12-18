@@ -1497,41 +1497,26 @@ void __noreturn hlt_play_dead(void)
 		native_halt();
 }
 
-#ifdef CONFIG_MULTIKERNEL
-/*
- * multikernel_play_dead - Park a multikernel pool CPU
- *
- * The CPU waits in its park table cell, where whichever kernel owns it
- * next starts it. This function never returns; a CPU with no cell halts
- * dead, still revivable via INIT.
- */
-void __noreturn multikernel_play_dead(void)
-{
-	if (cpu_feature_enabled(X86_FEATURE_KERNEL_IBRS))
-		__update_spec_ctrl(0);
-
-	play_dead_common();
-
-	mk_park_this_cpu();
-
-	pr_emerg("CPU %d: no park cell, halting permanently\n",
-		 smp_processor_id());
-	while (1)
-		native_halt();
-}
-#endif
-
 void __noreturn native_play_dead(void)
 {
 	if (cpu_feature_enabled(X86_FEATURE_KERNEL_IBRS))
 		__update_spec_ctrl(0);
 
-	/* A spawn cannot send INIT/SIPI: it wakes a CPU only from its park cell */
-	if (IS_ENABLED(CONFIG_MULTIKERNEL) &&
-	    (cpu_departing(smp_processor_id()) || mk_parent()))
-		multikernel_play_dead();
-
 	play_dead_common();
+
+	/*
+	 * A spawn cannot send INIT/SIPI: it wakes a CPU only from its park
+	 * cell. Without one, halt: cpuidle would monitor memory a later
+	 * kernel may reuse, and wake into it.
+	 */
+	if (IS_ENABLED(CONFIG_MULTIKERNEL) &&
+	    (cpu_departing(smp_processor_id()) || mk_parent())) {
+		mk_park_this_cpu();
+		pr_emerg("CPU %d: no park cell, halting permanently\n",
+			 smp_processor_id());
+		hlt_play_dead();
+	}
+
 	tboot_shutdown(TB_SHUTDOWN_WFS);
 
 	/* Below returns only on error. */
