@@ -44,7 +44,4 @@ extern char multikernel_relocate_kernel_start[];
 extern char multikernel_relocate_kernel_end[];
 extern char mk_secondary_trampoline[];
 
-/* head_64.S: where a secondary enters this kernel, on its page table already */
-void multikernel_secondary_startup(void);
-
 #endif /* _ARCH_X86_MULTIKERNEL_INTERNAL_H */

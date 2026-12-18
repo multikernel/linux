@@ -130,7 +130,7 @@ SYM_CODE_END(multikernel_relocate_kernel)
  * What is left is the switch to the page table of the kernel we join,
  * which maps this code at its physical address too.
  *
- * Args: %rdi=identity_cr3, %rsi=entry, %rdx=gs_base, %rcx=stack,
+ * Args: %rdi=identity_cr3, %rsi=entry, %rdx=unused, %rcx=stack,
  *       %r8=trampoline_phys, %r9=spawn_cr3
  */
 SYM_CODE_START_NOALIGN(mk_secondary_trampoline)
@@ -145,9 +145,17 @@ SYM_CODE_START_NOALIGN(mk_secondary_trampoline)
 	movq	%rcx, %rsp
 	xorq	%rbp, %rbp
 
+	/*
+	 * The entry expects the segment bases INIT leaves, and a paranoid
+	 * entry (NMI) before cpu_init() trusts KERNEL_GS_BASE.
+	 */
+	xorl	%eax, %eax
+	xorl	%edx, %edx
 	movl	$MSR_GS_BASE, %ecx
-	movq	%rdx, %rax
-	shrq	$32, %rdx
+	wrmsr
+	movl	$MSR_KERNEL_GS_BASE, %ecx
+	wrmsr
+	movl	$MSR_FS_BASE, %ecx
 	wrmsr
 
 	/*
@@ -308,7 +316,7 @@ SYM_CODE_START_NOALIGN(mk_cell_park)
 
 .Lcell_secondary:
 	/*
-	 * mk_secondary_trampoline(identity_cr3, entry, gs_base, stack,
+	 * mk_secondary_trampoline(identity_cr3, entry, unused, stack,
 	 *                         trampoline_phys, spawn_cr3)
 	 */
 	movq	MK_CELL_arg + 0 * 8(%r12), %rdi
@@ -384,3 +392,14 @@ mk_cell_park_end:
 
 	.globl multikernel_relocate_kernel_end
 multikernel_relocate_kernel_end:
+
+	/* Where a spawn of this kernel enters; it also marks one that can be */
+	.section .note.multikernel, "a"
+	.balign 4
+	.long	2f - 1f
+	.long	4f - 3f
+	.long	0x4d4b
+1:	.asciz	"Linux"
+2:	.balign 4
+3:	.quad	startup_64 - __START_KERNEL_map
+4:	.balign 4

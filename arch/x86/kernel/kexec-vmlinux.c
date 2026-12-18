@@ -37,7 +37,7 @@
 #define MIN_INITRD_LOAD_ADDR	0x1000000
 #define RNG_SEED_LENGTH		512
 
-/* The note of arch/x86/multikernel/head_64.S: where a spawn enters */
+/* The note of arch/x86/multikernel/direct_boot.S: where a spawn enters */
 #define MK_ENTRY_NOTE_NAME	"Linux"
 #define MK_ENTRY_NOTE_TYPE	0x4d4b
 

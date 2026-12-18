@@ -39,6 +39,7 @@
 #include <asm/bootparam.h>
 #include <asm/multikernel.h>
 #include <asm/processor.h>
+#include <asm/realmode.h>
 #include <asm/reboot.h>
 #include <asm/setup.h>
 #include <asm/smp.h>
@@ -436,8 +437,8 @@ int mk_start_from_cell(u32 apicid, unsigned int cpu)
 	}
 
 	args[0] = __pa(mk_wake_pgd);
-	args[1] = (unsigned long)multikernel_secondary_startup;
-	args[2] = per_cpu_offset(cpu);
+	args[1] = (unsigned long)secondary_startup_64;
+	args[2] = 0;
 	args[3] = (unsigned long)idle_task(cpu)->thread.sp;
 	args[4] = mk_trampoline_phys +
 		  (mk_secondary_trampoline - multikernel_relocate_kernel_start);
