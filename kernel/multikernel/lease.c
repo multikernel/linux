@@ -27,6 +27,7 @@
 #define pr_fmt(fmt) "mk_lease: " fmt
 
 #include <linux/device.h>
+#include <linux/kref.h>
 #include <linux/multikernel.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
@@ -38,30 +39,63 @@
 
 struct mk_lease {
 	struct pci_dev *pdev;
+	struct kref ref;
 	struct mutex lock;		/* grant and end, and what hangs off a lease */
 	struct mk_instance *holder;	/* NULL outside a lease */
+	bool gone;			/* the function was unbound: no more leases */
 };
 
 static struct pci_driver mk_lease_driver;
 
-static struct mk_lease *mk_lease_of(struct pci_dev *pdev)
+/*
+ * A lease is found from its function's driver data, which the function's
+ * removal clears and frees: the lookup and the reference it takes are
+ * made under this lock, and removal clears the data under it.
+ */
+static DEFINE_SPINLOCK(mk_lease_data_lock);
+
+static bool mk_lease_bound(struct pci_dev *pdev)
 {
-	if (!pdev->dev.driver ||
-	    to_pci_driver(pdev->dev.driver) != &mk_lease_driver)
-		return NULL;
-	return pci_get_drvdata(pdev);
+	struct device_driver *drv = READ_ONCE(pdev->dev.driver);
+
+	return drv && to_pci_driver(drv) == &mk_lease_driver;
+}
+
+static struct mk_lease *mk_lease_get(struct pci_dev *pdev)
+{
+	struct mk_lease *lease = NULL;
+
+	guard(spinlock)(&mk_lease_data_lock);
+	if (mk_lease_bound(pdev))
+		lease = pci_get_drvdata(pdev);
+	if (lease)
+		kref_get(&lease->ref);
+	return lease;
+}
+
+static void mk_lease_release(struct kref *ref)
+{
+	struct mk_lease *lease = container_of(ref, struct mk_lease, ref);
+
+	mutex_destroy(&lease->lock);
+	kfree(lease);
+}
+
+static void mk_lease_put(struct mk_lease *lease)
+{
+	kref_put(&lease->ref, mk_lease_release);
 }
 
 /* Whether this kernel let go of the function, lent or not */
 bool mk_lease_held(struct pci_dev *pdev)
 {
-	return mk_lease_of(pdev);
+	return mk_lease_bound(pdev);
 }
 
 /* Whether a driver of this kernel has the function, which it then cannot lend */
 bool mk_lease_driven(struct pci_dev *pdev)
 {
-	return pdev->dev.driver && !mk_lease_of(pdev);
+	return READ_ONCE(pdev->dev.driver) && !mk_lease_bound(pdev);
 }
 
 static int mk_lease_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -73,6 +107,7 @@ static int mk_lease_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!lease)
 		return -ENOMEM;
 	lease->pdev = pdev;
+	kref_init(&lease->ref);
 	mutex_init(&lease->lock);
 
 	/*
@@ -85,7 +120,8 @@ static int mk_lease_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return ret;
 	}
 
-	pci_set_drvdata(pdev, lease);
+	scoped_guard(spinlock, &mk_lease_data_lock)
+		pci_set_drvdata(pdev, lease);
 	return 0;
 }
 
@@ -111,11 +147,14 @@ static void mk_lease_remove(struct pci_dev *pdev)
 {
 	struct mk_lease *lease = pci_get_drvdata(pdev);
 
-	scoped_guard(mutex, &lease->lock)
+	scoped_guard(spinlock, &mk_lease_data_lock)
+		pci_set_drvdata(pdev, NULL);
+	scoped_guard(mutex, &lease->lock) {
 		mk_lease_end(lease, false);
+		lease->gone = true;
+	}
 	mk_iommu_unclaim(pdev);
-	mutex_destroy(&lease->lock);
-	kfree(lease);
+	mk_lease_put(lease);
 }
 
 static struct pci_driver mk_lease_driver = {
@@ -148,7 +187,7 @@ int mk_lease_bind(struct pci_dev *pdev)
 	if (pci_is_bridge(pdev))
 		return -EINVAL;
 
-	if (mk_lease_of(pdev))
+	if (mk_lease_bound(pdev))
 		return 0;
 	if (pdev->dev.driver)
 		return -EBUSY;
@@ -174,41 +213,32 @@ int mk_lease_bind(struct pci_dev *pdev)
  */
 int mk_lease_unbind(struct pci_dev *pdev)
 {
-	struct mk_lease *lease = mk_lease_of(pdev);
+	struct mk_lease *lease = mk_lease_get(pdev);
+	bool lent;
 
 	if (!lease)
 		return 0;
 
-	scoped_guard(mutex, &lease->lock) {
-		if (lease->holder)
-			return -EBUSY;
-	}
+	scoped_guard(mutex, &lease->lock)
+		lent = lease->holder;
+	mk_lease_put(lease);
+	if (lent)
+		return -EBUSY;
 
 	device_release_driver(&pdev->dev);
 	mk_iommu_reprobe_group(pdev);
 	return 0;
 }
 
-/**
- * mk_lease_grant - Give an instance a function until mk_lease_fence()
- * @instance: The instance, about to start or running
- * @pdev: The function, which this kernel does not drive
- *
- * Returns: 0 on success, -EBUSY if a driver of this kernel or another
- * instance has the function, or another negative error code
- */
-int mk_lease_grant(struct mk_instance *instance, struct pci_dev *pdev)
+static int mk_lease_start(struct mk_instance *instance, struct mk_lease *lease)
 {
-	struct mk_lease *lease;
+	struct pci_dev *pdev = lease->pdev;
 	int ret;
 
-	ret = mk_lease_bind(pdev);
-	if (ret)
-		return ret;
-	lease = mk_lease_of(pdev);
+	lockdep_assert_held(&lease->lock);
 
-	guard(mutex)(&lease->lock);
-
+	if (lease->gone)
+		return -ENODEV;
 	if (lease->holder)
 		return -EBUSY;
 
@@ -230,6 +260,32 @@ int mk_lease_grant(struct mk_instance *instance, struct pci_dev *pdev)
 }
 
 /**
+ * mk_lease_grant - Give an instance a function until mk_lease_fence()
+ * @instance: The instance, about to start or running
+ * @pdev: The function, which this kernel does not drive
+ *
+ * Returns: 0 on success, -EBUSY if a driver of this kernel or another
+ * instance has the function, or another negative error code
+ */
+int mk_lease_grant(struct mk_instance *instance, struct pci_dev *pdev)
+{
+	struct mk_lease *lease;
+	int ret;
+
+	ret = mk_lease_bind(pdev);
+	if (ret)
+		return ret;
+	lease = mk_lease_get(pdev);
+	if (!lease)
+		return -ENODEV;
+
+	scoped_guard(mutex, &lease->lock)
+		ret = mk_lease_start(instance, lease);
+	mk_lease_put(lease);
+	return ret;
+}
+
+/**
  * mk_lease_fence - End an instance's lease on a function
  * @instance: The instance, which stopped or no longer has the function
  * @pdev: The function
@@ -238,14 +294,16 @@ int mk_lease_grant(struct mk_instance *instance, struct pci_dev *pdev)
  */
 void mk_lease_fence(struct mk_instance *instance, struct pci_dev *pdev)
 {
-	struct mk_lease *lease = mk_lease_of(pdev);
+	struct mk_lease *lease = mk_lease_get(pdev);
 
 	if (!lease)
 		return;
 
-	guard(mutex)(&lease->lock);
-	if (lease->holder == instance)
-		mk_lease_end(lease, true);
+	scoped_guard(mutex, &lease->lock) {
+		if (lease->holder == instance)
+			mk_lease_end(lease, true);
+	}
+	mk_lease_put(lease);
 }
 
 /**
@@ -260,14 +318,14 @@ void mk_lease_fence(struct mk_instance *instance, struct pci_dev *pdev)
 struct mk_lease *mk_lease_lock(struct mk_instance *instance,
 			       struct pci_dev *pdev)
 {
-	struct mk_lease *lease = mk_lease_of(pdev);
+	struct mk_lease *lease = mk_lease_get(pdev);
 
 	if (!lease)
 		return NULL;
 
 	mutex_lock(&lease->lock);
 	if (lease->holder != instance) {
-		mutex_unlock(&lease->lock);
+		mk_lease_unlock(lease);
 		return NULL;
 	}
 	return lease;
@@ -276,6 +334,7 @@ struct mk_lease *mk_lease_lock(struct mk_instance *instance,
 void mk_lease_unlock(struct mk_lease *lease)
 {
 	mutex_unlock(&lease->lock);
+	mk_lease_put(lease);
 }
 
 /**
