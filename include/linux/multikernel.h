@@ -586,8 +586,6 @@ void *mk_kimage_alloc(struct kimage *image, size_t size, size_t align,
 		      phys_addr_t min, phys_addr_t max);
 void mk_kimage_free(struct kimage *image, void *virt_addr, size_t size);
 
-/* Whether this kernel may touch a platform device at all */
-bool mk_platform_device_allowed(const char *name, const char *hid);
 
 /* Accept the manifest handed over at boot */
 void mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len);
@@ -627,10 +625,6 @@ static inline void *mk_kimage_alloc(struct kimage *image, size_t size,
 static inline void mk_kimage_free(struct kimage *image, void *virt_addr,
 				  size_t size)
 {
-}
-static inline bool mk_platform_device_allowed(const char *name, const char *hid)
-{
-	return true;
 }
 static inline void mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len)
 {
