@@ -45,6 +45,10 @@ unsigned int nr_uarts = CONFIG_SERIAL_8250_RUNTIME_UARTS;
 #define SERIAL_PORT_DFNS
 #endif
 
+#ifndef arch_has_legacy_serial_ports
+#define arch_has_legacy_serial_ports()	true
+#endif
+
 static const struct old_serial_port old_serial_port[] = {
 	SERIAL_PORT_DFNS /* defined in asm/serial.h */
 };
@@ -74,6 +78,9 @@ static void __init __serial8250_isa_init_ports(void)
 	/* chain base port ops to support Remote Supervisor Adapter */
 	univ8250_port_ops = *univ8250_port_base_ops;
 	univ8250_rsa_support(&univ8250_port_ops, univ8250_port_base_ops);
+
+	if (!arch_has_legacy_serial_ports())
+		return;
 
 	for (i = 0; i < ARRAY_SIZE(old_serial_port) && i < nr_uarts; i++) {
 		struct uart_8250_port *up = serial8250_get_port(i);
