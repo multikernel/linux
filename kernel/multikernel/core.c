@@ -1048,15 +1048,6 @@ int mk_instance_force_halt(struct mk_instance *instance)
 	return ret;
 }
 
-/* The user space of this kernel has no say in the tree it booted with */
-static bool mk_may_fence_host(void)
-{
-	u32 flags = 0;
-
-	of_property_read_u32(of_chosen, MK_DT_FLAGS, &flags);
-	return flags & MK_BOOT_MAY_FENCE;
-}
-
 /**
  * mk_fence_host - Stop the host for good and take the machine over
  * @host: The host of this kernel
@@ -1070,7 +1061,7 @@ int mk_fence_host(struct mk_instance *host)
 	struct mk_cpu_set *targets;
 	int ret;
 
-	if (!mk_may_fence_host()) {
+	if (!mk_self->may_fence) {
 		pr_err("The host did not start this kernel to fence it\n");
 		return -EPERM;
 	}

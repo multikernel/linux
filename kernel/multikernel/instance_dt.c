@@ -274,6 +274,7 @@ static struct mk_instance * __init mk_self_from_config(int id, const char *name,
 						       struct mk_dt_config *config)
 {
 	struct mk_instance *instance;
+	u32 flags = 0;
 	int ret;
 
 	ret = mk_restore_instance_cpus(config);
@@ -283,6 +284,9 @@ static struct mk_instance * __init mk_self_from_config(int id, const char *name,
 	instance = mk_instance_alloc(id, name);
 	if (!instance)
 		return ERR_PTR(-ENOMEM);
+
+	of_property_read_u32(of_chosen, MK_DT_FLAGS, &flags);
+	instance->may_fence = flags & MK_BOOT_MAY_FENCE;
 
 	ret = mk_cpu_set_copy(&instance->res.cpus, &config->res.cpus);
 	if (ret)
