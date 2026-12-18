@@ -243,11 +243,6 @@ void mk_instance_set_state(struct mk_instance *instance,
 		mk_ipi_rx_del(instance);
 		wake_up_all(&mk_stopped_wq);
 	}
-
-	pr_debug("Instance %d (%s) state: %s -> %s\n",
-		 instance->id, instance->name,
-		 mk_state_to_string(old_state),
-		 mk_state_to_string(state));
 }
 
 struct mk_instance *mk_instance_find_by_name(const char *name)
@@ -591,10 +586,8 @@ static void *mk_instance_mem_alloc_range(struct mk_instance *instance, size_t si
 		return NULL;
 
 	phys_addr = mk_instance_pool_alloc(instance, size, align, min, max);
-	if (!phys_addr) {
-		pr_debug("Failed to allocate %zu bytes from instance pool (align=0x%zx)\n", size, align);
+	if (!phys_addr)
 		return NULL;
-	}
 
 	return phys_to_virt(phys_addr);
 }
