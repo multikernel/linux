@@ -42,13 +42,6 @@ struct mk_virtio {
 	unsigned int config_irq;
 	u32 seq;
 	u8 status;
-	/*
-	 * The backend stopped: its table entry and doorbells are memory this
-	 * kernel may since have taken over, so nothing is written there and
-	 * nobody is waited for.
-	 */
-	bool gone;
-	struct notifier_block stop_nb;
 };
 
 #define to_mk_virtio(vd) container_of(vd, struct mk_virtio, vdev)
@@ -59,9 +52,14 @@ static struct mk_virtio_queue *mk_virtio_queue(struct mk_virtio *mk,
 	return mk->queues + index * mk->queue_size;
 }
 
+/*
+ * The backend stopped: its table entry and doorbells are memory this
+ * kernel may since have taken over, so nothing is written there and
+ * nobody is waited for.
+ */
 static bool mk_virtio_gone(struct mk_virtio *mk)
 {
-	return READ_ONCE(mk->gone);
+	return READ_ONCE(mk->host->state) != MK_STATE_ACTIVE;
 }
 
 /*
@@ -362,16 +360,6 @@ static int mk_virtio_layout(struct mk_virtio *mk, resource_size_t size)
 	return 0;
 }
 
-static int mk_virtio_backend_stopped(struct notifier_block *nb,
-				     unsigned long action, void *data)
-{
-	struct mk_virtio *mk = container_of(nb, struct mk_virtio, stop_nb);
-
-	if (data == mk->host)
-		WRITE_ONCE(mk->gone, true);
-	return NOTIFY_OK;
-}
-
 static int mk_virtio_probe(struct platform_device *pdev)
 {
 	struct mk_virtio *mk;
@@ -394,7 +382,7 @@ static int mk_virtio_probe(struct platform_device *pdev)
 	if (!mk)
 		return -ENOMEM;
 	mk->host = mk_host();
-	if (!mk->host) {
+	if (!mk->host || mk_virtio_gone(mk)) {
 		rc = -ENODEV;
 		goto free;
 	}
@@ -431,8 +419,6 @@ static int mk_virtio_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "device %u, %u queues\n", mk->entry->device_id,
 		 mk->num_queues);
 
-	mk->stop_nb.notifier_call = mk_virtio_backend_stopped;
-	mk_register_stop_notifier(&mk->stop_nb);
 	rc = register_virtio_device(&mk->vdev);
 	if (rc)
 		goto put;
@@ -446,7 +432,6 @@ static int mk_virtio_probe(struct platform_device *pdev)
 	}
 	return 0;
 put:
-	mk_unregister_stop_notifier(&mk->stop_nb);
 	irq_dispose_mapping(mk->config_irq);
 	memunmap(mk->table);
 	memunmap(mk->entry);
@@ -469,7 +454,6 @@ static void mk_virtio_remove(struct platform_device *pdev)
 	/* The driver's remove still needs its calls; ours comes after it */
 	get_device(&mk->vdev.dev);
 	unregister_virtio_device(&mk->vdev);
-	mk_unregister_stop_notifier(&mk->stop_nb);
 	free_irq(mk->config_irq, mk);
 	irq_dispose_mapping(mk->config_irq);
 	memunmap(mk->table);

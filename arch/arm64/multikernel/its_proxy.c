@@ -283,9 +283,8 @@ static int mk_msi_request(u32 subtype, struct mk_io_msi_payload *req, bool poll)
 	struct mk_instance *host;
 	int ret;
 
-	/* A fenced host never answers */
 	host = mk_host();
-	if (!host || mk_host_fenced())
+	if (!host)
 		return -ENODEV;
 
 	if (poll)

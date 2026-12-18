@@ -357,17 +357,22 @@ struct mk_instance {
 extern struct mk_instance *mk_self;
 
 /*
- * A spawn's record of the kernel that spawned it, NULL in the host. Once
- * fenced, the host is out of the tree, and the record only tracks its
- * parked CPUs.
+ * A spawn's record of the kernel that spawned it, NULL in the host. A
+ * fenced host keeps its record, which then only tracks its parked CPUs.
  */
 static inline struct mk_instance *mk_host(void)
 {
 	return mk_self ? READ_ONCE(mk_self->parent) : NULL;
 }
 
+static inline bool mk_host_fenced(void)
+{
+	struct mk_instance *host = mk_host();
+
+	return host && READ_ONCE(host->state) == MK_STATE_FENCED;
+}
+
 struct mk_instance *mk_instance_get(struct mk_instance *instance);
-bool mk_host_fenced(void);
 
 /* Park every CPU of this spawn where its host can start them again */
 void __noreturn mk_halt_to_pool(void);

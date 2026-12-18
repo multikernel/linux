@@ -695,8 +695,6 @@ struct mk_shutdown_work {
 /* Set once the parent has asked this kernel to shut down */
 static int mk_halt_requested;
 
-static bool mk_host_is_fenced;
-
 /**
  * mk_halt_to_pool - Halt this spawn kernel, returning its CPUs to the pool
  *
@@ -1034,8 +1032,6 @@ static void mk_promote(struct mk_instance *host)
 	host->kn = NULL;
 	self_kn = mk_self->kn;
 	mk_self->kn = NULL;
-	WRITE_ONCE(mk_host_is_fenced, true);
-	WRITE_ONCE(mk_self->parent, NULL);
 	mutex_unlock(&mk_instance_mutex);
 
 	mk_instance_remove_dir(host, host_kn);
@@ -1130,12 +1126,6 @@ int mk_fence_host(struct mk_instance *host)
 out:
 	mk_cpu_set_free(targets);
 	return ret;
-}
-
-/* Once a fence confirmed the host's CPUs parked; never reverts */
-bool mk_host_fenced(void)
-{
-	return READ_ONCE(mk_host_is_fenced);
 }
 
 static int __init multikernel_init(void)
