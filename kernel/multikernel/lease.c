@@ -21,7 +21,9 @@
  * function to how it was before the lease, held and blocked. Only then is
  * it reset, to stop whatever the instance left it doing: with its MSIs
  * gone, its DMA blocked and its config requests unanswered, nothing the
- * instance still does can interleave with the reset.
+ * instance still does can interleave with the reset. Bus mastering goes
+ * off before all that, so that a function the instance left running
+ * stops its DMA rather than faulting on the blocked domain.
  */
 
 #define pr_fmt(fmt) "mk_lease: " fmt
@@ -144,11 +146,13 @@ static void mk_lease_end(struct mk_lease *lease, bool reset)
 	if (!lease->holder)
 		return;
 
+	if (reset)
+		pci_clear_master(lease->pdev);
 	devres_release_group(&lease->pdev->dev, lease);
 
 	/* Only tries for the device lock: remove holds it while it waits for ours */
-	if (reset && pci_try_reset_function(lease->pdev))
-		pci_clear_master(lease->pdev);
+	if (reset)
+		pci_try_reset_function(lease->pdev);
 
 	mk_instance_put(lease->holder);
 	lease->holder = NULL;
