@@ -210,6 +210,8 @@ struct timespec64;
  *
  * @pnpbios: this platform can have a PNPBIOS. If this is disabled the platform
  * 	is known to never have a PNPBIOS.
+ * @pcspkr: this platform can drive the PC speaker through the 8254 timer.
+ *	If this is disabled the platform is known to have no speaker it owns.
  *
  * These are devices known to require LPC or ISA bus. The definition of legacy
  * devices adheres to the ACPI 5.2.9.3 IA-PC Boot Architecture flag
@@ -226,6 +228,7 @@ struct timespec64;
  */
 struct x86_legacy_devices {
 	int pnpbios;
+	int pcspkr;
 };
 
 /**
