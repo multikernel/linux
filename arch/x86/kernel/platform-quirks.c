@@ -138,9 +138,6 @@ static inline void multikernel_setup_calibration(void)
 
 void __init x86_early_init_platform_quirks(void)
 {
-	pr_info("platform-quirks: hardware_subarch=%u (MULTIKERNEL=%u)\n",
-		boot_params.hdr.hardware_subarch, X86_SUBARCH_MULTIKERNEL);
-
 	x86_platform.legacy.i8042 = X86_LEGACY_I8042_EXPECTED_PRESENT;
 	x86_platform.legacy.rtc = 1;
 	x86_platform.legacy.warm_reset = 1;
