@@ -31,6 +31,7 @@
 #include <linux/multikernel.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 
 #include "internal.h"
@@ -43,6 +44,7 @@ struct mk_lease {
 	struct mutex lock;		/* grant and end, and what hangs off a lease */
 	struct mk_instance *holder;	/* NULL outside a lease */
 	bool gone;			/* the function was unbound: no more leases */
+	struct fwnode_handle *name;	/* the label this kernel gave it, if any */
 };
 
 static struct pci_driver mk_lease_driver;
@@ -153,6 +155,10 @@ static void mk_lease_remove(struct pci_dev *pdev)
 		mk_lease_end(lease, false);
 		lease->gone = true;
 	}
+	if (lease->name) {
+		device_remove_software_node(&pdev->dev);
+		fwnode_remove_software_node(lease->name);
+	}
 	mk_iommu_unclaim(pdev);
 	mk_lease_put(lease);
 }
@@ -200,6 +206,55 @@ int mk_lease_bind(struct pci_dev *pdev)
 	ret = device_driver_attach(&mk_lease_driver.driver, &pdev->dev);
 	if (!ret)
 		mk_iommu_reprobe_group(pdev);
+	return ret;
+}
+
+/**
+ * mk_lease_label - Give a held function the name it had in this kernel
+ * @pdev: The function, held
+ * @label: The name
+ *
+ * A kernel described by its device tree has the label on the function's
+ * node. This one may not, so the function gets a software node with the
+ * label, read like the other as a device property. It goes when the
+ * function is no longer held. A "label" property of the function's ACPI
+ * companion, which no PCI function is known to carry, would be read
+ * first.
+ *
+ * Returns: 0 on success, -ENODEV if the function is not held, -EBUSY if
+ * it has a software node already, or another negative error code
+ */
+int mk_lease_label(struct pci_dev *pdev, const char *label)
+{
+	const struct property_entry props[] = {
+		PROPERTY_ENTRY_STRING("label", label),
+		{ }
+	};
+	struct fwnode_handle *name;
+	struct mk_lease *lease;
+	int ret;
+
+	lease = mk_lease_get(pdev);
+	if (!lease)
+		return -ENODEV;
+
+	name = fwnode_create_software_node(props, NULL);
+	if (IS_ERR(name)) {
+		ret = PTR_ERR(name);
+		goto out;
+	}
+
+	scoped_guard(mutex, &lease->lock) {
+		ret = lease->gone ? -ENODEV :
+		      device_add_software_node(&pdev->dev,
+					       to_software_node(name));
+		if (!ret)
+			lease->name = name;
+	}
+	if (ret)
+		fwnode_remove_software_node(name);
+out:
+	mk_lease_put(lease);
 	return ret;
 }
 

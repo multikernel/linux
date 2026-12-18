@@ -119,7 +119,6 @@ struct mk_pci_request {
 };
 
 struct mk_pci_device {
-	char label[MK_PCI_LABEL_LEN];	/* Name it had where it was pooled, "" if none */
 	u16 vendor;
 	u16 device;
 	u16 domain;
@@ -341,10 +340,7 @@ int mk_cpus_move(struct mk_resources *from, struct mk_resources *to,
 int mk_cpus_move_one(struct mk_resources *from, struct mk_resources *to,
 		     mk_phys_cpu_t cpu_id);
 bool mk_pci_held(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
-void mk_pci_label(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
-		  char *label, size_t size);
-int mk_pci_insert(struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
-		  const char *label);
+int mk_pci_insert(struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
 int mk_pci_erase(struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
 void mk_pci_requests_free(struct list_head *requests);
 int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
@@ -398,7 +394,6 @@ bool mk_of_pci_node_free(struct device_node *np);
 bool mk_of_pci_free(u16 domain, u8 bus, u8 devfn);
 struct mk_pci_device *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn);
 void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn);
-void mk_of_pci_label(u16 domain, u8 bus, u8 devfn, char *label, size_t size);
 #else
 static inline bool mk_of_pci_node_free(struct device_node *np)
 {
@@ -414,10 +409,6 @@ static inline struct mk_pci_device *mk_of_pci_lend(u16 domain, u8 bus,
 	return ERR_PTR(-ENOENT);
 }
 static inline void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn)
-{
-}
-static inline void mk_of_pci_label(u16 domain, u8 bus, u8 devfn, char *label,
-				   size_t size)
 {
 }
 #endif
@@ -478,6 +469,7 @@ bool mk_lease_held(struct pci_dev *pdev);
 bool mk_lease_driven(struct pci_dev *pdev);
 int mk_lease_bind(struct pci_dev *pdev);
 int mk_lease_unbind(struct pci_dev *pdev);
+int mk_lease_label(struct pci_dev *pdev, const char *label);
 int mk_lease_grant(struct mk_instance *instance, struct pci_dev *pdev);
 void mk_lease_fence(struct mk_instance *instance, struct pci_dev *pdev);
 int mk_instance_grant_devices(struct mk_instance *instance);
@@ -507,6 +499,10 @@ static inline int mk_lease_bind(struct pci_dev *pdev)
 static inline int mk_lease_unbind(struct pci_dev *pdev)
 {
 	return 0;
+}
+static inline int mk_lease_label(struct pci_dev *pdev, const char *label)
+{
+	return -EOPNOTSUPP;
 }
 static inline int mk_lease_grant(struct mk_instance *instance,
 				 struct pci_dev *pdev)

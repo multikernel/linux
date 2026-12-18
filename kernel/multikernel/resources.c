@@ -248,37 +248,11 @@ bool mk_pci_held(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn)
 }
 
 /**
- * mk_pci_label() - Copy the label of a PCI function a holder has
- * @res: the holder
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function (combined)
- * @label: Buffer left untouched when the function has no label
- * @size: Size of @label
- */
-void mk_pci_label(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
-		  char *label, size_t size)
-{
-	struct mk_pci_device *dev;
-
-	if (mk_pci_in_tree(res)) {
-		mk_of_pci_label(domain, bus, devfn, label, size);
-		return;
-	}
-
-	guard(mutex)(&mk_resources_lock);
-	dev = mk_pci_find(&res->pci_devices, domain, bus, devfn);
-	if (dev && dev->label[0])
-		strscpy(label, dev->label, size);
-}
-
-/**
  * mk_pci_insert() - Record a PCI function this kernel let go of
  * @res: holder it joins
  * @domain: PCI domain
  * @bus: PCI bus
  * @devfn: PCI device and function (combined)
- * @label: Name the function had in this kernel, NULL or "" for none
  *
  * This kernel keeps no record of the functions it drives, so one of them
  * does not move to a holder: it appears there.
@@ -286,8 +260,7 @@ void mk_pci_label(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
  * Return: 0 on success, -EEXIST if @res has it already, -ENODEV if the
  * function does not exist, -ENOMEM on allocation failure.
  */
-int mk_pci_insert(struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
-		  const char *label)
+int mk_pci_insert(struct mk_resources *res, u16 domain, u8 bus, u8 devfn)
 {
 	struct mk_pci_device *dev;
 	struct pci_dev *pdev;
@@ -311,8 +284,6 @@ int mk_pci_insert(struct mk_resources *res, u16 domain, u8 bus, u8 devfn,
 	dev->func = PCI_FUNC(devfn);
 	dev->vendor = pdev->vendor;
 	dev->device = pdev->device;
-	if (label)
-		strscpy(dev->label, label, sizeof(dev->label));
 	pci_dev_put(pdev);
 
 	guard(mutex)(&mk_resources_lock);

@@ -17,6 +17,7 @@
 #include <linux/ioport.h>
 #include <linux/sizes.h>
 #include <linux/pci.h>
+#include <linux/property.h>
 #include <linux/cpumask.h>
 #include <linux/memory_hotplug.h>
 #include <uapi/linux/multikernel_virtio.h>
@@ -642,8 +643,16 @@ static int mk_dt_emit_pci_devices(const struct list_head *pci_devices,
 	int ret;
 
 	list_for_each_entry(dev, pci_devices, list) {
+		struct pci_dev *pdev;
+		const char *label;
+
 		if (dev->domain != domain || dev->bus != bus->number)
 			continue;
+
+		pdev = pci_get_slot(bus, PCI_DEVFN(dev->slot, dev->func));
+		if (!pdev || device_property_read_string(&pdev->dev, "label",
+							 &label))
+			label = NULL;
 
 		snprintf(name, sizeof(name), "pci@%x,%x", dev->slot, dev->func);
 		ret = fdt_begin_node(fdt, name);
@@ -654,8 +663,9 @@ static int mk_dt_emit_pci_devices(const struct list_head *pci_devices,
 			ret = fdt_property_u32(fdt, "vendor-id", dev->vendor);
 		if (!ret)
 			ret = fdt_property_u32(fdt, "device-id", dev->device);
-		if (!ret && dev->label[0])
-			ret = fdt_property_string(fdt, "label", dev->label);
+		if (!ret && label)
+			ret = fdt_property_string(fdt, "label", label);
+		pci_dev_put(pdev);
 		if (!ret)
 			ret = fdt_end_node(fdt);
 		if (ret)

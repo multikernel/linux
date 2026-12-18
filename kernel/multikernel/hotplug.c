@@ -25,6 +25,7 @@
 #include <linux/mmzone.h>
 #include <linux/multikernel.h>
 #include <linux/pci.h>
+#include <linux/property.h>
 #include "internal.h"
 
 static const char mk_mem_resource_name[] = "System RAM (multikernel)";
@@ -742,7 +743,6 @@ int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 {
 	struct pci_dev *pdev;
-	bool held;
 	int ret;
 
 	/* Already free in the pool */
@@ -751,30 +751,34 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 
 	/* Lent, or kept with nobody: not this kernel's to give */
 	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
-	held = pdev && mk_lease_held(pdev);
-	pci_dev_put(pdev);
-	if (held) {
+	if (pdev && mk_lease_held(pdev)) {
 		pr_err("%04x:%02x:%02x.%x is not this kernel's to give\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
-		return -EBUSY;
+		ret = -EBUSY;
+		goto out;
 	}
 
 	ret = mk_do_device_remove(domain, bus, devfn);
 	if (ret)
-		return ret;
+		goto out;
 
-	ret = mk_pci_insert(&mk_pool, domain, bus, devfn, label);
-	if (ret && ret != -EEXIST) {
+	if (label && label[0])
+		ret = mk_lease_label(pdev, label);
+	if (!ret)
+		ret = mk_pci_insert(&mk_pool, domain, bus, devfn);
+	if (ret == -EEXIST)
+		ret = 0;
+	if (ret) {
 		/* Untracked, the device would belong to neither side */
-		pr_err("device %04x:%02x:%02x.%x not tracked in pool: %d\n",
+		pr_err("device %04x:%02x:%02x.%x not taken into the pool: %d\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
 		if (mk_do_device_add(domain, bus, devfn, NULL, 0))
 			pr_err("device %04x:%02x:%02x.%x could not be rebound to this kernel\n",
 			       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
-		return ret;
 	}
-
-	return 0;
+out:
+	pci_dev_put(pdev);
+	return ret;
 }
 
 /**
@@ -1159,6 +1163,7 @@ static int mk_running_device_add(struct mk_instance *instance,
 		.vendor = pdev->vendor,
 		.device = pdev->device,
 	};
+	const char *label;
 	int ret;
 
 	if (mk_iommu_group_shared(pdev)) {
@@ -1170,8 +1175,8 @@ static int mk_running_device_add(struct mk_instance *instance,
 		strscpy(payload.driver_override, driver_override,
 			sizeof(payload.driver_override));
 	mk_pci_bus_describe(pdev->bus, &payload.bus_desc);
-	mk_pci_label(&mk_pool, payload.domain, payload.bus, payload.devfn,
-		     payload.label, sizeof(payload.label));
+	if (!device_property_read_string(&pdev->dev, "label", &label))
+		strscpy(payload.label, label, sizeof(payload.label));
 
 	/* The instance probes the function as soon as it hears of it */
 	ret = mk_lease_grant(instance, pdev);
