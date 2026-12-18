@@ -118,8 +118,6 @@ static int mk_run_probe(mk_phys_cpu_t hartid, struct mk_hart_probe *probe)
 	u64 done;
 	int ret;
 
-	guard(mutex)(&mk_park_lock);
-
 	ret = mk_hsm_start(hartid, __pa_symbol(mk_hart_probe_entry), __pa(probe));
 	if (ret)
 		return ret;

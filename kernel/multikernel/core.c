@@ -20,8 +20,6 @@
 #include <linux/vmalloc.h>
 #include "internal.h"
 
-DEFINE_MUTEX(mk_park_lock);
-
 static BLOCKING_NOTIFIER_HEAD(mk_stop_notifiers);
 
 int mk_register_stop_notifier(struct notifier_block *nb)
@@ -347,8 +345,7 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 		return ret;
 	}
 
-	scoped_guard(mutex, &mk_park_lock)
-		ret = mk_arch_spawn_instance(image, instance);
+	ret = mk_arch_spawn_instance(image, instance);
 	if (ret) {
 		mk_instance_fence_devices(instance);
 		mk_ipi_rx_del(instance);

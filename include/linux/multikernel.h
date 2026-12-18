@@ -219,12 +219,6 @@ struct mk_resources {
 extern struct mutex mk_resources_lock;
 
 /*
- * Serializes starting a CPU out of the pool, which spawns and the riscv
- * hart probe do from paths with no common lock.
- */
-extern struct mutex mk_park_lock;
-
-/*
  * Instances
  */
 
@@ -704,11 +698,10 @@ int mk_arch_fence_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu);
 
 /*
  * Build the boot state for @instance from the loaded @image and start
- * its boot CPU, the first CPU it owns, which is parked. Called with
- * mk_park_lock held. The arch keeps its spawn resources in the instance
- * so a re-spawn can reuse them; mk_arch_release_instance() frees them
- * when the instance's memory is torn down, once every CPU the instance
- * owned is parked again.
+ * its boot CPU, the first CPU it owns, which is parked. The arch keeps
+ * its spawn resources in the instance so a re-spawn can reuse them;
+ * mk_arch_release_instance() frees them when the instance's memory is
+ * torn down, once every CPU the instance owned is parked again.
  */
 int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance);
 void mk_arch_release_instance(struct mk_instance *instance);
