@@ -890,31 +890,6 @@ int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms)
 	return left ? 0 : -ETIMEDOUT;
 }
 
-/**
- * mk_instance_force_halt - Forcible shutdown of a multikernel instance via NMI
- * @instance: Instance to halt
- *
- * Forces a spawn kernel's CPUs to stop by arming the force-halt marker
- * in the instance's shared IPI area and sending NMIs directly to each
- * CPU. The NMI handler tests the marker and parks the CPU in the pool.
- * The instance is cut off either way; a CPU that is not seen parked
- * keeps it active until a repeat reaches it.
- *
- * No message is queued and no doorbell is rung: a ring message is
- * consumed by the instance's ordinary interrupt path, which on a
- * responsive kernel races the NMIs for it and can leave them with
- * nothing to act on. The marker is host-owned and survives until the
- * instance is re-executed, so the NMIs act on it regardless of timing.
- *
- * Use when: The spawn kernel is stuck/crashed and not responding to graceful
- * shutdown, or when graceful shutdown has failed. May be repeated: a CPU
- * that is already parked absorbs the NMI in the park loop, so a rerun only
- * rescues CPUs an earlier halt missed.
- *
- * Returns: 0 once every CPU is parked or if the instance was not running,
- * -ETIMEDOUT if a CPU never parked, another negative error code if the
- * instance cannot be force halted
- */
 /*
  * Build the set of physical CPUs a fence should NMI. We do not know the
  * split between the host's own CPUs and its free pool, and do not need
@@ -1026,6 +1001,20 @@ static void mk_promote(struct mk_instance *host)
 		old_id);
 }
 
+/**
+ * mk_instance_force_halt - Forcible shutdown of a multikernel instance via NMI
+ * @instance: Child of this kernel to halt
+ *
+ * For a spawn that does not answer a graceful halt: arm its force-halt
+ * marker, then NMI its CPUs one at a time until each is seen parked. No
+ * ring message is sent, as the spawn's own interrupt path could consume
+ * it before the NMIs see it. May be repeated to reach CPUs a previous
+ * call missed.
+ *
+ * Returns: 0 once every CPU is parked or if the instance was not running,
+ * -ETIMEDOUT if a CPU never parked, -EINVAL if @instance is not a child
+ * of this kernel or owns no CPU
+ */
 int mk_instance_force_halt(struct mk_instance *instance)
 {
 	int mk_id = instance->id;
