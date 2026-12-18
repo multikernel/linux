@@ -516,7 +516,7 @@ static int mk_hotplug_device_add(struct mk_device_resource_payload *dev)
 	dev->driver_override[sizeof(dev->driver_override) - 1] = '\0';
 	dev->label[sizeof(dev->label) - 1] = '\0';
 
-	if (mk_manifest_phys()) {
+	if (mk_parent()) {
 		ret = mk_pcifront_add_function(dev->domain, dev->bus, dev->devfn,
 					       dev->vendor, dev->device,
 					       dev->label, &dev->bus_desc);
@@ -596,7 +596,7 @@ static int mk_hotplug_queue(struct mk_instance *from, u32 operation, u64 seq,
 		return -EINVAL;
 
 	/* Only the kernel that spawned this one says what it runs on */
-	if (from != mk_host())
+	if (from != mk_parent())
 		return -EPERM;
 
 	hp = kmalloc_obj(*hp, GFP_ATOMIC);
@@ -1133,7 +1133,7 @@ static int mk_self_device_add(u16 domain, u8 bus, u8 devfn,
 		return mk_pool_device_remove(domain, bus, devfn, driver_override,
 					     flags);
 
-	if (mk_manifest_phys()) {
+	if (mk_parent()) {
 		ret = mk_pcifront_adopt_function(domain, bus, devfn);
 		if (ret)
 			return ret;

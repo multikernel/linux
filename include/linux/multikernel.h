@@ -360,14 +360,16 @@ extern struct mk_instance *mk_self;
  * A spawn's record of the kernel that spawned it, NULL in the host. A
  * fenced host keeps its record, which then only tracks its parked CPUs.
  */
-static inline struct mk_instance *mk_host(void)
+static inline struct mk_instance *mk_parent(void)
 {
-	return mk_self ? READ_ONCE(mk_self->parent) : NULL;
+	if (!IS_ENABLED(CONFIG_MULTIKERNEL) || !mk_self)
+		return NULL;
+	return READ_ONCE(mk_self->parent);
 }
 
 static inline bool mk_host_fenced(void)
 {
-	struct mk_instance *host = mk_host();
+	struct mk_instance *host = mk_parent();
 
 	return host && READ_ONCE(host->state) == MK_STATE_FENCED;
 }
@@ -595,9 +597,6 @@ void mk_kimage_free(struct kimage *image, void *virt_addr, size_t size);
 bool mk_pci_should_probe(struct pci_bus *bus, int devfn);
 bool mk_platform_device_allowed(const char *name, const char *hid);
 
-/* True in a kernel another kernel spawned, i.e. one that booted with a manifest */
-bool mk_spawned(void);
-
 /* Accept the manifest handed over at boot */
 void mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len);
 
@@ -644,10 +643,6 @@ static inline bool mk_pci_should_probe(struct pci_bus *bus, int devfn)
 static inline bool mk_platform_device_allowed(const char *name, const char *hid)
 {
 	return true;
-}
-static inline bool mk_spawned(void)
-{
-	return false;
 }
 static inline void mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len)
 {
@@ -844,7 +839,7 @@ phys_addr_t mk_linear_map_start(phys_addr_t dram_start);
  */
 static inline void mk_spawn_machine_halt(void)
 {
-	if (mk_spawned() && !mk_host_fenced())
+	if (mk_parent() && !mk_host_fenced())
 		mk_halt_to_pool();
 }
 

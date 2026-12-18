@@ -1540,7 +1540,7 @@ void __noreturn native_play_dead(void)
 
 	/* A spawn cannot send INIT/SIPI: it wakes a CPU only from its park cell */
 	if (IS_ENABLED(CONFIG_MULTIKERNEL) &&
-	    (cpu_departing(smp_processor_id()) || mk_spawned()))
+	    (cpu_departing(smp_processor_id()) || mk_parent()))
 		multikernel_play_dead();
 
 	play_dead_common();

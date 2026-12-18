@@ -707,7 +707,7 @@ static int mk_halt_requested;
  */
 void __noreturn mk_halt_to_pool(void)
 {
-	struct mk_instance *host = mk_host();
+	struct mk_instance *host = mk_parent();
 
 	if (host)
 		mk_send_message_to(host, MK_MSG_SYSTEM, MK_SYS_HALTED, NULL, 0);
@@ -832,7 +832,7 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
 			return;
 
 		/* Only the kernel that spawned this one may stop it */
-		if (from != mk_host()) {
+		if (from != mk_parent()) {
 			pr_warn("Shutdown requested by instance %d, which did not spawn this kernel\n",
 				from->id);
 			return;
@@ -854,7 +854,7 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
 		 * A kernel reports its own halt and no other: the ring the
 		 * notice came in on says whose it is, so it carries nothing.
 		 */
-		if (from != mk_host())
+		if (from != mk_parent())
 			mk_settle_halted_later(from);
 		break;
 	default:
@@ -992,7 +992,7 @@ static bool mk_panic_parks __ro_after_init;
  */
 static int __init mk_spawn_panic_init(void)
 {
-	if (mk_spawned() && !panic_timeout) {
+	if (mk_parent() && !panic_timeout) {
 		panic_timeout = -1;
 		mk_panic_parks = true;
 	}
@@ -1005,7 +1005,7 @@ core_initcall(mk_spawn_panic_init);
  * the machine: everything that follows from that is done here. This
  * kernel takes ID 0, as a host booted there has it, and the host leaves
  * the instance namespace and the tree. The record itself is never freed:
- * a reader that loaded it from mk_host() just before may still send to
+ * a reader that loaded it from mk_parent() just before may still send to
  * it, which the silent host then never answers.
  */
 static void mk_promote(struct mk_instance *host)

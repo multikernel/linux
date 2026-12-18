@@ -50,7 +50,7 @@ static int __init mk_hart_entry_init(void)
 {
 	u64 pa;
 
-	if (mk_spawned() && of_chosen &&
+	if (of_chosen &&
 	    !of_property_read_u64(of_chosen, MK_HART_ENTRY_PROP, &pa))
 		mk_entry_pa = pa;
 	else
@@ -78,7 +78,7 @@ void mk_wrap_hart_entry(unsigned int cpu, unsigned long *entry,
 {
 	struct mk_boot_record *boot = &mk_secondary_boot[cpu];
 
-	if (!mk_spawned())
+	if (!mk_parent())
 		return;
 
 	boot->a1 = *opaque;

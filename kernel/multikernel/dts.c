@@ -1020,7 +1020,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 	if (!ret && pool)
 		ret = mk_dt_emit_cpu_kinds(fdt);
 	if (!ret) {
-		if (instance == mk_self && mk_spawned()) {
+		if (instance == mk_self && mk_parent()) {
 			ret = mk_dt_emit_own_devices(fdt);
 		} else {
 			ret = mk_resources_read(res, mk_dt_emit_bridges, fdt);

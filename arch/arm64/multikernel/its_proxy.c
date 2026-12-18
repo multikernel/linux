@@ -283,7 +283,7 @@ static int mk_msi_request(u32 subtype, struct mk_io_msi_payload *req, bool poll)
 	struct mk_instance *host;
 	int ret;
 
-	host = mk_host();
+	host = mk_parent();
 	if (!host)
 		return -ENODEV;
 

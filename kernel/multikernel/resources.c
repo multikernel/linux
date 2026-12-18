@@ -200,7 +200,7 @@ int mk_cpus_move_one(struct mk_resources *from, struct mk_resources *to,
 
 static bool mk_pci_in_tree(const struct mk_resources *res)
 {
-	return res == &mk_pool && mk_manifest_phys();
+	return res == &mk_pool && mk_parent();
 }
 
 static struct mk_pci_device *mk_pci_find(const struct list_head *devices,

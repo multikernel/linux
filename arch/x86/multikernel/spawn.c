@@ -415,7 +415,7 @@ err_free:
  */
 bool mk_starts_from_cell(u32 apicid)
 {
-	return mk_spawned() || mk_park_parked(apicid);
+	return mk_parent() || mk_park_parked(apicid);
 }
 
 /* Start a CPU waiting in its park cell as a secondary of this kernel */

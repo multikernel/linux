@@ -32,19 +32,6 @@
 
 #include "internal.h"
 
-/* Physical address of the manifest this kernel booted with, 0 if none */
-static phys_addr_t mk_manifest_fdt_phys;
-
-phys_addr_t mk_manifest_phys(void)
-{
-	return mk_manifest_fdt_phys;
-}
-
-bool mk_spawned(void)
-{
-	return mk_manifest_fdt_phys != 0;
-}
-
 /*
  * A kernel that takes over from its host is handed all of the machine's
  * RAM the host tree names, most of it outside the RAM it boots with. Like
@@ -99,7 +86,6 @@ void __init mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len)
 		pr_warn("manifest at %pa is not a '%s' tree (%d), ignoring it\n",
 			&fdt_phys, MK_FDT_COMPATIBLE, err);
 	} else {
-		mk_manifest_fdt_phys = fdt_phys;
 		mk_register_ram_from_host_tree(fdt);
 		pr_info("manifest accepted\n");
 	}

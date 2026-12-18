@@ -402,7 +402,7 @@ static void mk_pciback_msg_handler(struct mk_instance *from, u32 msg_type, u32 s
 		return;
 	memcpy(&ack, payload, sizeof(ack));
 
-	if (mk_manifest_phys()) {
+	if (mk_parent()) {
 		mk_pciback_defer(from, subtype, seq, &ack);
 		return;
 	}

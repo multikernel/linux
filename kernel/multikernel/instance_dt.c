@@ -95,9 +95,6 @@ void __init mk_register_cpus_from_manifest(void)
 {
 	struct device_node *np;
 
-	if (!mk_manifest_phys())
-		return;
-
 	np = of_find_node_by_path("/resources");
 	if (np) {
 		mk_register_cpus_from(np, "cpus");
@@ -227,7 +224,7 @@ static int __init mk_restore_host_instance(void)
 		return -ENOMEM;
 
 	ret = mk_instance_map_force_halt(hi, MK_DT_HOST_FORCE_HALT);
-	if (ret)
+	if (ret && ret != -ENOENT)
 		goto err_free;
 
 	ret = mk_instance_publish(hi);
@@ -351,9 +348,8 @@ static int __init mk_self_restore_spawn(void)
 
 	ret = mk_restore_host_instance();
 	if (ret)
-		pr_warn("No host instance, nothing can be sent to the host: %d\n",
-			ret);
-	else if (mk_host()->chan.rx && mk_ipi_request_irq(mk_host()))
+		goto out;
+	if (mk_parent()->chan.rx && mk_ipi_request_irq(mk_parent()))
 		pr_err("No interrupt for messages from the host, none will be taken\n");
 
 	pr_info("Restored self instance %d ('%s') from the boot tree\n", id,
@@ -375,10 +371,16 @@ out:
  */
 static int __init mk_instance_restore_from_manifest(void)
 {
-	if (!mk_manifest_phys())
+	int ret;
+
+	if (!of_machine_is_compatible(MK_FDT_COMPATIBLE))
 		return mk_self_init_host();
 
-	return mk_self_restore_spawn();
+	/* Without its records a spawn would take itself for the host */
+	ret = mk_self_restore_spawn();
+	if (ret)
+		panic("multikernel: spawn records not restored: %d\n", ret);
+	return 0;
 }
 
 /* Run at early_initcall to enforce CPU restrictions before per-CPU allocations */
@@ -402,7 +404,7 @@ bool mk_pci_should_probe(struct pci_bus *bus, int devfn)
 	struct device_node *np;
 	bool available;
 
-	if (!mk_manifest_phys())
+	if (!mk_parent())
 		return true;
 
 	if (!bus->dev.of_node)
@@ -477,7 +479,7 @@ bool mk_platform_device_allowed(const char *name, const char *hid)
 	struct device_node *devices, *np;
 	bool allowed = false;
 
-	if (!mk_manifest_phys())
+	if (!mk_parent())
 		return true;
 
 	devices = of_find_node_by_path("/resources/devices");

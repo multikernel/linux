@@ -296,7 +296,7 @@ static DEFINE_SPINLOCK(mktty_spawn_msg_lock);
 
 static ssize_t mktty_spawn_send(const u8 *buf, size_t count)
 {
-	struct mk_instance *host = mk_host();
+	struct mk_instance *host = mk_parent();
 	struct mktty_message *msg = &mktty_spawn_msg;
 	size_t sent, chunk;
 	int ret = 0;
@@ -407,7 +407,7 @@ static struct console mktty_spawn_console = {
  */
 static int __init mktty_spawn_console_init(void)
 {
-	if (mk_host())
+	if (mk_parent())
 		register_console(&mktty_spawn_console);
 	return 0;
 }
@@ -459,6 +459,6 @@ err_port:
 
 static int __init mktty_init(void)
 {
-	return mk_host() ? mktty_spawn_init() : mktty_host_init();
+	return mk_parent() ? mktty_spawn_init() : mktty_host_init();
 }
 device_initcall(mktty_init);

@@ -409,9 +409,6 @@ static inline void mk_of_pci_label(u16 domain, u8 bus, u8 devfn, char *label,
 }
 #endif
 
-/* manifest.c */
-phys_addr_t mk_manifest_phys(void);
-
 /* boot_dtb.c: machine RAM this kernel may be handed later, before memory is laid out */
 #ifdef CONFIG_MULTIKERNEL_FW_PARK
 void mk_register_ram(phys_addr_t start, u64 size);

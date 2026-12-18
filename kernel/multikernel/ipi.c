@@ -509,7 +509,7 @@ bool mk_has_pending_shutdown(void)
 		return false;
 
 	if (!mk_self->force_halt)
-		return mk_spawned();
+		return mk_parent();
 
 	return mk_force_halt_armed();
 }

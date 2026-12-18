@@ -90,7 +90,7 @@ static int mk_pcifront_ask(struct mk_pcifront_bus *fb, unsigned int devfn,
 		.size = size,
 		.val = *val,
 	};
-	struct mk_instance *host = mk_host();
+	struct mk_instance *host = mk_parent();
 	struct mk_pci_cfg_payload ack;
 	int ret;
 
@@ -579,7 +579,7 @@ int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn, u16 vendor,
 	bool new_bus;
 	int ret = 0;
 
-	if (!mk_manifest_phys())
+	if (!mk_parent())
 		return -ENODEV;
 
 	mutex_lock(&mk_pcifront_mutex);
@@ -757,11 +757,11 @@ int __init mk_pcifront_init(void)
 	static bool done;
 	int ret;
 
-	if (done || !mk_manifest_phys())
+	if (done || !mk_parent())
 		return 0;
 	done = true;
 
-	if (!mk_host()) {
+	if (!mk_parent()) {
 		pr_err("No ring to the host, no PCI for this instance\n");
 		return 0;
 	}

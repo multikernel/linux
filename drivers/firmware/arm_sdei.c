@@ -376,7 +376,7 @@ static int sdei_platform_reset(void)
 	 * Shared events and interrupt bindings are machine-wide, and belong
 	 * to the kernel that spawned this one.
 	 */
-	if (mk_spawned())
+	if (mk_parent())
 		return 0;
 
 	err = sdei_api_shared_reset();

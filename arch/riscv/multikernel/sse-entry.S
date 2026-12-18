@@ -9,15 +9,14 @@
  * nothing had happened. Firmware saves a6 and a7 before it enters here
  * and restores them when the event completes, and both ways out are an
  * SBI call that takes its arguments in those two. So they are all this
- * uses: no stack, no tp, no gp. Firmware enters with the hart ID in a6
- * and the argument the event was registered with in a7, which is set
- * in a spawn.
+ * uses: no stack, no tp, no gp.
  *
  * The force-halt marker is looked up through mk_self every time, as a
- * kernel has none before its record is set up. A spawn without a
- * channel, or without mk_self yet, has no marker either, and only a
- * force halt injects this event, so such a spawn takes any event as the
- * demand. A spawn maps its marker in the vmalloc range, where a hart
+ * kernel has none before its record is set up. Only a force halt
+ * injects this event, so a kernel without a marker takes any event as
+ * the demand if a host started it. Before mk_self is set up there is no
+ * kernel this one started, so the event can only come from its host. A
+ * spawn maps its marker in the vmalloc range, where a hart
  * may still hold a cached invalid translation of a mapping it never
  * touched. The trap that repairs that cannot be taken here, hence the
  * sfence.vma.
@@ -34,11 +33,10 @@
 
 	.section .noinstr.text, "ax"
 SYM_CODE_START(mk_sse_stop)
-	mv	a6, a7			/* set for a spawn */
-	la	a7, mk_self
-	REG_L	a7, 0(a7)
-	beqz	a7, .Lno_ring
-	REG_L	a7, MK_INSTANCE_FORCE_HALT(a7)
+	la	a6, mk_self
+	REG_L	a6, 0(a6)
+	beqz	a6, .Lstop
+	REG_L	a7, MK_INSTANCE_FORCE_HALT(a6)
 	beqz	a7, .Lno_ring
 	sfence.vma a7, zero
 	lw	a7, 0(a7)
@@ -51,7 +49,8 @@ SYM_CODE_START(mk_sse_stop)
 	j	.Lstuck
 
 .Lno_ring:
-	bnez	a6, .Lstop
+	REG_L	a7, MK_INSTANCE_PARENT(a6)
+	bnez	a7, .Lstop
 
 	/* Only a kernel with a channel to this one can have set the marker */
 .Lignore:

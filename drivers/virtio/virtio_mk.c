@@ -381,7 +381,7 @@ static int mk_virtio_probe(struct platform_device *pdev)
 	mk = kzalloc_obj(*mk, GFP_KERNEL);
 	if (!mk)
 		return -ENOMEM;
-	mk->host = mk_host();
+	mk->host = mk_parent();
 	if (!mk->host || mk_virtio_gone(mk)) {
 		rc = -ENODEV;
 		goto free;

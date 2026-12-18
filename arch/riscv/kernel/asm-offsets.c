@@ -542,5 +542,6 @@ void asm_offsets(void)
 #endif
 #ifdef CONFIG_MULTIKERNEL
 	OFFSET(MK_INSTANCE_FORCE_HALT, mk_instance, force_halt);
+	OFFSET(MK_INSTANCE_PARENT, mk_instance, parent);
 #endif
 }

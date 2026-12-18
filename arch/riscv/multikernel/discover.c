@@ -200,7 +200,7 @@ int mk_arch_pool_discover(struct mk_cpu_set *found)
 	mk_phys_cpu_t hartid;
 	int ret = 0;
 
-	if (mk_spawned())
+	if (mk_parent())
 		return 0;
 
 	probe = (void *)get_zeroed_page(GFP_KERNEL);

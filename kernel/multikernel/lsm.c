@@ -22,7 +22,7 @@
 /* A spawn that fenced its host has the machine to itself */
 static bool mk_lsm_confined(void)
 {
-	return mk_spawned() && !mk_host_fenced();
+	return mk_parent() && !mk_host_fenced();
 }
 
 static int mk_lsm_locked_down(enum lockdown_reason what)

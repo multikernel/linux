@@ -387,7 +387,7 @@ static long kexec_mk_ioctl(struct file *file, unsigned int cmd,
 		return -ENODEV;
 
 	/* A spawn fences its host and has no other say over it */
-	if (instance == mk_host())
+	if (instance == mk_parent())
 		return cmd == KEXEC_MK_IOC_FENCE ?
 		       mk_fence_host(instance) : -EOPNOTSUPP;
 
