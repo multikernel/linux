@@ -183,17 +183,24 @@ static int mk_spawn_boot_params(struct kimage *image,
 }
 
 /*
- * A spawn cannot calibrate against the legacy timers, which belong to the
- * host, so it takes over what the host measured on its boot CPU.
+ * A spawn cannot calibrate against the legacy timers, nor read the CMOS
+ * clock, which belong to the host, so it takes over what the host
+ * measured on its boot CPU, and the time of day from the TSC they share.
  */
 static void mk_spawn_calibration(struct mk_spawn_context *ctx, int cpu)
 {
 	unsigned long lpj = cpu_data(cpu).loops_per_jiffy ?: loops_per_jiffy;
+	unsigned long flags;
 
 	ctx->boot_lps = lpj * HZ;
 	ctx->boot_cpu_khz = cpu_khz;
 	ctx->boot_tsc_khz = tsc_khz;
 	ctx->boot_apic_hz = (unsigned long)lapic_timer_period * HZ;
+
+	local_irq_save(flags);
+	ctx->boot_wall_tsc = rdtsc_ordered();
+	ctx->boot_wall_ns = ktime_get_real_ns();
+	local_irq_restore(flags);
 }
 
 /**

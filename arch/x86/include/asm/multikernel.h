@@ -90,6 +90,8 @@ struct mk_spawn_context {
 	unsigned long boot_cpu_khz;	/* Host CPU frequency calibration */
 	unsigned long boot_tsc_khz;	/* Host TSC frequency calibration */
 	unsigned long boot_apic_hz;	/* Host local APIC timer frequency */
+	unsigned long boot_wall_ns;	/* Host wall clock at boot_wall_tsc */
+	unsigned long boot_wall_tsc;	/* TSC when the host read the wall clock */
 } __aligned(PAGE_SIZE);
 
 static_assert(offsetof(struct mk_spawn_context, bp) == 64);

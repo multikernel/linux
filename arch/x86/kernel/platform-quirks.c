@@ -3,13 +3,17 @@
 #include <linux/init.h>
 #include <linux/pnp.h>
 #include <linux/acpi.h>
+#include <linux/math64.h>
 #include <linux/multikernel.h>
+#include <linux/time64.h>
 
 #include <asm/acpi.h>
 #include <asm/setup.h>
 #include <asm/multikernel.h>
 #include <asm/bios_ebda.h>
 #include <asm/x86_init.h>
+#include <asm/mc146818rtc.h>
+#include <asm/tsc.h>
 #include <asm/pci_x86.h>
 #include <asm/e820/api.h>
 #include <asm/apic.h>
@@ -31,6 +35,8 @@ extern unsigned long orig_boot_params;
 #ifdef CONFIG_MULTIKERNEL
 static unsigned long multikernel_cpu_khz;
 static unsigned long multikernel_tsc_khz;
+static u64 multikernel_wall_ns;
+static u64 multikernel_wall_tsc;
 
 static unsigned long multikernel_calibrate_cpu(void)
 {
@@ -40,6 +46,15 @@ static unsigned long multikernel_calibrate_cpu(void)
 static unsigned long multikernel_calibrate_tsc(void)
 {
 	return multikernel_tsc_khz;
+}
+
+static void multikernel_get_wallclock(struct timespec64 *now)
+{
+	u64 ns = multikernel_wall_ns +
+		 mul_u64_u32_div(rdtsc() - multikernel_wall_tsc, NSEC_PER_MSEC,
+				 multikernel_tsc_khz);
+
+	*now = ns_to_timespec64(ns);
 }
 
 static void __init multikernel_setup_calibration(void)
@@ -56,6 +71,12 @@ static void __init multikernel_setup_calibration(void)
 	x86_platform.calibrate_cpu = multikernel_calibrate_cpu;
 	x86_platform.calibrate_tsc = multikernel_calibrate_tsc;
 	setup_force_cpu_cap(X86_FEATURE_TSC_KNOWN_FREQ);
+
+	if (ctx->boot_wall_ns) {
+		multikernel_wall_ns = ctx->boot_wall_ns;
+		multikernel_wall_tsc = ctx->boot_wall_tsc;
+		x86_platform.get_wallclock = multikernel_get_wallclock;
+	}
 }
 
 #ifdef CONFIG_X86_64
@@ -136,6 +157,16 @@ static inline void multikernel_setup_calibration(void)
 }
 #endif /* CONFIG_MULTIKERNEL */
 
+/*
+ * The CMOS clock is the host's until this kernel fences it, and nobody
+ * else's after. -ENODEV rather than set_rtc_noop()'s -EINVAL stops NTP
+ * from retrying every two seconds in the meantime.
+ */
+static int multikernel_set_wallclock(const struct timespec64 *now)
+{
+	return mk_host_fenced() ? mach_set_cmos_time(now) : -ENODEV;
+}
+
 void __init x86_early_init_platform_quirks(void)
 {
 	x86_platform.legacy.i8042 = X86_LEGACY_I8042_EXPECTED_PRESENT;
@@ -164,6 +195,14 @@ void __init x86_early_init_platform_quirks(void)
 		x86_platform.legacy.i8042 = X86_LEGACY_I8042_PLATFORM_ABSENT;
 		break;
 	case X86_SUBARCH_MULTIKERNEL:
+		/*
+		 * The CMOS clock is the host's, and reaching it takes an
+		 * index write to port 0x70 that would interleave with the
+		 * host's own accesses. The time of day comes from the host
+		 * with the calibration.
+		 */
+		x86_platform.get_wallclock = get_rtc_noop;
+		x86_platform.set_wallclock = multikernel_set_wallclock;
 		multikernel_setup_calibration();
 		x86_platform.legacy.devices.pnpbios = 0;
 		x86_platform.legacy.devices.pcspkr = 0;
