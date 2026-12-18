@@ -104,18 +104,24 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags,
 		return 0;
 	}
 
+	/*
+	 * Udev may online a CPU as soon as its device is announced, which
+	 * register_cpu() does before get_cpu_device() finds it.
+	 */
+	lock_device_hotplug();
 	if (!get_cpu_device(logical_cpu)) {
 		struct cpu *c = &per_cpu(cpu_devices, logical_cpu);
 		c->hotpluggable = true;
 		ret = register_cpu(c, logical_cpu);
 		if (ret) {
+			unlock_device_hotplug();
 			pr_err("Failed to register CPU %d: %d\n",
 			       logical_cpu, ret);
 			return ret;
 		}
 	}
-
-	ret = add_cpu(logical_cpu);
+	ret = device_online(get_cpu_device(logical_cpu));
+	unlock_device_hotplug();
 	if (ret < 0) {
 		pr_err("Failed to add CPU %d (phys %llu): %d\n",
 		       logical_cpu, cpu_id, ret);
