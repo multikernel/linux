@@ -446,7 +446,7 @@ out:
 static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 {
 	struct pci_dev *pdev;
-	int ret = 0, held;
+	int ret = 0;
 
 	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
 	if (!pdev) {
@@ -469,11 +469,15 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 	if (pdev->dev.driver)
 		device_release_driver(&pdev->dev);
 
-	/* Held, so that no driver of this kernel takes it back by itself */
-	held = mk_lease_bind(pdev);
-	if (held)
-		pci_warn(pdev, "not held for instances: %d\n",
-			 held);
+	/*
+	 * Held, so that no driver of this kernel takes it back by itself.
+	 * One that cannot be held is not let go of: it goes back to them.
+	 */
+	ret = mk_lease_bind(pdev);
+	if (ret) {
+		pci_err(pdev, "not held for instances: %d\n", ret);
+		mk_device_bind_default(pdev);
+	}
 out:
 	pci_dev_put(pdev);
 	return ret;
