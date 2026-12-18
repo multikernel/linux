@@ -671,15 +671,6 @@ void mk_kimage_free(struct kimage *image, void *virt_addr, size_t size)
  *    - Works when spawn kernel is stuck or crashed
  */
 
-struct mk_shutdown_work {
-	struct work_struct work;
-	u32 flags;
-};
-
-
-/* Set once the parent has asked this kernel to shut down */
-static int mk_halt_requested;
-
 /**
  * mk_halt_to_pool - Halt this spawn kernel, returning its CPUs to the pool
  *
@@ -710,17 +701,15 @@ void __noreturn mk_halt_to_pool(void)
 /* As reboot(2) halts, so that this kernel's drivers shut their devices down */
 static void mk_shutdown_work_fn(struct work_struct *work)
 {
-	struct mk_shutdown_work *sw = container_of(work, struct mk_shutdown_work, work);
-
-	kfree(sw);
-
-	/* Only the first request starts a halt */
-	if (xchg(&mk_halt_requested, 1))
-		return;
-
 	mutex_lock(&system_transition_mutex);
 	kernel_halt();
 }
+
+/*
+ * The halt never returns, and a work item never runs twice at once, so a
+ * repeated request stays queued behind the first and starts nothing.
+ */
+static DECLARE_WORK(mk_shutdown_work, mk_shutdown_work_fn);
 
 /*
  * The kernel of a halted instance is going or gone: nothing more is said
@@ -809,11 +798,8 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
 				  u64 seq, void *payload, u32 payload_len, void *ctx)
 {
 	switch (subtype) {
-	case MK_SYS_SHUTDOWN: {
-		struct mk_shutdown_payload *req = payload;
-		struct mk_shutdown_work *sw;
-
-		if (payload_len < sizeof(*req))
+	case MK_SYS_SHUTDOWN:
+		if (payload_len < sizeof(struct mk_shutdown_payload))
 			return;
 
 		/* Only the kernel that spawned this one may stop it */
@@ -824,16 +810,8 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
 		}
 
 		pr_info("Shutdown requested by the host\n");
-
-		sw = kmalloc(sizeof(*sw), GFP_ATOMIC);
-		if (!sw)
-			return;
-
-		INIT_WORK(&sw->work, mk_shutdown_work_fn);
-		sw->flags = req->flags;
-		schedule_work(&sw->work);
+		schedule_work(&mk_shutdown_work);
 		break;
-	}
 	case MK_SYS_HALTED:
 		/*
 		 * A kernel reports its own halt and no other: the ring the
