@@ -41,6 +41,7 @@
 #define pr_fmt(fmt) "mk_pcifront: " fmt
 
 #include <linux/multikernel.h>
+#include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_pci.h>
@@ -748,6 +749,54 @@ static struct platform_driver mk_pcifront_driver = {
 		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 	},
 };
+
+/*
+ * A function keeps its interface name from kernel to kernel: the label
+ * of its node is the name it had in the kernel that lent it, and DSA
+ * names its ports from a label the same way. Only a spawn's nodes carry
+ * such labels; a host's firmware tree may have labels that mean other
+ * things. The rename goes through the same path as one from userspace:
+ * netif_change_name() rejects a name that is invalid or already in use,
+ * and the driver's name then stands.
+ */
+static int mk_netdev_label_event(struct notifier_block *nb,
+				 unsigned long event, void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct device *parent;
+	const char *label;
+	int ret;
+
+	if (event != NETDEV_REGISTER)
+		return NOTIFY_DONE;
+
+	/* A virtio or USB netdev hangs off its bus device, not the function */
+	for (parent = dev->dev.parent; parent; parent = parent->parent)
+		if (parent->of_node)
+			break;
+	if (!parent)
+		return NOTIFY_DONE;
+
+	if (of_property_read_string(parent->of_node, "label", &label))
+		return NOTIFY_DONE;
+
+	ret = netif_change_name(dev, label);
+	if (ret)
+		netdev_warn(dev, "label %s not applied: %d\n", label, ret);
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block mk_netdev_label_nb = {
+	.notifier_call = mk_netdev_label_event,
+};
+
+static int __init mk_netdev_label_init(void)
+{
+	return mk_parent() ? register_netdevice_notifier(&mk_netdev_label_nb) : 0;
+}
+/* Before device_initcall, where the drivers that register netdevs run */
+subsys_initcall(mk_netdev_label_init);
 
 /**
  * mk_pcifront_init - Create the PCI buses of a spawn kernel
