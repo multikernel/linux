@@ -2,6 +2,8 @@
 #ifndef _ASM_X86_SERIAL_H
 #define _ASM_X86_SERIAL_H
 
+#include <asm/x86_init.h>
+
 /*
  * This assumes you have a 1.8432 MHz clock for your UART.
  *
@@ -10,6 +12,9 @@
  * megabits/second; but this requires a faster clock.
  */
 #define BASE_BAUD (1843200/16)
+
+/* The ports below are on the LPC or ISA bus, which a platform may lack */
+#define arch_has_legacy_serial_ports()	(x86_platform.legacy.devices.serial)
 
 /* Standard COM flags (except for COM4, because of the 8514 problem) */
 #ifdef CONFIG_SERIAL_8250_DETECT_IRQ

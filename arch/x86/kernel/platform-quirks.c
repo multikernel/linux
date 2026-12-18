@@ -146,6 +146,7 @@ void __init x86_early_init_platform_quirks(void)
 	x86_platform.legacy.map_isa_ram = 0;
 	x86_platform.legacy.devices.pnpbios = 1;
 	x86_platform.legacy.devices.pcspkr = 1;
+	x86_platform.legacy.devices.serial = 1;
 
 	switch (boot_params.hdr.hardware_subarch) {
 	case X86_SUBARCH_PC:
@@ -166,6 +167,7 @@ void __init x86_early_init_platform_quirks(void)
 		multikernel_setup_calibration();
 		x86_platform.legacy.devices.pnpbios = 0;
 		x86_platform.legacy.devices.pcspkr = 0;
+		x86_platform.legacy.devices.serial = 0;
 		x86_platform.legacy.i8042 = X86_LEGACY_I8042_PLATFORM_ABSENT;
 		x86_platform.legacy.rtc = 0;
 		x86_platform.legacy.warm_reset = 0;
