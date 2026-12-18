@@ -135,6 +135,8 @@ void mk_instance_put(struct mk_instance *instance)
 		kref_put(&instance->refcount, mk_instance_release);
 }
 
+static void mk_halted_work_fn(struct work_struct *work);
+
 /**
  * mk_instance_alloc - Construct an unpublished instance record
  * @id: Instance ID to record (a later publish may reassign it)
@@ -166,6 +168,7 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 	INIT_LIST_HEAD(&instance->children);
 	INIT_LIST_HEAD(&instance->list);
 	INIT_LIST_HEAD(&instance->virtio_devices);
+	INIT_WORK(&instance->halted_work, mk_halted_work_fn);
 	kref_init(&instance->refcount);
 
 	return instance;
@@ -736,62 +739,44 @@ static void mk_instance_cut_off(struct mk_instance *instance)
  * owns is seen parked. Until then it can be force halted, and that is
  * all.
  */
-static int mk_instance_settle_halted(struct mk_instance *instance)
+static void mk_instance_settle_halted(struct mk_instance *instance)
 {
 	guard(mutex)(&instance->image_lock);
 
 	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE)
-		return 0;
+		return;
 
 	mk_instance_cut_off(instance);
 	if (mk_instance_confirm_parked(instance)) {
 		pr_err("Instance %d (%s) halted with CPUs still running: it stays active until a force halt stops them\n",
 		       instance->id, instance->name);
-		return -ETIMEDOUT;
+		return;
 	}
 
 	mk_instance_set_state(instance, MK_STATE_LOADED);
 	pr_info("Instance %d (%s) halted, CPUs parked in pool\n",
 		instance->id, instance->name);
-	return 0;
 }
-
-struct mk_halted_work {
-	struct work_struct work;
-	int instance_id;
-};
 
 static void mk_halted_work_fn(struct work_struct *work)
 {
-	struct mk_halted_work *aw =
-		container_of(work, struct mk_halted_work, work);
-	struct mk_instance *instance;
+	struct mk_instance *instance =
+		container_of(work, struct mk_instance, halted_work);
 
-	instance = mk_instance_find(aw->instance_id);
-	if (instance) {
-		mk_instance_settle_halted(instance);
-		mk_instance_put(instance);
-	}
-
-	kfree(aw);
+	mk_instance_settle_halted(instance);
+	mk_instance_put(instance);
 }
 
 /*
- * Settle an instance that said it halted. Deferred to a workqueue because
- * instance lookup takes a mutex and the CPUs still need time to reach the
- * park loop, while the notice arrives in IPI context.
+ * The notice arrives in IPI context, while the CPUs still need time to
+ * reach the park loop. It comes in only while the ring is drained, so
+ * the instance is still active and cannot be destroyed under it.
  */
 static void mk_settle_halted_later(struct mk_instance *instance)
 {
-	struct mk_halted_work *aw;
-
-	aw = kmalloc_obj(*aw, GFP_ATOMIC);
-	if (!aw)
-		return;
-
-	INIT_WORK(&aw->work, mk_halted_work_fn);
-	aw->instance_id = instance->id;
-	schedule_work(&aw->work);
+	mk_instance_get(instance);
+	if (!schedule_work(&instance->halted_work))
+		mk_instance_put(instance);
 }
 
 static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,

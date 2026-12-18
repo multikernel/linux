@@ -19,6 +19,7 @@
 #include <linux/mutex.h>
 #include <linux/numa.h>
 #include <linux/sizes.h>
+#include <linux/workqueue.h>
 
 #ifdef CONFIG_MULTIKERNEL
 #include <asm/multikernel.h>
@@ -341,6 +342,7 @@ struct mk_instance {
 	struct mk_instance *parent;
 	struct list_head children;
 	struct list_head list;		/* in @parent->children */
+	struct work_struct halted_work;	/* settles its halt once it says so */
 	struct kref refcount;
 };
 
