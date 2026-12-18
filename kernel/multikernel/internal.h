@@ -392,31 +392,6 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 /* baseline.c */
 int mk_baseline_apply(const void *fdt);
 
-/* of_devices.c: a spawn's devices are the nodes of its tree */
-#ifdef CONFIG_OF
-struct device_node *mk_of_pci_node(u16 domain, u8 bus, u8 devfn);
-bool mk_of_pci_node_free(struct device_node *np);
-bool mk_of_pci_free(u16 domain, u8 bus, u8 devfn);
-struct mk_lease *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn);
-void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn);
-#else
-static inline bool mk_of_pci_node_free(struct device_node *np)
-{
-	return false;
-}
-static inline bool mk_of_pci_free(u16 domain, u8 bus, u8 devfn)
-{
-	return false;
-}
-static inline struct mk_lease *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn)
-{
-	return ERR_PTR(-ENOENT);
-}
-static inline void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn)
-{
-}
-#endif
-
 /* boot_dtb.c: machine RAM this kernel may be handed later, before memory is laid out */
 #ifdef CONFIG_MULTIKERNEL_FW_PARK
 void mk_register_ram(phys_addr_t start, u64 size);

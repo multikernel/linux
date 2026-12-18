@@ -878,60 +878,6 @@ static int mk_dt_emit_host_bridges(const struct list_head *pci_devices,
 }
 #endif
 
-#ifdef CONFIG_OF
-static int mk_dt_emit_of_node(void *fdt, struct device_node *np)
-{
-	struct device_node *child;
-	struct property *pp;
-	int ret;
-
-	ret = fdt_begin_node(fdt, np->full_name);
-	if (ret)
-		return ret;
-
-	for_each_property_of_node(np, pp) {
-		if (!strcmp(pp->name, "name"))
-			continue;
-		ret = fdt_property(fdt, pp->name, pp->value, pp->length);
-		if (ret)
-			return ret;
-	}
-
-	for_each_child_of_node(np, child) {
-		if (!mk_of_pci_node_free(child))
-			continue;
-		ret = mk_dt_emit_of_node(fdt, child);
-		if (ret) {
-			of_node_put(child);
-			return ret;
-		}
-	}
-
-	return fdt_end_node(fdt);
-}
-
-static int mk_dt_emit_own_devices(void *fdt)
-{
-	struct device_node *np;
-	int ret;
-
-	for_each_compatible_node(np, NULL, "multikernel,pci-host-bridge") {
-		ret = mk_dt_emit_of_node(fdt, np);
-		if (ret) {
-			of_node_put(np);
-			return ret;
-		}
-	}
-
-	return 0;
-}
-#else
-static int mk_dt_emit_own_devices(void *fdt)
-{
-	return 0;
-}
-#endif
-
 static int mk_dt_emit_cpus(const struct mk_resources *res, void *fdt)
 {
 	return mk_dt_emit_cpu_prop(fdt, "cpus", &res->cpus);
@@ -1018,15 +964,10 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		ret = fdt_end_node(fdt);	/* /resources */
 	if (!ret && pool)
 		ret = mk_dt_emit_cpu_kinds(fdt);
-	if (!ret) {
-		if (instance == mk_self && mk_parent()) {
-			ret = mk_dt_emit_own_devices(fdt);
-		} else {
-			ret = mk_resources_read(res, mk_dt_emit_bridges, fdt);
-			if (!ret)
-				ret = mk_virtio_emit_nodes(instance, fdt);
-		}
-	}
+	if (!ret)
+		ret = mk_resources_read(res, mk_dt_emit_bridges, fdt);
+	if (!ret)
+		ret = mk_virtio_emit_nodes(instance, fdt);
 	if (!ret && chosen) {
 		ret = fdt_begin_node(fdt, "chosen");
 		if (!ret)
