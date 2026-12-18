@@ -148,29 +148,12 @@ static int mk_dtb_add_cpus(void *fdt, struct mk_instance *instance)
 	return 0;
 }
 
-/*
- * A platform device's interrupts are wired, and every wired source goes
- * through the one PLIC or APLIC, whose priority, enable and target
- * registers stay with the host. The boot tree has no wired controller.
- */
-static int mk_dtb_check_devices(struct mk_instance *instance)
-{
-	if (!list_empty(&instance->res.platform_devices)) {
-		pr_err("Instance %d: platform devices cannot be given to an instance on RISC-V\n",
-		       instance->id);
-		return -FDT_ERR_BADSTATE;
-	}
-	return 0;
-}
-
 /* Everything here returns libfdt error codes */
 int mk_dtb_add_arch_nodes(void *fdt, struct mk_instance *instance)
 {
 	int ret;
 
-	ret = mk_dtb_check_devices(instance);
-	if (!ret)
-		ret = mk_dtb_add_cpus(fdt, instance);
+	ret = mk_dtb_add_cpus(fdt, instance);
 	if (!ret)
 		ret = mk_dtb_add_imsic(fdt);
 	return ret;

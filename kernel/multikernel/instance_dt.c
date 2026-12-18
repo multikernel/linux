@@ -150,20 +150,6 @@ static int __init mk_self_alloc_force_halt(struct mk_instance *instance)
 	return 0;
 }
 
-static int __init mk_copy_platform_devices(const struct mk_dt_config *config,
-					   struct mk_instance *instance)
-{
-	struct mk_platform_device *src_dev, *dst_dev;
-
-	list_for_each_entry(src_dev, &config->res.platform_devices, list) {
-		dst_dev = kmemdup(src_dev, sizeof(*src_dev), GFP_KERNEL);
-		if (!dst_dev)
-			return -ENOMEM;
-		list_add_tail(&dst_dev->list, &instance->res.platform_devices);
-	}
-	return 0;
-}
-
 static int __init mk_instance_map_force_halt(struct mk_instance *instance,
 					     const char *prop)
 {
@@ -284,11 +270,6 @@ static struct mk_instance * __init mk_self_from_config(int id, const char *name,
 	instance->may_fence = flags & MK_BOOT_MAY_FENCE;
 
 	ret = mk_cpu_set_copy(&instance->res.cpus, &config->res.cpus);
-	if (ret)
-		goto err_free;
-
-	/* The tree is the record of this kernel's PCI devices; that list stays empty */
-	ret = mk_copy_platform_devices(config, instance);
 	if (ret)
 		goto err_free;
 

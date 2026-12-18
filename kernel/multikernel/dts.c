@@ -248,33 +248,6 @@ static int mk_dt_parse_pci_tree(const void *fdt, struct mk_dt_config *config)
 	return 0;
 }
 
-static int mk_dt_parse_platform_device(const void *fdt, int node,
-				       struct mk_dt_config *config)
-{
-	struct mk_platform_device *plat_dev;
-	const char *hid, *name;
-
-	hid = fdt_getprop(fdt, node, "acpi-hid", NULL);
-	name = fdt_getprop(fdt, node, "device-name", NULL);
-	if (!hid && !name) {
-		pr_err("Platform device '%s' has neither acpi-hid nor device-name\n",
-		       fdt_get_name(fdt, node, NULL));
-		return -EINVAL;
-	}
-
-	plat_dev = kzalloc_obj(*plat_dev, GFP_KERNEL);
-	if (!plat_dev)
-		return -ENOMEM;
-
-	if (hid)
-		strscpy(plat_dev->hid, hid);
-	if (name)
-		strscpy(plat_dev->name, name);
-
-	list_add_tail(&plat_dev->list, &config->res.platform_devices);
-	return 0;
-}
-
 static int mk_dt_parse_devices(const void *fdt, int resources_node,
 			       struct mk_dt_config *config)
 {
@@ -297,8 +270,6 @@ static int mk_dt_parse_devices(const void *fdt, int resources_node,
 
 		if (!strcmp(type, "pci"))
 			ret = mk_dt_parse_pci_device(fdt, node, config);
-		else if (!strcmp(type, "platform"))
-			ret = mk_dt_parse_platform_device(fdt, node, config);
 		else
 			continue;
 		if (ret)
@@ -584,37 +555,6 @@ static int mk_dt_emit_instance_memory(struct mk_instance *instance, void *fdt)
 	return fdt_property_u64(fdt, "memory-bytes", total_size);
 }
 
-static int mk_dt_emit_devices(const struct list_head *platform_devices,
-			      void *fdt)
-{
-	struct mk_platform_device *plat_dev;
-	int ret;
-
-	if (list_empty(platform_devices))
-		return 0;
-
-	ret = fdt_begin_node(fdt, "devices");
-	if (ret)
-		return ret;
-
-	list_for_each_entry(plat_dev, platform_devices, list) {
-		ret = fdt_begin_node(fdt, plat_dev->name);
-		if (!ret)
-			ret = fdt_property_string(fdt, "device-type", "platform");
-		if (!ret && plat_dev->name[0])
-			ret = fdt_property_string(fdt, "device-name",
-						  plat_dev->name);
-		if (!ret && plat_dev->hid[0])
-			ret = fdt_property_string(fdt, "acpi-hid", plat_dev->hid);
-		if (!ret)
-			ret = fdt_end_node(fdt);
-		if (ret)
-			return ret;
-	}
-
-	return fdt_end_node(fdt);
-}
-
 #ifdef CONFIG_PCI
 /* phys.hi of a PCI unit address: bbbbbbbb dddddfff 00000000 */
 static u32 mk_dt_pci_phys_hi(u8 bus, u8 devfn)
@@ -883,11 +823,6 @@ static int mk_dt_emit_cpus(const struct mk_resources *res, void *fdt)
 	return mk_dt_emit_cpu_prop(fdt, "cpus", &res->cpus);
 }
 
-static int mk_dt_emit_platform(const struct mk_resources *res, void *fdt)
-{
-	return mk_dt_emit_devices(&res->platform_devices, fdt);
-}
-
 static int mk_dt_emit_bridges(const struct mk_resources *res, void *fdt)
 {
 	return mk_dt_emit_host_bridges(&res->pci_devices, fdt);
@@ -959,9 +894,7 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 			return ret;
 	}
 
-	ret = mk_resources_read(res, mk_dt_emit_platform, fdt);
-	if (!ret)
-		ret = fdt_end_node(fdt);	/* /resources */
+	ret = fdt_end_node(fdt);	/* /resources */
 	if (!ret && pool)
 		ret = mk_dt_emit_cpu_kinds(fdt);
 	if (!ret)

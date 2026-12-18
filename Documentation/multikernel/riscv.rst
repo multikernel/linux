@@ -133,10 +133,6 @@ PCI devices outright and composes the messages itself.
 Devices
 =======
 
-Platform devices
-    Not supported, as their interrupts are wired. An instance that has
-    platform devices fails to start.
-
 PCI devices
     The root buses above an instance's devices appear as pcifront
     bridges with the devices as their only children. INTx is not

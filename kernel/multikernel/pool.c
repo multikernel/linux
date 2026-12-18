@@ -39,7 +39,6 @@ bool mk_pool_empty(void)
 	guard(mutex)(&mk_resources_lock);
 	return mk_cpu_set_empty(&mk_pool.cpus) &&
 	       list_empty(&mk_pool.pci_devices) &&
-	       list_empty(&mk_pool.platform_devices) &&
 	       list_empty(&mk_pool.memory);
 }
 

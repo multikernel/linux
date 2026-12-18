@@ -20,19 +20,12 @@
 
 /*
  * Every wired interrupt goes through the one GIC distributor, which stays
- * the host's, so an instance has no platform devices: its devices are PCI
- * functions with MSIs. The spawn kernel's GIC driver leaves the
- * distributor alone and maps no SPIs.
+ * the host's: an instance's devices are PCI functions with MSIs. The spawn
+ * kernel's GIC driver leaves the distributor alone and maps no SPIs.
  */
-static int mk_dtb_add_tenancy(void *fdt, struct mk_instance *instance)
+static int mk_dtb_add_tenancy(void *fdt)
 {
 	int node;
-
-	if (!list_empty(&instance->res.platform_devices)) {
-		pr_err("Instance %d: platform devices cannot be given to an instance on arm64\n",
-		       instance->id);
-		return -FDT_ERR_BADSTATE;
-	}
 
 	node = fdt_node_offset_by_compatible(fdt, -1, "arm,gic-v3");
 	if (node < 0)
@@ -117,7 +110,7 @@ int mk_dtb_add_arch_nodes(void *fdt, struct mk_instance *instance)
 	if (!ret)
 		ret = mk_dtb_add_sdei(fdt);
 	if (!ret)
-		ret = mk_dtb_add_tenancy(fdt, instance);
+		ret = mk_dtb_add_tenancy(fdt);
 	if (!ret)
 		ret = mk_dtb_add_pci(fdt);
 	return ret;

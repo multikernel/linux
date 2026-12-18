@@ -101,7 +101,6 @@ static void mk_instance_release(struct kref *kref)
 
 	if (borrows) {
 		mk_cpus_move(&instance->res, &mk_pool, &instance->res.cpus);
-		mk_platform_move(&instance->res, &mk_pool, NULL);
 	}
 	mk_virtio_devices_free(instance);
 	mk_instance_free_memory(instance);
@@ -566,11 +565,6 @@ int mk_instance_reserve_resources(struct mk_instance *instance,
 	ret = mk_pci_move(&mk_pool, &instance->res, &config->pci_requests);
 	if (ret)
 		pr_warn("Instance %d (%s): created without its PCI devices: %d\n",
-			instance->id, instance->name, ret);
-
-	ret = mk_platform_move(&mk_pool, &instance->res, &config->res.platform_devices);
-	if (ret)
-		pr_warn("Instance %d (%s): created without its platform devices: %d\n",
 			instance->id, instance->name, ret);
 
 	return mk_instance_reserve_virtio_devices(instance, config);

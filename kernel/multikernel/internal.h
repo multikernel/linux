@@ -134,15 +134,6 @@ struct mk_lease {
 	struct list_head list;		/* in @owner->pci_devices */
 };
 
-/* Named by ACPI hardware ID ("PNP0303"), by platform device name ("i8042"), or both */
-#define MK_PLATFORM_DEVICE_ID_LEN 16
-#define MK_PLATFORM_DEVICE_NAME_LEN 32
-struct mk_platform_device {
-	char hid[MK_PLATFORM_DEVICE_ID_LEN];
-	char name[MK_PLATFORM_DEVICE_NAME_LEN];
-	struct list_head list;
-};
-
 /* A virtio device the host serves to an instance over shared memory */
 struct mk_virtio_dev {
 	u32 device_id;
@@ -352,12 +343,9 @@ int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 		const struct list_head *requested);
 int mk_pci_move_one(struct mk_resources *from, struct mk_resources *to,
 		    u16 domain, u8 bus, u8 devfn);
-int mk_platform_move(struct mk_resources *from, struct mk_resources *to,
-		     const struct list_head *requested);
 
 #define MK_RESOURCES_INIT(name) {					\
 	.pci_devices = LIST_HEAD_INIT((name).pci_devices),		\
-	.platform_devices = LIST_HEAD_INIT((name).platform_devices),	\
 	.memory = LIST_HEAD_INIT((name).memory),			\
 }
 

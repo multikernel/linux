@@ -53,10 +53,6 @@ exactly once; afterwards the pool is changed through overlays (see
                     device-id = <0x1041>;
                     label = "enp9s0";
                 };
-                serial_console {
-                    device-type = "platform";
-                    device-name = "serial8250";
-                };
             };
         };
     };
@@ -69,8 +65,7 @@ over from a fenced predecessor and kept out of its own memory, so the pool
 gets it without a hot-remove that pinned pages could defeat. The range
 fails with ``-EBUSY`` if it overlaps anything in this kernel's
 ``/proc/iomem``. Shrinking the pool adds it to this kernel like any chunk. A PCI device is identified by its address in ``pci-id``; the node
-name is free, and ``label`` names the device (see Naming below). A platform device is named by
-``device-name`` or ``acpi-hid``.
+name is free, and ``label`` names the device (see Naming below).
 
 The Pool Tree
 =============
@@ -92,7 +87,6 @@ back the pool::
                 reg = <0x0 0x59a00000  0x0 0x20000000>;
                 numa-node-id = <0>;
             };
-            devices { ... };                        /* platform devices only */
         };
         pci@0,9 { ... };                            /* see Devices below */
     };
@@ -126,7 +120,6 @@ instance owns. The root is the instance, named by ``model``::
             memory-base = <0x0 0x59a08000>;
             memory-bytes = <0x0 0x8000000>;
             cpus = <0x0 0x2  0x0 0x3>;
-            devices { ... };                        /* platform devices only */
         };
         pci@0,9 { ... };
         chosen {
@@ -182,9 +175,6 @@ binding. A spawn kernel does not use it while the kernel that lent the
 devices is alive: it reaches their config space through that kernel, over
 the message ring, and goes to the window only once it has fenced that
 kernel.
-
-Platform devices stay under ``/resources/devices`` as nodes with
-``device-type = "platform"`` and ``device-name`` or ``acpi-hid``.
 
 Naming
 ======
@@ -277,8 +267,7 @@ What a spawn does with its tree:
   the node's bus range and windows, whose config space it asks the host
   for;
 * probes a PCI slot only when the bus's node has a child at that devfn,
-  which admits nothing else on the shared fabric, and registers a
-  platform device only when a ``/resources/devices`` node names it;
+  which admits nothing else on the shared fabric;
 * binds every bus and device to its node, so ``dev->of_node`` is set as on
   any devicetree platform;
 * names network devices from their node's ``label``;

@@ -28,7 +28,7 @@
 
 /* What a baseline asks for, parsed and checked before any of it is moved */
 struct mk_baseline {
-	struct mk_resources res;	/* CPUs and platform devices; no memory here */
+	struct mk_resources res;	/* CPUs; no memory here */
 	struct list_head pci_requests;	/* struct mk_pci_request */
 	struct mk_mem_request *mem;
 	int nr_mem;
@@ -215,24 +215,6 @@ static int mk_baseline_parse_pci_device(const void *fdt, int dev_node,
 	return 0;
 }
 
-static int mk_baseline_parse_platform_device(const void *fdt, int dev_node,
-					     const char *dev_name,
-					     struct list_head *platform_list)
-{
-	struct mk_platform_device *plat_dev;
-	const char *device_name;
-
-	plat_dev = kzalloc_obj(*plat_dev, GFP_KERNEL);
-	if (!plat_dev)
-		return -ENOMEM;
-
-	device_name = fdt_getprop(fdt, dev_node, "device-name", NULL);
-	strscpy(plat_dev->name, device_name ?: dev_name, sizeof(plat_dev->name));
-
-	list_add_tail(&plat_dev->list, platform_list);
-	return 0;
-}
-
 static int mk_baseline_parse_devices(const void *fdt, int resources_node,
 				     struct mk_baseline *baseline)
 {
@@ -256,10 +238,6 @@ static int mk_baseline_parse_devices(const void *fdt, int resources_node,
 		if (!strcmp(device_type, "pci")) {
 			ret = mk_baseline_parse_pci_device(fdt, dev_node, dev_name,
 							   &baseline->pci_requests);
-		} else if (!strcmp(device_type, "platform")) {
-			ret = mk_baseline_parse_platform_device(fdt, dev_node,
-								dev_name,
-								&baseline->res.platform_devices);
 		} else {
 			pr_warn("Unknown device-type '%s' for device '%s', skipping\n",
 				device_type, dev_name);
@@ -459,8 +437,6 @@ static int mk_baseline_fill_pool(struct mk_baseline *baseline)
 
 	mk_baseline_discover_cpus();
 	mk_baseline_initialize_devices(&baseline->pci_requests);
-	/* They are not bound to anything here, so listing them is all it takes */
-	mk_platform_move(&baseline->res, &mk_pool, NULL);
 	return 0;
 }
 

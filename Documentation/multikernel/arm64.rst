@@ -130,11 +130,6 @@ the KGDB roundup IPI, and KGDB falls back to its generic roundup.
 Devices
 =======
 
-Platform devices
-    Not supported. Their interrupts are SPIs, and SPIs live in the one
-    distributor, which stays with the host. An instance that has platform
-    devices fails to start.
-
 PCI devices
     The root buses above an instance's devices appear as
     ``pci-host-ecam-generic`` bridges with the devices as their only

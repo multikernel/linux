@@ -37,25 +37,17 @@ void mk_resources_init(struct mk_resources *res)
 {
 	memset(&res->cpus, 0, sizeof(res->cpus));
 	INIT_LIST_HEAD(&res->pci_devices);
-	INIT_LIST_HEAD(&res->platform_devices);
 	INIT_LIST_HEAD(&res->memory);
 }
 
 /* Forget the devices; where they are bound is not changed */
 static void mk_resources_free_devices(struct mk_resources *res)
 {
-	struct mk_platform_device *plat_dev, *plat_tmp;
 	struct mk_lease *lease, *tmp;
 
-	scoped_guard(mutex, &mk_resources_lock) {
-		list_for_each_entry_safe(lease, tmp, &res->pci_devices, list)
-			mk_lease_leave(lease);
-	}
-	list_for_each_entry_safe(plat_dev, plat_tmp, &res->platform_devices,
-				 list) {
-		list_del(&plat_dev->list);
-		kfree(plat_dev);
-	}
+	guard(mutex)(&mk_resources_lock);
+	list_for_each_entry_safe(lease, tmp, &res->pci_devices, list)
+		mk_lease_leave(lease);
 }
 
 /* The memory is not this function's to give back */
@@ -358,56 +350,5 @@ int mk_pci_move_one(struct mk_resources *from, struct mk_resources *to,
 		return -ENOENT;
 	}
 	mk_pci_hand(lease, to);
-	return 0;
-}
-
-static struct mk_platform_device *mk_platform_find(const struct list_head *devices,
-						   const char *name)
-{
-	struct mk_platform_device *dev;
-
-	list_for_each_entry(dev, devices, list) {
-		if (!strcmp(dev->name, name))
-			return dev;
-	}
-	return NULL;
-}
-
-/**
- * mk_platform_move() - Move platform devices from one holder to another
- * @from: holder they leave
- * @to: holder they join
- * @requested: list of struct mk_platform_device naming them, NULL for all
- *
- * Return: 0 on success, -ENOENT if @from does not hold one of them.
- */
-int mk_platform_move(struct mk_resources *from, struct mk_resources *to,
-		     const struct list_head *requested)
-{
-	struct mk_platform_device *req, *dev;
-	bool held = true;
-
-	guard(mutex)(&mk_resources_lock);
-	if (!requested) {
-		list_splice_tail_init(&from->platform_devices,
-				      &to->platform_devices);
-		return 0;
-	}
-
-	list_for_each_entry(req, requested, list) {
-		if (!mk_platform_find(&from->platform_devices, req->name)) {
-			pr_err("Platform device '%s' is not held by %s\n",
-			       req->name, mk_holder(from));
-			held = false;
-		}
-	}
-	if (!held)
-		return -ENOENT;
-
-	list_for_each_entry(req, requested, list) {
-		dev = mk_platform_find(&from->platform_devices, req->name);
-		if (dev)
-			list_move_tail(&dev->list, &to->platform_devices);
-	}
 	return 0;
 }
