@@ -991,7 +991,6 @@ int common_cpu_up(unsigned int cpu, struct task_struct *idle)
 	return 0;
 }
 
-extern unsigned long orig_boot_params;
 /*
  * NOTE - on most systems this is a PHYSICAL apic ID, but on multiquad
  * (ie clustered apic addressing mode), this is a LOGICAL apic ID.
@@ -1003,11 +1002,7 @@ static int do_boot_cpu(u32 apicid, unsigned int cpu, struct task_struct *idle)
 	unsigned long start_ip = 0;
 	int ret;
 
-	/*
-	 * For multikernel spawns without realmode, we use a custom wakeup
-	 * that doesn't need start_ip from the realmode trampoline.
-	 * The custom wakeup sets up the entry point directly.
-	 */
+	/* A spawn has no trampoline: each of its CPUs leaves its park cell */
 	if (real_mode_header) {
 		start_ip = real_mode_header->trampoline_start;
 #ifdef CONFIG_X86_64
@@ -1015,13 +1010,6 @@ static int do_boot_cpu(u32 apicid, unsigned int cpu, struct task_struct *idle)
 		if (apic->wakeup_secondary_cpu_64)
 			start_ip = real_mode_header->trampoline_start64;
 #endif
-	} else {
-		/*
-		 * No realmode header - multikernel spawn using custom wakeup.
-		 * The custom wakeup function will provide the entry point.
-		 * Use secondary_startup_64 as a fallback if needed.
-		 */
-		start_ip = (unsigned long)secondary_startup_64;
 	}
 
 	idle->thread.sp = (unsigned long)task_pt_regs(idle);

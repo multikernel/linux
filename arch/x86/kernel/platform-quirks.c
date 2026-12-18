@@ -21,7 +21,6 @@
 #include <linux/pgtable.h>
 #include <asm/pgtable.h>
 #include <asm/pgtable_64_types.h>
-#include <asm/realmode.h>
 
 /* External functions for page table population */
 extern pmd_t *populate_extra_pmd(unsigned long vaddr);
@@ -244,11 +243,6 @@ void __init x86_early_init_platform_quirks(void)
 		 * screen_info and hands it to vgacon.
 		 */
 		memset(&boot_params.screen_info, 0, sizeof(boot_params.screen_info));
-		/*
-		 * Spawn kernels don't use realmode trampoline - ensure this
-		 * is NULL to prevent do_boot_cpu from accessing it.
-		 */
-		real_mode_header = NULL;
 		numa_set_off();
 		break;
 	}
