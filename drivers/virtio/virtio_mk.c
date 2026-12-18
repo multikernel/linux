@@ -41,6 +41,14 @@ struct mk_virtio {
 	unsigned int irqs[MK_VIRTIO_LINE_CTRL];
 	unsigned int config_irq;
 	u32 seq;
+	u8 status;
+	/*
+	 * The backend stopped: its table entry and doorbells are memory this
+	 * kernel may since have taken over, so nothing is written there and
+	 * nobody is waited for.
+	 */
+	bool gone;
+	struct notifier_block stop_nb;
 };
 
 #define to_mk_virtio(vd) container_of(vd, struct mk_virtio, vdev)
@@ -49,6 +57,11 @@ static struct mk_virtio_queue *mk_virtio_queue(struct mk_virtio *mk,
 					       unsigned int index)
 {
 	return mk->queues + index * mk->queue_size;
+}
+
+static bool mk_virtio_gone(struct mk_virtio *mk)
+{
+	return READ_ONCE(mk->gone);
 }
 
 /*
@@ -66,7 +79,7 @@ static void mk_virtio_sync(struct mk_virtio *mk)
 	/* Setting the line pending orders status and req_seq before it */
 	mk_doorbell_ring(mk->host, mk->line + MK_VIRTIO_LINE_CTRL);
 
-	if (read_poll_timeout(READ_ONCE, ack, ack == mk->seq, 50,
+	if (read_poll_timeout(READ_ONCE, ack, ack == mk->seq || mk_virtio_gone(mk), 50,
 			      MK_VIRTIO_ACK_TIMEOUT_US, false, e->ack_seq)) {
 		dev_err(&mk->pdev->dev, "no backend answered\n");
 		WRITE_ONCE(e->status, 0);
@@ -98,6 +111,10 @@ static void mk_virtio_get(struct virtio_device *vdev, unsigned int offset,
 
 	if (offset + len > mk->config_size)
 		return;
+	if (mk_virtio_gone(mk)) {
+		memset(buf, 0, len);
+		return;
+	}
 	memcpy(buf, mk->config + offset, len);
 }
 
@@ -106,7 +123,7 @@ static void mk_virtio_set(struct virtio_device *vdev, unsigned int offset,
 {
 	struct mk_virtio *mk = to_mk_virtio(vdev);
 
-	if (offset + len > mk->config_size)
+	if (offset + len > mk->config_size || mk_virtio_gone(mk))
 		return;
 	memcpy(mk->config + offset, buf, len);
 	/* Some devices answer a config write in config space, so wait for them */
@@ -116,18 +133,25 @@ static void mk_virtio_set(struct virtio_device *vdev, unsigned int offset,
 
 static u32 mk_virtio_generation(struct virtio_device *vdev)
 {
-	return READ_ONCE(to_mk_virtio(vdev)->entry->config_generation);
+	struct mk_virtio *mk = to_mk_virtio(vdev);
+
+	return mk_virtio_gone(mk) ? 0 : READ_ONCE(mk->entry->config_generation);
 }
 
 static u8 mk_virtio_get_status(struct virtio_device *vdev)
 {
-	return READ_ONCE(to_mk_virtio(vdev)->entry->status);
+	struct mk_virtio *mk = to_mk_virtio(vdev);
+
+	return mk_virtio_gone(mk) ? mk->status : READ_ONCE(mk->entry->status);
 }
 
 static void mk_virtio_set_status(struct virtio_device *vdev, u8 status)
 {
 	struct mk_virtio *mk = to_mk_virtio(vdev);
 
+	mk->status = status;
+	if (mk_virtio_gone(mk))
+		return;
 	WRITE_ONCE(mk->entry->status, status);
 	mk_virtio_sync(mk);
 }
@@ -136,6 +160,9 @@ static void mk_virtio_reset(struct virtio_device *vdev)
 {
 	struct mk_virtio *mk = to_mk_virtio(vdev);
 
+	mk->status = 0;
+	if (mk_virtio_gone(mk))
+		return;
 	WRITE_ONCE(mk->entry->status, 0);
 	mk_virtio_sync(mk);
 }
@@ -144,7 +171,8 @@ static bool mk_virtio_notify(struct virtqueue *vq)
 {
 	struct mk_virtio *mk = to_mk_virtio(vq->vdev);
 
-	mk_doorbell_ring(mk->host, mk->line + vq->index);
+	if (!mk_virtio_gone(mk))
+		mk_doorbell_ring(mk->host, mk->line + vq->index);
 	return true;
 }
 
@@ -185,7 +213,8 @@ static void mk_virtio_del_vq(struct virtqueue *vq)
 		irq_dispose_mapping(irq);
 		mk->irqs[vq->index] = 0;
 	}
-	WRITE_ONCE(mk_virtio_queue(mk, vq->index)->enable, 0);
+	if (!mk_virtio_gone(mk))
+		WRITE_ONCE(mk_virtio_queue(mk, vq->index)->enable, 0);
 	vring_del_virtqueue(vq);
 }
 
@@ -333,6 +362,16 @@ static int mk_virtio_layout(struct mk_virtio *mk, resource_size_t size)
 	return 0;
 }
 
+static int mk_virtio_backend_stopped(struct notifier_block *nb,
+				     unsigned long action, void *data)
+{
+	struct mk_virtio *mk = container_of(nb, struct mk_virtio, stop_nb);
+
+	if (data == mk->host)
+		WRITE_ONCE(mk->gone, true);
+	return NOTIFY_OK;
+}
+
 static int mk_virtio_probe(struct platform_device *pdev)
 {
 	struct mk_virtio *mk;
@@ -392,6 +431,8 @@ static int mk_virtio_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "device %u, %u queues\n", mk->entry->device_id,
 		 mk->num_queues);
 
+	mk->stop_nb.notifier_call = mk_virtio_backend_stopped;
+	mk_register_stop_notifier(&mk->stop_nb);
 	rc = register_virtio_device(&mk->vdev);
 	if (rc)
 		goto put;
@@ -405,6 +446,7 @@ static int mk_virtio_probe(struct platform_device *pdev)
 	}
 	return 0;
 put:
+	mk_unregister_stop_notifier(&mk->stop_nb);
 	irq_dispose_mapping(mk->config_irq);
 	memunmap(mk->table);
 	memunmap(mk->entry);
@@ -427,6 +469,7 @@ static void mk_virtio_remove(struct platform_device *pdev)
 	/* The driver's remove still needs its calls; ours comes after it */
 	get_device(&mk->vdev.dev);
 	unregister_virtio_device(&mk->vdev);
+	mk_unregister_stop_notifier(&mk->stop_nb);
 	free_irq(mk->config_irq, mk);
 	irq_dispose_mapping(mk->config_irq);
 	memunmap(mk->table);
