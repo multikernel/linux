@@ -248,11 +248,6 @@ void mk_instance_set_state(struct mk_instance *instance,
 		 instance->id, instance->name,
 		 mk_state_to_string(old_state),
 		 mk_state_to_string(state));
-
-	/* TODO: Notify status file of state change
-	 * We should store a reference to the status file's kernfs node
-	 * and call kernfs_notify() on that specific file, not the directory.
-	 */
 }
 
 struct mk_instance *mk_instance_find_by_name(const char *name)
