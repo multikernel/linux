@@ -637,35 +637,31 @@ static int mk_dt_emit_pci_reg(void *fdt, u8 bus, u8 devfn)
 static int mk_dt_emit_pci_devices(const struct list_head *pci_devices,
 				  struct pci_bus *bus, void *fdt)
 {
-	struct mk_pci_device *dev;
-	u16 domain = pci_domain_nr(bus);
+	struct mk_lease *lease;
 	char name[16];
 	int ret;
 
-	list_for_each_entry(dev, pci_devices, list) {
-		struct pci_dev *pdev;
+	list_for_each_entry(lease, pci_devices, list) {
+		struct pci_dev *pdev = lease->pdev;
 		const char *label;
 
-		if (dev->domain != domain || dev->bus != bus->number)
+		if (pdev->bus != bus)
 			continue;
 
-		pdev = pci_get_slot(bus, PCI_DEVFN(dev->slot, dev->func));
-		if (!pdev || device_property_read_string(&pdev->dev, "label",
-							 &label))
+		if (device_property_read_string(&pdev->dev, "label", &label))
 			label = NULL;
 
-		snprintf(name, sizeof(name), "pci@%x,%x", dev->slot, dev->func);
+		snprintf(name, sizeof(name), "pci@%x,%x", PCI_SLOT(pdev->devfn),
+			 PCI_FUNC(pdev->devfn));
 		ret = fdt_begin_node(fdt, name);
 		if (!ret)
-			ret = mk_dt_emit_pci_reg(fdt, dev->bus,
-						 PCI_DEVFN(dev->slot, dev->func));
+			ret = mk_dt_emit_pci_reg(fdt, bus->number, pdev->devfn);
 		if (!ret)
-			ret = fdt_property_u32(fdt, "vendor-id", dev->vendor);
+			ret = fdt_property_u32(fdt, "vendor-id", pdev->vendor);
 		if (!ret)
-			ret = fdt_property_u32(fdt, "device-id", dev->device);
+			ret = fdt_property_u32(fdt, "device-id", pdev->device);
 		if (!ret && label)
 			ret = fdt_property_string(fdt, "label", label);
-		pci_dev_put(pdev);
 		if (!ret)
 			ret = fdt_end_node(fdt);
 		if (ret)
@@ -777,19 +773,11 @@ static int mk_dt_emit_host_bridges(const struct list_head *pci_devices,
 				   void *fdt)
 {
 	struct pci_bus *buses[32];
-	struct mk_pci_device *pci_dev;
+	struct mk_lease *lease;
 	int nr = 0, i, ret;
 
-	list_for_each_entry(pci_dev, pci_devices, list) {
-		struct pci_bus *bus;
-
-		bus = pci_find_bus(pci_dev->domain, pci_dev->bus);
-		if (!bus) {
-			pr_warn("No bus %04x:%02x, device %04x:%02x:%02x.%x not reachable in the instance\n",
-				pci_dev->domain, pci_dev->bus, pci_dev->domain,
-				pci_dev->bus, pci_dev->slot, pci_dev->func);
-			continue;
-		}
+	list_for_each_entry(lease, pci_devices, list) {
+		struct pci_bus *bus = lease->pdev->bus;
 
 		for (i = 0; i < nr; i++)
 			if (buses[i] == bus)

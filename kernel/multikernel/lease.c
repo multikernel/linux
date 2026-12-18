@@ -38,15 +38,6 @@
 
 #define MK_LEASE_DRIVER	"mk_pciback"
 
-struct mk_lease {
-	struct pci_dev *pdev;
-	struct kref ref;
-	struct mutex lock;		/* grant and end, and what hangs off a lease */
-	struct mk_instance *holder;	/* NULL outside a lease */
-	bool gone;			/* the function was unbound: no more leases */
-	struct fwnode_handle *name;	/* the label this kernel gave it, if any */
-};
-
 static struct pci_driver mk_lease_driver;
 
 /*
@@ -63,7 +54,7 @@ static bool mk_lease_bound(struct pci_dev *pdev)
 	return drv && to_pci_driver(drv) == &mk_lease_driver;
 }
 
-static struct mk_lease *mk_lease_get(struct pci_dev *pdev)
+struct mk_lease *mk_lease_get(struct pci_dev *pdev)
 {
 	struct mk_lease *lease = NULL;
 
@@ -83,9 +74,27 @@ static void mk_lease_release(struct kref *ref)
 	kfree(lease);
 }
 
-static void mk_lease_put(struct mk_lease *lease)
+void mk_lease_put(struct mk_lease *lease)
 {
 	kref_put(&lease->ref, mk_lease_release);
+}
+
+/**
+ * mk_lease_leave - Take a function off its holder's list
+ * @lease: The function's lease, on a list or not
+ *
+ * Under mk_resources_lock. Drops the list's reference, which is not the
+ * caller's.
+ */
+void mk_lease_leave(struct mk_lease *lease)
+{
+	lockdep_assert_held(&mk_resources_lock);
+
+	if (!lease->owner)
+		return;
+	list_del_init(&lease->list);
+	lease->owner = NULL;
+	mk_lease_put(lease);
 }
 
 /* Whether this kernel let go of the function, lent or not */
@@ -111,6 +120,7 @@ static int mk_lease_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	lease->pdev = pdev;
 	kref_init(&lease->ref);
 	mutex_init(&lease->lock);
+	INIT_LIST_HEAD(&lease->list);
 
 	/*
 	 * One owner for every function, as an IOMMU group has one. No
@@ -159,6 +169,9 @@ static void mk_lease_remove(struct pci_dev *pdev)
 		device_remove_software_node(&pdev->dev);
 		fwnode_remove_software_node(lease->name);
 	}
+	/* No holder has a function this kernel no longer holds */
+	scoped_guard(mutex, &mk_resources_lock)
+		mk_lease_leave(lease);
 	mk_iommu_unclaim(pdev);
 	mk_lease_put(lease);
 }
@@ -276,6 +289,9 @@ int mk_lease_unbind(struct pci_dev *pdev)
 
 	scoped_guard(mutex, &lease->lock)
 		lent = lease->holder;
+	/* An instance that has it, running or not, gives it back first */
+	scoped_guard(mutex, &mk_resources_lock)
+		lent |= lease->owner && lease->owner != &mk_pool;
 	mk_lease_put(lease);
 	if (lent)
 		return -EBUSY;
@@ -415,7 +431,7 @@ int mk_lease_allow_msi(struct mk_lease *lease, phys_addr_t doorbell)
 static struct pci_dev **mk_instance_pdevs(struct mk_instance *instance,
 					  unsigned int *nr)
 {
-	struct mk_pci_device *mine;
+	struct mk_lease *mine;
 	struct pci_dev **pdevs;
 	unsigned int n = 0;
 
@@ -427,15 +443,8 @@ static struct pci_dev **mk_instance_pdevs(struct mk_instance *instance,
 		return NULL;
 
 	*nr = 0;
-	list_for_each_entry(mine, &instance->res.pci_devices, list) {
-		pdevs[*nr] = pci_get_domain_bus_and_slot(mine->domain, mine->bus,
-				PCI_DEVFN(mine->slot, mine->func));
-		if (!pdevs[*nr])
-			pr_warn("Instance %d: no PCI function %04x:%02x:%02x.%x here to lend\n",
-				instance->id, mine->domain, mine->bus,
-				mine->slot, mine->func);
-		(*nr)++;
-	}
+	list_for_each_entry(mine, &instance->res.pci_devices, list)
+		pdevs[(*nr)++] = pci_dev_get(mine->pdev);
 	return pdevs;
 }
 
@@ -457,10 +466,6 @@ int mk_instance_grant_devices(struct mk_instance *instance)
 		return -ENOMEM;
 
 	for (i = 0; i < nr && !ret; i++) {
-		if (!pdevs[i]) {
-			ret = -ENODEV;
-			break;
-		}
 		ret = mk_lease_grant(instance, pdevs[i]);
 		if (ret)
 			pci_err(pdevs[i], "not lent to instance %d: %d\n",

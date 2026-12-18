@@ -794,24 +794,14 @@ out:
 int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 			  const char *driver_override, u32 flags)
 {
-	int ret;
-
 	if (!mk_pci_held(&mk_pool, domain, bus, devfn)) {
 		pr_err("device %04x:%02x:%02x.%x is not free in the pool\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return -EBUSY;
 	}
 
-	ret = mk_do_device_add(domain, bus, devfn, driver_override, flags);
-	if (ret)
-		return ret;
-
-	ret = mk_pci_erase(&mk_pool, domain, bus, devfn);
-	if (ret)
-		pr_warn("device %04x:%02x:%02x.%x not dropped from pool: %d\n",
-			domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
-
-	return 0;
+	/* Released, it leaves the pool by itself */
+	return mk_do_device_add(domain, bus, devfn, driver_override, flags);
 }
 
 /*

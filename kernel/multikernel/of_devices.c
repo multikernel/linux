@@ -141,76 +141,46 @@ static int mk_of_pci_set_lent(struct device_node *np, bool lent)
 }
 
 /**
- * mk_of_pci_describe - Fill an instance's record of a device from its node
- * @np: The device's node
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function
- * @dev: The record to fill
- *
- * An instance keeps a record of what it was lent so its boot tree can
- * be written from it; the record is read off the node, never the other
- * way round.
- */
-static void mk_of_pci_describe(struct device_node *np, u16 domain, u8 bus,
-			       u8 devfn, struct mk_pci_device *dev)
-{
-	u32 id;
-
-	memset(dev, 0, sizeof(*dev));
-	INIT_LIST_HEAD(&dev->list);
-	dev->domain = domain;
-	dev->bus = bus;
-	dev->slot = PCI_SLOT(devfn);
-	dev->func = PCI_FUNC(devfn);
-	if (!of_property_read_u32(np, "vendor-id", &id))
-		dev->vendor = id;
-	if (!of_property_read_u32(np, "device-id", &id))
-		dev->device = id;
-}
-
-/**
- * mk_of_pci_lend - Mark a device of this kernel's tree as lent
+ * mk_of_pci_lend - Mark a device of this kernel's tree as lent, and hold it
  * @domain: PCI domain
  * @bus: PCI bus
  * @devfn: PCI device and function
  *
- * Returns: the record of the device for whoever is lent it, or an error
- * pointer: -ENOENT if the tree does not describe the device or it is
- * already lent, -EBUSY if a driver of this kernel has it, or another
- * negative error code
+ * Returns: the device's lease, with a reference for whoever is lent it,
+ * or an error pointer: -ENOENT if the tree does not describe the device
+ * or it is already lent, -EBUSY if a driver of this kernel has it, or
+ * another negative error code
  */
-struct mk_pci_device *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn)
+struct mk_lease *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn)
 {
 	struct device_node *np = mk_of_pci_node(domain, bus, devfn);
-	struct mk_pci_device *dev;
+	struct mk_lease *lease = ERR_PTR(-ENOENT);
+	struct pci_dev *pdev = NULL;
 	int ret;
 
-	if (!np || !of_device_is_available(np)) {
-		of_node_put(np);
-		return ERR_PTR(-ENOENT);
-	}
-	if (mk_of_pci_driven(np)) {
-		of_node_put(np);
-		return ERR_PTR(-EBUSY);
-	}
+	if (!np || !of_device_is_available(np))
+		goto out;
+	lease = ERR_PTR(-EBUSY);
+	if (mk_of_pci_driven(np))
+		goto out;
 
-	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
-	if (!dev) {
-		of_node_put(np);
-		return ERR_PTR(-ENOMEM);
-	}
+	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
+	ret = pdev ? mk_lease_bind(pdev) : -ENODEV;
+	lease = ret ? ERR_PTR(ret) : mk_lease_get(pdev);
+	if (!lease)
+		lease = ERR_PTR(-ENODEV);
+	if (IS_ERR(lease))
+		goto out;
 
 	ret = mk_of_pci_set_lent(np, true);
 	if (ret) {
-		kfree(dev);
-		of_node_put(np);
-		return ERR_PTR(ret);
+		mk_lease_put(lease);
+		lease = ERR_PTR(ret);
 	}
-
-	mk_of_pci_describe(np, domain, bus, devfn, dev);
+out:
+	pci_dev_put(pdev);
 	of_node_put(np);
-	return dev;
+	return lease;
 }
 
 /**

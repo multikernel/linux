@@ -202,23 +202,19 @@ struct mk_iommu_grant {
 static int mk_iommu_check_member(struct device *dev, void *data)
 {
 	const struct mk_iommu_grant *grant = data;
-	const struct mk_pci_device *mine;
-	struct pci_dev *pdev;
+	struct mk_lease *lease;
+	bool mine;
 
 	if (dev == &grant->pdev->dev || !dev_is_pci(dev))
 		return 0;
-	pdev = to_pci_dev(dev);
-	if (!mk_lease_held(pdev))
+	lease = mk_lease_get(to_pci_dev(dev));
+	if (!lease)
 		return 0;
 
-	guard(mutex)(&mk_resources_lock);
-	list_for_each_entry(mine, &grant->instance->res.pci_devices, list) {
-		if (mine->domain == pci_domain_nr(pdev->bus) &&
-		    mine->bus == pdev->bus->number &&
-		    PCI_DEVFN(mine->slot, mine->func) == pdev->devfn)
-			return 0;
-	}
-	return -EXDEV;
+	scoped_guard(mutex, &mk_resources_lock)
+		mine = lease->owner == &grant->instance->res;
+	mk_lease_put(lease);
+	return mine ? 0 : -EXDEV;
 }
 
 static struct iommu_domain *mk_iommu_domain_alloc(struct mk_instance *instance,

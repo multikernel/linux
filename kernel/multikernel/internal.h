@@ -118,14 +118,20 @@ struct mk_pci_request {
 	struct list_head list;
 };
 
-struct mk_pci_device {
-	u16 vendor;
-	u16 device;
-	u16 domain;
-	u8 bus;
-	u8 slot;
-	u8 func;
-	struct list_head list;
+/*
+ * A PCI function this kernel let go of and holds with mk_pciback, which
+ * an instance may be lent: the record of who has it, see lease.c.
+ */
+struct mk_lease {
+	struct pci_dev *pdev;
+	struct kref ref;
+	struct mutex lock;		/* grant and end, and what hangs off a lease */
+	struct mk_instance *holder;	/* NULL outside a lease */
+	bool gone;			/* the function was unbound: no more leases */
+	struct fwnode_handle *name;	/* the label this kernel gave it, if any */
+	/* Under mk_resources_lock; the list holds a reference */
+	struct mk_resources *owner;	/* the holder that has it, or NULL */
+	struct list_head list;		/* in @owner->pci_devices */
 };
 
 /* Named by ACPI hardware ID ("PNP0303"), by platform device name ("i8042"), or both */
@@ -341,7 +347,6 @@ int mk_cpus_move_one(struct mk_resources *from, struct mk_resources *to,
 		     mk_phys_cpu_t cpu_id);
 bool mk_pci_held(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
 int mk_pci_insert(struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
-int mk_pci_erase(struct mk_resources *res, u16 domain, u8 bus, u8 devfn);
 void mk_pci_requests_free(struct list_head *requests);
 int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 		const struct list_head *requested);
@@ -392,7 +397,7 @@ int mk_baseline_apply(const void *fdt);
 struct device_node *mk_of_pci_node(u16 domain, u8 bus, u8 devfn);
 bool mk_of_pci_node_free(struct device_node *np);
 bool mk_of_pci_free(u16 domain, u8 bus, u8 devfn);
-struct mk_pci_device *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn);
+struct mk_lease *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn);
 void mk_of_pci_take_back(u16 domain, u8 bus, u8 devfn);
 #else
 static inline bool mk_of_pci_node_free(struct device_node *np)
@@ -403,8 +408,7 @@ static inline bool mk_of_pci_free(u16 domain, u8 bus, u8 devfn)
 {
 	return false;
 }
-static inline struct mk_pci_device *mk_of_pci_lend(u16 domain, u8 bus,
-						   u8 devfn)
+static inline struct mk_lease *mk_of_pci_lend(u16 domain, u8 bus, u8 devfn)
 {
 	return ERR_PTR(-ENOENT);
 }
@@ -465,6 +469,9 @@ static inline int mk_dt_emit_pci_buses(void *fdt)
 /* lease.c */
 struct pci_dev;
 #ifdef CONFIG_PCI
+struct mk_lease *mk_lease_get(struct pci_dev *pdev);
+void mk_lease_put(struct mk_lease *lease);
+void mk_lease_leave(struct mk_lease *lease);
 bool mk_lease_held(struct pci_dev *pdev);
 bool mk_lease_driven(struct pci_dev *pdev);
 int mk_lease_bind(struct pci_dev *pdev);
@@ -484,6 +491,16 @@ void mk_instance_forbid_cpu_msi(struct mk_instance *instance, mk_phys_cpu_t cpu)
 /* pciback.c: config space of a leased function, served to its instance */
 int mk_pciback_lend(struct mk_instance *instance, struct pci_dev *pdev);
 #else
+static inline struct mk_lease *mk_lease_get(struct pci_dev *pdev)
+{
+	return NULL;
+}
+static inline void mk_lease_put(struct mk_lease *lease)
+{
+}
+static inline void mk_lease_leave(struct mk_lease *lease)
+{
+}
 static inline bool mk_lease_held(struct pci_dev *pdev)
 {
 	return false;

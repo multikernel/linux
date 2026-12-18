@@ -200,7 +200,7 @@ void mk_chunk_unmap(phys_addr_t start, size_t size);
 /**
  * struct mk_resources - what one holder has
  * @cpus: physical CPU IDs
- * @pci_devices: struct mk_pci_device
+ * @pci_devices: struct mk_lease
  * @platform_devices: struct mk_platform_device
  * @memory: struct mk_range
  *

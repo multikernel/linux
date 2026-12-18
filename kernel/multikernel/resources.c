@@ -45,11 +45,11 @@ void mk_resources_init(struct mk_resources *res)
 static void mk_resources_free_devices(struct mk_resources *res)
 {
 	struct mk_platform_device *plat_dev, *plat_tmp;
-	struct mk_pci_device *pci_dev, *pci_tmp;
+	struct mk_lease *lease, *tmp;
 
-	list_for_each_entry_safe(pci_dev, pci_tmp, &res->pci_devices, list) {
-		list_del(&pci_dev->list);
-		kfree(pci_dev);
+	scoped_guard(mutex, &mk_resources_lock) {
+		list_for_each_entry_safe(lease, tmp, &res->pci_devices, list)
+			mk_lease_leave(lease);
 	}
 	list_for_each_entry_safe(plat_dev, plat_tmp, &res->platform_devices,
 				 list) {
@@ -203,28 +203,37 @@ static bool mk_pci_in_tree(const struct mk_resources *res)
 	return res == &mk_pool && mk_parent();
 }
 
-static struct mk_pci_device *mk_pci_find(const struct list_head *devices,
-					 u16 domain, u8 bus, u8 devfn)
+static bool mk_pci_is(const struct mk_lease *lease, u16 domain, u8 bus,
+		      u8 devfn)
 {
-	struct mk_pci_device *dev;
+	const struct pci_dev *pdev = lease->pdev;
 
-	list_for_each_entry(dev, devices, list) {
-		if (dev->domain == domain && dev->bus == bus &&
-		    dev->slot == PCI_SLOT(devfn) && dev->func == PCI_FUNC(devfn))
-			return dev;
+	return pci_domain_nr(pdev->bus) == domain &&
+	       pdev->bus->number == bus && pdev->devfn == devfn;
+}
+
+static struct mk_lease *mk_pci_find(const struct list_head *devices,
+				    u16 domain, u8 bus, u8 devfn)
+{
+	struct mk_lease *lease;
+
+	list_for_each_entry(lease, devices, list) {
+		if (mk_pci_is(lease, domain, bus, devfn))
+			return lease;
 	}
 	return NULL;
 }
 
 /* A request names the function it means by its IDs as well */
-static struct mk_pci_device *mk_pci_find_req(const struct list_head *devices,
-					     const struct mk_pci_request *req)
+static struct mk_lease *mk_pci_find_req(const struct list_head *devices,
+					const struct mk_pci_request *req)
 {
-	struct mk_pci_device *dev;
+	struct mk_lease *lease;
 
-	dev = mk_pci_find(devices, req->domain, req->bus, req->devfn);
-	if (dev && dev->vendor == req->vendor && dev->device == req->device)
-		return dev;
+	lease = mk_pci_find(devices, req->domain, req->bus, req->devfn);
+	if (lease && lease->pdev->vendor == req->vendor &&
+	    lease->pdev->device == req->device)
+		return lease;
 	return NULL;
 }
 
@@ -235,6 +244,26 @@ void mk_pci_requests_free(struct list_head *requests)
 	list_for_each_entry_safe(req, tmp, requests, list) {
 		list_del(&req->list);
 		kfree(req);
+	}
+}
+
+/* @lease is on no list; this takes over the caller's reference */
+static void mk_pci_join(struct mk_resources *to, struct mk_lease *lease)
+{
+	lockdep_assert_held(&mk_resources_lock);
+
+	lease->owner = to;
+	list_add_tail(&lease->list, &to->pci_devices);
+}
+
+/* Each of @moving joins @to, which the leases on it are already off */
+static void mk_pci_join_all(struct mk_resources *to, struct list_head *moving)
+{
+	struct mk_lease *lease, *tmp;
+
+	list_for_each_entry_safe(lease, tmp, moving, list) {
+		list_del_init(&lease->list);
+		mk_pci_join(to, lease);
 	}
 }
 
@@ -255,63 +284,30 @@ bool mk_pci_held(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn)
  * @devfn: PCI device and function (combined)
  *
  * This kernel keeps no record of the functions it drives, so one of them
- * does not move to a holder: it appears there.
+ * does not move to a holder: it appears there, once mk_pciback holds it.
  *
- * Return: 0 on success, -EEXIST if @res has it already, -ENODEV if the
- * function does not exist, -ENOMEM on allocation failure.
+ * Return: 0 on success, -EEXIST if a holder has it already, -ENODEV if
+ * the function does not exist or is not held.
  */
 int mk_pci_insert(struct mk_resources *res, u16 domain, u8 bus, u8 devfn)
 {
-	struct mk_pci_device *dev;
+	struct mk_lease *lease;
 	struct pci_dev *pdev;
 
-	if (mk_pci_held(res, domain, bus, devfn))
-		return -EEXIST;
-
 	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
-	if (!pdev)
+	lease = pdev ? mk_lease_get(pdev) : NULL;
+	pci_dev_put(pdev);
+	if (!lease)
 		return -ENODEV;
 
-	dev = kzalloc_obj(*dev, GFP_KERNEL);
-	if (!dev) {
-		pci_dev_put(pdev);
-		return -ENOMEM;
+	scoped_guard(mutex, &mk_resources_lock) {
+		if (!lease->owner) {
+			mk_pci_join(res, lease);
+			return 0;
+		}
 	}
-
-	dev->domain = domain;
-	dev->bus = bus;
-	dev->slot = PCI_SLOT(devfn);
-	dev->func = PCI_FUNC(devfn);
-	dev->vendor = pdev->vendor;
-	dev->device = pdev->device;
-	pci_dev_put(pdev);
-
-	guard(mutex)(&mk_resources_lock);
-	list_add_tail(&dev->list, &res->pci_devices);
-	return 0;
-}
-
-/**
- * mk_pci_erase() - Drop the record of a PCI function this kernel took
- * @res: holder it leaves
- * @domain: PCI domain
- * @bus: PCI bus
- * @devfn: PCI device and function (combined)
- *
- * Return: 0 on success, -ENOENT if @res has no record of it.
- */
-int mk_pci_erase(struct mk_resources *res, u16 domain, u8 bus, u8 devfn)
-{
-	struct mk_pci_device *dev;
-
-	guard(mutex)(&mk_resources_lock);
-	dev = mk_pci_find(&res->pci_devices, domain, bus, devfn);
-	if (!dev)
-		return -ENOENT;
-
-	list_del(&dev->list);
-	kfree(dev);
-	return 0;
+	mk_lease_put(lease);
+	return -EEXIST;
 }
 
 static void mk_pci_not_held(const struct mk_resources *res, u16 domain, u8 bus,
@@ -326,7 +322,7 @@ static int mk_pci_move_from_tree(struct mk_resources *to,
 				 const struct list_head *requested)
 {
 	struct mk_pci_request *req;
-	struct mk_pci_device *dev;
+	struct mk_lease *lease;
 	bool free = true;
 
 	list_for_each_entry(req, requested, list) {
@@ -340,27 +336,53 @@ static int mk_pci_move_from_tree(struct mk_resources *to,
 		return -ENOENT;
 
 	list_for_each_entry(req, requested, list) {
-		dev = mk_of_pci_lend(req->domain, req->bus, req->devfn);
-		if (IS_ERR(dev))
-			return PTR_ERR(dev);
+		lease = mk_of_pci_lend(req->domain, req->bus, req->devfn);
+		if (IS_ERR(lease))
+			return PTR_ERR(lease);
 
 		guard(mutex)(&mk_resources_lock);
-		list_add_tail(&dev->list, &to->pci_devices);
+		mk_pci_join(to, lease);
 	}
 	return 0;
 }
 
 /* Back into the tree, which needs no record of its own */
-static void mk_pci_move_to_tree(struct list_head *devices)
+static void mk_pci_move_to_tree(struct list_head *moving)
 {
-	struct mk_pci_device *dev, *tmp;
+	struct mk_lease *lease, *tmp;
 
-	list_for_each_entry_safe(dev, tmp, devices, list) {
-		mk_of_pci_take_back(dev->domain, dev->bus,
-				    PCI_DEVFN(dev->slot, dev->func));
-		list_del(&dev->list);
-		kfree(dev);
+	list_for_each_entry_safe(lease, tmp, moving, list) {
+		struct pci_dev *pdev = lease->pdev;
+
+		mk_of_pci_take_back(pci_domain_nr(pdev->bus), pdev->bus->number,
+				    pdev->devfn);
+		list_del_init(&lease->list);
+		mk_lease_put(lease);
 	}
+}
+
+/*
+ * The leases on @moving left their holder; take them to @to, or to the
+ * tree. The tree drops their records, and does so without the lock.
+ */
+static void mk_pci_arrive(struct mk_resources *to, struct list_head *moving)
+{
+	scoped_guard(mutex, &mk_resources_lock) {
+		if (!mk_pci_in_tree(to)) {
+			mk_pci_join_all(to, moving);
+			return;
+		}
+	}
+	mk_pci_move_to_tree(moving);
+}
+
+/* Off @from onto @moving, still counted, with no holder for now */
+static void mk_pci_depart(struct mk_lease *lease, struct list_head *moving)
+{
+	lockdep_assert_held(&mk_resources_lock);
+
+	lease->owner = NULL;
+	list_move_tail(&lease->list, moving);
 }
 
 /**
@@ -375,8 +397,8 @@ static void mk_pci_move_to_tree(struct list_head *devices)
 int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 		const struct list_head *requested)
 {
+	struct mk_lease *lease, *tmp;
 	struct mk_pci_request *req;
-	struct mk_pci_device *dev;
 	LIST_HEAD(moving);
 	bool held = true;
 
@@ -385,7 +407,9 @@ int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 
 	scoped_guard(mutex, &mk_resources_lock) {
 		if (!requested) {
-			list_splice_tail_init(&from->pci_devices, &moving);
+			list_for_each_entry_safe(lease, tmp, &from->pci_devices,
+						 list)
+				mk_pci_depart(lease, &moving);
 		} else {
 			list_for_each_entry(req, requested, list) {
 				if (mk_pci_find_req(&from->pci_devices, req))
@@ -398,18 +422,14 @@ int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 				return -ENOENT;
 
 			list_for_each_entry(req, requested, list) {
-				dev = mk_pci_find_req(&from->pci_devices, req);
-				if (dev)
-					list_move_tail(&dev->list, &moving);
+				lease = mk_pci_find_req(&from->pci_devices, req);
+				if (lease)
+					mk_pci_depart(lease, &moving);
 			}
-		}
-		if (!mk_pci_in_tree(to)) {
-			list_splice_tail(&moving, &to->pci_devices);
-			return 0;
 		}
 	}
 
-	mk_pci_move_to_tree(&moving);
+	mk_pci_arrive(to, &moving);
 	return 0;
 }
 
@@ -427,35 +447,31 @@ int mk_pci_move(struct mk_resources *from, struct mk_resources *to,
 int mk_pci_move_one(struct mk_resources *from, struct mk_resources *to,
 		    u16 domain, u8 bus, u8 devfn)
 {
-	struct mk_pci_device *dev;
+	struct mk_lease *lease;
 	LIST_HEAD(moving);
 
 	if (mk_pci_in_tree(from)) {
-		dev = mk_of_pci_lend(domain, bus, devfn);
-		if (IS_ERR(dev)) {
+		lease = mk_of_pci_lend(domain, bus, devfn);
+		if (IS_ERR(lease)) {
 			mk_pci_not_held(from, domain, bus, devfn);
-			return PTR_ERR(dev);
+			return PTR_ERR(lease);
 		}
 
 		guard(mutex)(&mk_resources_lock);
-		list_add_tail(&dev->list, &to->pci_devices);
+		mk_pci_join(to, lease);
 		return 0;
 	}
 
 	scoped_guard(mutex, &mk_resources_lock) {
-		dev = mk_pci_find(&from->pci_devices, domain, bus, devfn);
-		if (!dev) {
+		lease = mk_pci_find(&from->pci_devices, domain, bus, devfn);
+		if (!lease) {
 			mk_pci_not_held(from, domain, bus, devfn);
 			return -ENOENT;
 		}
-		if (!mk_pci_in_tree(to)) {
-			list_move_tail(&dev->list, &to->pci_devices);
-			return 0;
-		}
-		list_move_tail(&dev->list, &moving);
+		mk_pci_depart(lease, &moving);
 	}
 
-	mk_pci_move_to_tree(&moving);
+	mk_pci_arrive(to, &moving);
 	return 0;
 }
 
