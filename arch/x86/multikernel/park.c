@@ -131,8 +131,8 @@ static int mk_park_build_pgtable(struct mk_park_table *t)
 
 /*
  * Make a table, which is mapped, the one this kernel parks and finds CPUs
- * in. The code page is entered at its physical address, through init_mm:
- * the mapping stays, so it must not be writable.
+ * in. A CPU enters and leaves the code page at its physical address,
+ * through init_mm: the mapping stays, so it must not be writable.
  */
 static int mk_park_table_adopt(struct mk_park_table *t)
 {
@@ -141,8 +141,7 @@ static int mk_park_table_adopt(struct mk_park_table *t)
 
 	ret = set_memory_ro(code_va, 1) ?:
 	      mk_map_2m(init_mm.pgd, NULL, t->code_phys, t->code_phys,
-			__PAGE_KERNEL_LARGE_EXEC & ~_PAGE_RW) ?:
-	      mk_wake_prepare(t->code_phys);
+			__PAGE_KERNEL_LARGE_EXEC & ~_PAGE_RW);
 	if (ret)
 		return ret;
 

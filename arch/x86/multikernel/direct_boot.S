@@ -4,9 +4,10 @@
  * to where it runs.
  *
  *   multikernel_relocate_kernel	boots a spawn kernel on its first CPU
- *   mk_secondary_trampoline	takes a CPU into a kernel that is running
  *   mk_cell_park			waits in a park table cell
  *
+ * and mk_secondary_entry, which a CPU leaving its cell to join this kernel
+ * jumps to where it is linked.
  */
 
 #include <linux/annotate.h>
@@ -123,51 +124,6 @@ SYM_CODE_START_NOALIGN(multikernel_relocate_kernel)
 SYM_CODE_END(multikernel_relocate_kernel)
 
 /*
- * mk_secondary_trampoline - Secondary CPU wakeup trampoline
- *
- * Entered from a park cell like multikernel_relocate_kernel, so the
- * switch to identity_cr3 and the jump to trampoline_phys are behind us.
- * What is left is the switch to the page table of the kernel we join,
- * which maps this code at its physical address too.
- *
- * Args: %rdi=identity_cr3, %rsi=entry, %rdx=unused, %rcx=stack,
- *       %r8=trampoline_phys, %r9=spawn_cr3
- */
-SYM_CODE_START_NOALIGN(mk_secondary_trampoline)
-	UNWIND_HINT_END_OF_STACK
-	ENDBR
-
-	movq	%r9, %cr3
-	movq	%cr3, %rax
-	movq	%rax, %cr3
-
-	/* The stack is mapped from here on */
-	movq	%rcx, %rsp
-	xorq	%rbp, %rbp
-
-	/*
-	 * The entry expects the segment bases INIT leaves, and a paranoid
-	 * entry (NMI) before cpu_init() trusts KERNEL_GS_BASE.
-	 */
-	xorl	%eax, %eax
-	xorl	%edx, %edx
-	movl	$MSR_GS_BASE, %ecx
-	wrmsr
-	movl	$MSR_KERNEL_GS_BASE, %ecx
-	wrmsr
-	movl	$MSR_FS_BASE, %ecx
-	wrmsr
-
-	/*
-	 * The entry is NOENDBR. That is fine, as the park cell disarmed
-	 * IBT, and the kernel we join arms it again for this CPU in
-	 * cpu_init().
-	 */
-	ANNOTATE_RETPOLINE_SAFE
-	jmp	*%rsi
-SYM_CODE_END(mk_secondary_trampoline)
-
-/*
  * mk_cell_park - Wait in this CPU's park table cell
  *
  * Copied once into the park table's code page, which no kernel ever
@@ -178,8 +134,8 @@ SYM_CODE_END(mk_secondary_trampoline)
  *
  * A command is claimed by swapping the cell word from (PARKED, cmd) to
  * (RUNNING, NONE), after its arguments are in registers. The CPU then
- * switches to the waker's identity page table, which maps this page
- * too, and jumps to the waker's trampoline.
+ * switches to the page table the waker named, which maps this page too,
+ * and jumps to where the waker said.
  *
  * Args: %rdi=park_cr3, %rsi=cell_phys, %rdx=mwait_usable
  */
@@ -315,10 +271,7 @@ SYM_CODE_START_NOALIGN(mk_cell_park)
 	jmp	.Lcell_claim
 
 .Lcell_secondary:
-	/*
-	 * mk_secondary_trampoline(identity_cr3, entry, unused, stack,
-	 *                         trampoline_phys, spawn_cr3)
-	 */
+	/* mk_secondary_entry(cr3, entry, unused, stack, mk_secondary_entry) */
 	movq	MK_CELL_arg + 0 * 8(%r12), %rdi
 	movq	MK_CELL_arg + 1 * 8(%r12), %rsi
 	movq	MK_CELL_arg + 2 * 8(%r12), %rdx
@@ -392,6 +345,44 @@ mk_cell_park_end:
 
 	.globl multikernel_relocate_kernel_end
 multikernel_relocate_kernel_end:
+
+/*
+ * mk_secondary_entry - Where a CPU from its park cell joins this kernel
+ *
+ * Reached from mk_cell_park on init_mm's page table, which maps the park
+ * code page at its physical address as well as this kernel.
+ *
+ * Args: %rsi=entry, %rcx=stack
+ */
+	.text
+SYM_CODE_START(mk_secondary_entry)
+	UNWIND_HINT_END_OF_STACK
+	ENDBR
+
+	/* The stack is mapped from here on */
+	movq	%rcx, %rsp
+	xorq	%rbp, %rbp
+
+	/*
+	 * The entry expects the segment bases INIT leaves, and a paranoid
+	 * entry (NMI) before cpu_init() trusts KERNEL_GS_BASE.
+	 */
+	xorl	%eax, %eax
+	xorl	%edx, %edx
+	movl	$MSR_GS_BASE, %ecx
+	wrmsr
+	movl	$MSR_KERNEL_GS_BASE, %ecx
+	wrmsr
+	movl	$MSR_FS_BASE, %ecx
+	wrmsr
+
+	/*
+	 * The entry is NOENDBR. That is fine, as the park cell disarmed
+	 * IBT, and this kernel arms it again for this CPU in cpu_init().
+	 */
+	ANNOTATE_RETPOLINE_SAFE
+	jmp	*%rsi
+SYM_CODE_END(mk_secondary_entry)
 
 	/* Where a spawn of this kernel enters; it also marks one that can be */
 	.section .note.multikernel, "a"

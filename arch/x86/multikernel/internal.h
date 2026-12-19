@@ -32,16 +32,13 @@ int mk_park_dispatch(u32 apic_id, u32 cmd, const u64 *args, unsigned int nargs);
 bool mk_park_parked(u32 apic_id);
 void mk_park_mark_faulty(u32 apic_id);
 
-/* spawn.c: the way out of a park cell into this kernel */
-int mk_wake_prepare(phys_addr_t code_phys);
-
 /* direct_boot.S: the park loop, copied into the park table's code page */
 extern char mk_cell_park_start[];
 extern char mk_cell_park_end[];
 
-/* direct_boot.S: the trampoline and its entry for a secondary CPU */
+/* direct_boot.S: the boot trampoline, and where a secondary CPU enters */
 extern char multikernel_relocate_kernel_start[];
 extern char multikernel_relocate_kernel_end[];
-extern char mk_secondary_trampoline[];
+extern char mk_secondary_entry[];
 
 #endif /* _ARCH_X86_MULTIKERNEL_INTERNAL_H */

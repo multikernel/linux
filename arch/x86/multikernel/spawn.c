@@ -351,72 +351,6 @@ out:
 }
 
 /*
- * The trampoline this kernel starts CPUs from their park cells through,
- * in a page of its own memory that no other kernel writes. The page an
- * instance's parent booted it through stays the parent's.
- *
- * A CPU leaving its cell switches to mk_wake_pgd, which maps the park
- * code page and the trampoline at their physical addresses.
- */
-static phys_addr_t mk_trampoline_phys;
-static pgd_t *mk_wake_pgd;
-
-/**
- * mk_wake_prepare - Build the way out of a park cell into this kernel
- * @code_phys: The park code page, which never moves
- *
- * Called once, when this kernel gets its park table. A kernel that has
- * none starts no CPU from a cell.
- *
- * Return: 0 on success, a negative errno otherwise.
- */
-int mk_wake_prepare(phys_addr_t code_phys)
-{
-	unsigned long page = __get_free_page(GFP_KERNEL);
-	pgd_t *pgd = (pgd_t *)get_zeroed_page(GFP_KERNEL);
-	phys_addr_t phys;
-	int ret = -ENOMEM;
-
-	if (!page || !pgd)
-		goto err_free;
-
-	memcpy((void *)page, multikernel_relocate_kernel_start,
-	       mk_trampoline_size());
-
-	ret = set_memory_ro(page, 1);
-	if (ret)
-		goto err_free;
-
-	phys = __pa(page);
-	ret = mk_map_2m(pgd, NULL, phys, phys, __PAGE_KERNEL_LARGE_EXEC) ?:
-	      mk_map_2m(pgd, NULL, code_phys, code_phys,
-			__PAGE_KERNEL_LARGE_EXEC);
-	if (ret)
-		return ret;
-
-	/*
-	 * The trampoline switches to init_mm's page table while still
-	 * running at its physical address, so map it there too, in init_mm
-	 * rather than the current CR3: a wake runs in the cpuhp kthread,
-	 * which may be borrowing a user mm (lazy TLB). The mapping stays,
-	 * so it must not be writable and executable at once.
-	 */
-	ret = mk_map_2m(init_mm.pgd, NULL, phys, phys,
-			__PAGE_KERNEL_LARGE_EXEC & ~_PAGE_RW);
-	if (ret)
-		return ret;
-
-	mk_wake_pgd = pgd;
-	mk_trampoline_phys = phys;
-	return 0;
-
-err_free:
-	free_page((unsigned long)pgd);
-	free_page(page);
-	return ret;
-}
-
-/*
  * Whether cpuhp starts @apicid from its park cell. A spawn has no other
  * way. The first kernel starts its CPUs by INIT, except one waiting in
  * its cell: that one leaves through the cell, which then reads RUNNING.
@@ -429,20 +363,13 @@ bool mk_starts_from_cell(u32 apicid)
 /* Start a CPU waiting in its park cell as a secondary of this kernel */
 int mk_start_from_cell(u32 apicid, unsigned int cpu)
 {
-	u64 args[6];
+	u64 args[5];
 
-	if (!mk_trampoline_phys) {
-		pr_err("No trampoline to start CPU %u with\n", cpu);
-		return -ENODEV;
-	}
-
-	args[0] = __pa(mk_wake_pgd);
+	args[0] = __sme_pa(init_mm.pgd);
 	args[1] = (unsigned long)secondary_startup_64;
 	args[2] = 0;
 	args[3] = (unsigned long)idle_task(cpu)->thread.sp;
-	args[4] = mk_trampoline_phys +
-		  (mk_secondary_trampoline - multikernel_relocate_kernel_start);
-	args[5] = __sme_pa(init_mm.pgd);
+	args[4] = (unsigned long)mk_secondary_entry;
 
 	return mk_park_dispatch(apicid, MK_PARK_CMD_SECONDARY, args,
 				ARRAY_SIZE(args));
