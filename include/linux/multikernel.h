@@ -571,7 +571,6 @@ void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev);
  * Called from code that is built without CONFIG_MULTIKERNEL too
  */
 #ifdef CONFIG_MULTIKERNEL
-bool multikernel_allow_emergency_restart(void);
 bool mk_crash_notes_wanted(void);
 
 struct mk_instance *mk_instance_find(int mk_id);
@@ -595,10 +594,6 @@ void mk_register_cpus_from_manifest(void);
 int mk_preserve_range(phys_addr_t base, u64 size);
 bool mk_range_preserved(phys_addr_t base, u64 size);
 #else
-static inline bool multikernel_allow_emergency_restart(void)
-{
-	return true;
-}
 static inline bool mk_crash_notes_wanted(void)
 {
 	return false;

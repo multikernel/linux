@@ -348,24 +348,6 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 	return 0;
 }
 
-bool multikernel_allow_emergency_restart(void)
-{
-	struct mk_instance *instance;
-	bool has_active_spawn = false;
-
-	mutex_lock(&mk_instance_mutex);
-	list_for_each_entry(instance, &mk_self->children, list) {
-		if (instance->state == MK_STATE_ACTIVE ||
-		    instance->state == MK_STATE_LOADED) {
-			has_active_spawn = true;
-			break;
-		}
-	}
-	mutex_unlock(&mk_instance_mutex);
-
-	return !has_active_spawn;
-}
-
 /**
  * CPU management functions for instances
  */
