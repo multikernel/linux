@@ -71,6 +71,14 @@ static irqreturn_t mk_vdpa_vq_call(void *data)
 	return IRQ_HANDLED;
 }
 
+static void mk_vdpa_warn(struct mk_vdpa *mdev)
+{
+	if (mdev->warned)
+		return;
+	mdev->warned = true;
+	pr_warn("mk_vdpa: %s: device stopped answering\n", dev_name(&mdev->vdpa->dev));
+}
+
 /*
  * When this returns the device has stopped and its process maps nothing
  * of the spawn's memory, whether the process answered or not.
@@ -79,9 +87,28 @@ static void mk_vdpa_halt(struct mk_vdpa *mdev)
 {
 	lockdep_assert_held(&mdev->lock);
 	mk_vdpa_mem_allow(mdev, NULL, 0);
-	vdpa_reset(mdev->vdpa, 0);
+	if (vdpa_reset(mdev->vdpa, 0))
+		mk_vdpa_warn(mdev);
 	mk_vdpa_mem_zap(mdev, 0, 0);
 	mdev->started = false;
+}
+
+/*
+ * A request failed while the spawn's driver uses the device. Asking the
+ * device to reset would be one more request to wait out within the
+ * driver's deadline, so the driver is told to reset it instead.
+ */
+static void mk_vdpa_fail(struct mk_vdpa *mdev)
+{
+	struct mk_virtio_entry *entry = mdev->hdev->entry;
+
+	lockdep_assert_held(&mdev->lock);
+	mk_vdpa_warn(mdev);
+	mk_vdpa_mem_allow(mdev, NULL, 0);
+	mk_vdpa_mem_zap(mdev, 0, 0);
+	mdev->started = false;
+	WRITE_ONCE(entry->status, READ_ONCE(entry->status) | VIRTIO_CONFIG_S_NEEDS_RESET);
+	mk_virtio_hdev_config_call(mdev->hdev);
 }
 
 static int mk_vdpa_start(struct mk_virtio_hdev *hdev)
@@ -128,7 +155,7 @@ static int mk_vdpa_start(struct mk_virtio_hdev *hdev)
 	mdev->started = true;
 	return 0;
 fail:
-	mk_vdpa_halt(mdev);
+	mk_vdpa_fail(mdev);
 	return ret;
 }
 
@@ -219,6 +246,8 @@ static struct vdpa_driver mk_vdpa_driver = {
 	},
 	.probe = mk_vdpa_probe,
 	.remove = mk_vdpa_remove,
+	/* Below the two seconds after which the spawn's driver stops waiting */
+	.max_request_ms = 1000,
 };
 
 module_vdpa_driver(mk_vdpa_driver);

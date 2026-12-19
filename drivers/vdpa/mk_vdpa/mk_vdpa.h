@@ -31,6 +31,7 @@ struct mk_vdpa {
 	struct mutex lock;
 	struct mk_virtio_hdev *hdev;	/* NULL once unbound */
 	bool started;
+	bool warned;
 	u64 device_features;
 	size_t config_len;
 	/* The config space as last read from the device */
