@@ -240,9 +240,24 @@ static void vduse_dev_broken(struct vduse_dev *dev)
 	wake_up(&dev->waitq);
 }
 
+/* A process's own msg_timeout, and no longer than its driver can wait */
+static long vduse_dev_msg_timeout(struct vduse_dev *dev)
+{
+	struct device_driver *drv = dev->vdev ? READ_ONCE(dev->vdev->vdpa.dev.driver) : NULL;
+	unsigned int max_ms = drv ? drv_to_vdpa(drv)->max_request_ms : 0;
+	long timeout = MAX_SCHEDULE_TIMEOUT;
+
+	if (dev->msg_timeout)
+		timeout = (long)dev->msg_timeout * HZ;
+	if (max_ms)
+		timeout = min_t(long, timeout, msecs_to_jiffies(max_ms));
+	return timeout;
+}
+
 static int vduse_dev_msg_sync(struct vduse_dev *dev,
 			      struct vduse_dev_msg *msg)
 {
+	long timeout = vduse_dev_msg_timeout(dev);
 	int ret;
 
 	if (unlikely(dev->broken))
@@ -258,9 +273,9 @@ static int vduse_dev_msg_sync(struct vduse_dev *dev,
 	vduse_enqueue_msg(&dev->send_list, msg);
 	wake_up(&dev->waitq);
 	spin_unlock(&dev->msg_lock);
-	if (dev->msg_timeout)
+	if (timeout != MAX_SCHEDULE_TIMEOUT)
 		ret = wait_event_killable_timeout(msg->waitq, msg->completed,
-						  (long)dev->msg_timeout * HZ);
+						  timeout);
 	else
 		ret = wait_event_killable(msg->waitq, msg->completed);
 
