@@ -52,6 +52,19 @@ static inline void mk_foreign_cpu_stop(void)
 #endif
 
 /*
+ * Take this CPU out of the ones SDEI can stop, before anything masks SDEI
+ * on it: a stop event signalled to a CPU with SDEI masked is never ended
+ * and leaves it deaf to the stop interrupt as well. See sdei.c.
+ */
+#if defined(CONFIG_MULTIKERNEL) && defined(CONFIG_ARM_SDE_INTERFACE)
+void mk_sdei_unreachable(void);
+#else
+static inline void mk_sdei_unreachable(void)
+{
+}
+#endif
+
+/*
  * Ask the host to route a device's MSI to one of this kernel's CPUs, and to
  * move it to another later, for the instance's MSI domain
  * (irq-gic-v3-its-mk.c). Mapping sleeps; moving works in any context and

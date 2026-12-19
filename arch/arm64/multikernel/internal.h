@@ -50,7 +50,6 @@ static inline int mk_dtb_add_platform_acpi(void *fdt)
 #ifdef CONFIG_ARM_SDE_INTERFACE
 int mk_dtb_add_sdei(void *fdt);
 int mk_sdei_stop_cpu(struct mk_instance *instance, u64 mpidr);
-void mk_sdei_unreachable(void);
 #else
 static inline int mk_dtb_add_sdei(void *fdt)
 {
@@ -60,10 +59,6 @@ static inline int mk_dtb_add_sdei(void *fdt)
 static inline int mk_sdei_stop_cpu(struct mk_instance *instance, u64 mpidr)
 {
 	return -ENODEV;
-}
-
-static inline void mk_sdei_unreachable(void)
-{
 }
 #endif
 
