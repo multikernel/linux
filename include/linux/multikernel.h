@@ -551,8 +551,11 @@ void mk_virtio_unclaim(const struct mk_virtio_backend *backend, void *priv);
  * buffers in place. Mapping and unmapping may sleep.
  */
 struct mk_virtio_map;
+struct range;
 struct vring;
 struct vringh_range;
+unsigned int mk_virtio_hdev_memory(struct mk_virtio_hdev *hdev,
+				   struct range *ranges, unsigned int max);
 struct mk_virtio_map *mk_virtio_hdev_map(struct mk_virtio_hdev *hdev);
 void mk_virtio_unmap(struct mk_virtio_map *map);
 bool mk_virtio_map_range(const struct mk_virtio_map *map, u64 addr,

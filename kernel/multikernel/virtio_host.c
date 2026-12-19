@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/range.h>
 #include <linux/slab.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_ring.h>
@@ -213,6 +214,37 @@ struct mk_virtio_map {
 	unsigned int nr;
 	struct vringh_range ranges[] __counted_by(nr);
 };
+
+/**
+ * mk_virtio_hdev_memory - The memory of a device's instance
+ * @hdev: The device
+ * @ranges: Filled with the instance's memory ranges
+ * @max: The size of @ranges
+ *
+ * For a backend whose device reaches the memory on its own.
+ *
+ * Return: the number of ranges filled in, at most @max
+ */
+unsigned int mk_virtio_hdev_memory(struct mk_virtio_hdev *hdev,
+				   struct range *ranges, unsigned int max)
+{
+	struct mk_range *region;
+	unsigned int nr = 0;
+
+	guard(mutex)(&mk_resources_lock);
+	list_for_each_entry(region, &hdev->instance->res.memory, list) {
+		if (nr == max) {
+			pr_warn_once("mk-virtio: more than %u memory ranges, the rest stay unreachable\n",
+				     max);
+			break;
+		}
+		ranges[nr].start = region->res.start;
+		ranges[nr].end = region->res.end;
+		nr++;
+	}
+	return nr;
+}
+EXPORT_SYMBOL_GPL(mk_virtio_hdev_memory);
 
 /**
  * mk_virtio_hdev_map - Map the memory of a device's instance
