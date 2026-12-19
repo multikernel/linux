@@ -233,6 +233,36 @@ static void mk_vdpa_kick(struct mk_virtio_hdev *hdev, unsigned int queue)
 	mdev->vdpa->config->kick_vq(mdev->vdpa, queue);
 }
 
+static void mk_vdpa_memory_added(struct mk_virtio_hdev *hdev, phys_addr_t start,
+				 size_t size)
+{
+	struct mk_vdpa *mdev = hdev->priv;
+
+	guard(mutex)(&mdev->lock);
+	if (!mdev->started)
+		return;
+	mk_vdpa_mem_allow_instance(mdev);
+	if (mk_vdpa_mem_set_map(mdev))
+		mk_vdpa_fail(mdev);
+}
+
+/* The process hears of the removal first, so that its I/O on it can end */
+static void mk_vdpa_memory_removing(struct mk_virtio_hdev *hdev, phys_addr_t start,
+				    size_t size)
+{
+	struct mk_vdpa *mdev = hdev->priv;
+	int ret;
+
+	guard(mutex)(&mdev->lock);
+	if (!mdev->started)
+		return;
+	mk_vdpa_mem_drop(mdev, start, size);
+	ret = mk_vdpa_mem_set_map(mdev);
+	mk_vdpa_mem_zap(mdev, start, size);
+	if (ret)
+		mk_vdpa_fail(mdev);
+}
+
 static void mk_vdpa_stop(struct mk_virtio_hdev *hdev)
 {
 	struct mk_vdpa *mdev = hdev->priv;
@@ -249,6 +279,8 @@ static const struct mk_virtio_backend mk_vdpa_backend = {
 	.stop = mk_vdpa_stop,
 	.kick = mk_vdpa_kick,
 	.config_written = mk_vdpa_config_written,
+	.memory_added = mk_vdpa_memory_added,
+	.memory_removing = mk_vdpa_memory_removing,
 };
 
 static int mk_vdpa_probe(struct vdpa_device *vdpa)

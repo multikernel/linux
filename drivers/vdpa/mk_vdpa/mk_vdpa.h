@@ -55,6 +55,7 @@ int mk_vdpa_mem_create(struct mk_vdpa *mdev);
 void mk_vdpa_mem_allow(struct mk_vdpa *mdev, const struct range *ranges,
 		       unsigned int nr);
 void mk_vdpa_mem_allow_instance(struct mk_vdpa *mdev);
+void mk_vdpa_mem_drop(struct mk_vdpa *mdev, phys_addr_t start, u64 size);
 void mk_vdpa_mem_zap(struct mk_vdpa *mdev, phys_addr_t start, u64 size);
 int mk_vdpa_mem_set_map(struct mk_vdpa *mdev);
 

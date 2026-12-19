@@ -110,6 +110,29 @@ void mk_vdpa_mem_allow_instance(struct mk_vdpa *mdev)
 						MK_VDPA_MAX_RANGES);
 }
 
+void mk_vdpa_mem_drop(struct mk_vdpa *mdev, phys_addr_t start, u64 size)
+{
+	struct range cut = { .start = start, .end = start + size - 1 };
+	struct range kept[MK_VDPA_MAX_RANGES];
+	unsigned int i, nr = 0;
+
+	guard(mutex)(&mdev->mem_lock);
+	for (i = 0; i < mdev->nr_ranges; i++) {
+		const struct range *r = &mdev->ranges[i];
+
+		if (!range_overlaps(r, &cut)) {
+			kept[nr++] = *r;
+			continue;
+		}
+		if (r->start < cut.start && nr < MK_VDPA_MAX_RANGES)
+			kept[nr++] = (struct range){ r->start, cut.start - 1 };
+		if (r->end > cut.end && nr < MK_VDPA_MAX_RANGES)
+			kept[nr++] = (struct range){ cut.end + 1, r->end };
+	}
+	memcpy(mdev->ranges, kept, nr * sizeof(*kept));
+	mdev->nr_ranges = nr;
+}
+
 /* Of what is no longer allowed; @size 0 is everything */
 void mk_vdpa_mem_zap(struct mk_vdpa *mdev, phys_addr_t start, u64 size)
 {
