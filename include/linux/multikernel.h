@@ -542,6 +542,9 @@ int mk_virtio_register_backend(struct mk_virtio_backend *backend);
 void mk_virtio_unregister_backend(struct mk_virtio_backend *backend);
 void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue);
 void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev);
+int mk_virtio_claim_by_name(const char *instance, const char *device,
+			    const struct mk_virtio_backend *backend, void *priv);
+void mk_virtio_unclaim(const struct mk_virtio_backend *backend, void *priv);
 
 /*
  * The instance's memory, mapped for a backend that reaches its rings and

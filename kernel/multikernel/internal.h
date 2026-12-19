@@ -591,7 +591,6 @@ void mk_virtio_devices_free(struct mk_instance *instance);
 /* virtio_host.c: the host-side device model */
 int mk_virtio_claim(struct mk_instance *instance, const char *name,
 		    const struct mk_virtio_backend *backend, void *priv);
-void mk_virtio_unclaim(const struct mk_virtio_backend *backend, void *priv);
 int mk_virtio_host_create(struct mk_instance *instance);
 void mk_virtio_host_destroy(struct mk_instance *instance);
 void mk_virtio_host_stop_all(struct mk_instance *instance);

@@ -445,6 +445,33 @@ int mk_virtio_claim(struct mk_instance *instance, const char *name,
 }
 
 /**
+ * mk_virtio_claim_by_name() - Bind a backend to a device of a named instance
+ * @instance: The instance's name
+ * @device: The device's name in the instance's overlay
+ * @backend: A backend outside the device id registry
+ * @priv: What the backend's callbacks find in the device's priv
+ *
+ * Returns: as mk_virtio_claim(), and -ENODEV if there is no such instance.
+ */
+int mk_virtio_claim_by_name(const char *instance, const char *device,
+			    const struct mk_virtio_backend *backend, void *priv)
+{
+	struct mk_instance *found;
+	int ret;
+
+	scoped_guard(mutex, &mk_instance_mutex) {
+		found = mk_instance_find_by_name(instance);
+		if (!found)
+			return -ENODEV;
+		mk_instance_get(found);
+	}
+	ret = mk_virtio_claim(found, device, backend, priv);
+	mk_instance_put(found);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mk_virtio_claim_by_name);
+
+/**
  * mk_virtio_unclaim() - Undo mk_virtio_claim()
  * @backend: The backend that claimed
  * @priv: The priv it claimed with
@@ -470,6 +497,7 @@ void mk_virtio_unclaim(const struct mk_virtio_backend *backend, void *priv)
 		}
 	}
 }
+EXPORT_SYMBOL_GPL(mk_virtio_unclaim);
 
 int mk_virtio_host_create(struct mk_instance *instance)
 {
