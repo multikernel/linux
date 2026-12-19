@@ -35,6 +35,7 @@ config VDPA_SIM_BLOCK
 config MK_VDPA
 	tristate "vDPA driver for multikernel spawn virtio devices"
 	depends on MULTIKERNEL
+	select VHOST_IOTLB
 	help
 	  Serves virtio devices of multikernel spawns with remote-only vDPA
 	  devices, such as VDUSE devices a process created for a spawn.

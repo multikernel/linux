@@ -7,6 +7,7 @@
  * The vDPA device named <instance>.<device> serves that device of the
  * instance once bound here.
  */
+#include <linux/file.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -19,7 +20,7 @@ static void mk_vdpa_release(struct kref *ref)
 	kfree(container_of(ref, struct mk_vdpa, ref));
 }
 
-static void mk_vdpa_put(struct mk_vdpa *mdev)
+void mk_vdpa_put(struct mk_vdpa *mdev)
 {
 	kref_put(&mdev->ref, mk_vdpa_release);
 }
@@ -56,12 +57,95 @@ static void mk_vdpa_unbind(struct mk_virtio_hdev *hdev)
 	struct mk_vdpa *mdev = hdev->priv;
 
 	guard(mutex)(&mdev->lock);
-	mdev->hdev = NULL;
+	WRITE_ONCE(mdev->hdev, NULL);
+}
+
+/* Under the device's irq lock with bottom halves off: no sleeping */
+static irqreturn_t mk_vdpa_vq_call(void *data)
+{
+	struct mk_vdpa_vq *vq = data;
+	struct mk_virtio_hdev *hdev = READ_ONCE(vq->mdev->hdev);
+
+	if (hdev)
+		mk_virtio_hdev_call(hdev, vq->index);
+	return IRQ_HANDLED;
+}
+
+/*
+ * When this returns the device has stopped and its process maps nothing
+ * of the spawn's memory, whether the process answered or not.
+ */
+static void mk_vdpa_halt(struct mk_vdpa *mdev)
+{
+	lockdep_assert_held(&mdev->lock);
+	mk_vdpa_mem_allow(mdev, NULL, 0);
+	vdpa_reset(mdev->vdpa, 0);
+	mk_vdpa_mem_zap(mdev, 0, 0);
+	mdev->started = false;
 }
 
 static int mk_vdpa_start(struct mk_virtio_hdev *hdev)
 {
-	return -EOPNOTSUPP;
+	struct mk_vdpa *mdev = hdev->priv;
+	struct vdpa_device *vdpa = mdev->vdpa;
+	const struct vdpa_config_ops *ops = vdpa->config;
+	struct mk_virtio_entry *entry = hdev->entry;
+	u8 status = READ_ONCE(entry->status);
+	unsigned int q;
+	int ret;
+
+	guard(mutex)(&mdev->lock);
+	ret = vdpa_set_features(vdpa, READ_ONCE(entry->driver_features) |
+				(mdev->device_features & BIT_ULL(VIRTIO_F_ACCESS_PLATFORM)));
+	if (ret)
+		goto fail;
+	mk_vdpa_mem_allow_instance(mdev);
+	ret = mk_vdpa_mem_set_map(mdev);
+	if (ret)
+		goto fail;
+	for (q = 0; q < hdev->num_queues; q++) {
+		struct mk_virtio_queue *vq = &entry->queues[q];
+		struct vdpa_callback cb = {
+			.callback = mk_vdpa_vq_call,
+			.private = &mdev->vqs[q],
+		};
+
+		if (!READ_ONCE(vq->enable))
+			continue;
+		ops->set_vq_num(vdpa, q, READ_ONCE(vq->num));
+		ret = ops->set_vq_address(vdpa, q, READ_ONCE(vq->desc),
+					  READ_ONCE(vq->avail), READ_ONCE(vq->used));
+		if (ret)
+			goto fail;
+		ops->set_vq_cb(vdpa, q, &cb);
+		ops->set_vq_ready(vdpa, q, true);
+	}
+	vdpa_set_status(vdpa, status);
+	if (ops->get_status(vdpa) != status) {
+		ret = -EIO;
+		goto fail;
+	}
+	mdev->started = true;
+	return 0;
+fail:
+	mk_vdpa_halt(mdev);
+	return ret;
+}
+
+/* Hardirq, under the RCU read side the device model takes around a kick */
+static void mk_vdpa_kick(struct mk_virtio_hdev *hdev, unsigned int queue)
+{
+	struct mk_vdpa *mdev = hdev->priv;
+
+	mdev->vdpa->config->kick_vq(mdev->vdpa, queue);
+}
+
+static void mk_vdpa_stop(struct mk_virtio_hdev *hdev)
+{
+	struct mk_vdpa *mdev = hdev->priv;
+
+	guard(mutex)(&mdev->lock);
+	mk_vdpa_halt(mdev);
 }
 
 static const struct mk_virtio_backend mk_vdpa_backend = {
@@ -69,6 +153,8 @@ static const struct mk_virtio_backend mk_vdpa_backend = {
 	.bind = mk_vdpa_bind,
 	.unbind = mk_vdpa_unbind,
 	.start = mk_vdpa_start,
+	.stop = mk_vdpa_stop,
+	.kick = mk_vdpa_kick,
 };
 
 static int mk_vdpa_probe(struct vdpa_device *vdpa)
@@ -77,6 +163,7 @@ static int mk_vdpa_probe(struct vdpa_device *vdpa)
 	const char *dot = strchr(name, '.');
 	struct mk_vdpa *mdev;
 	char *instance;
+	unsigned int q;
 	int ret;
 
 	/* Spawn memory has no struct page here, and only VDUSE never wants one */
@@ -95,12 +182,25 @@ static int mk_vdpa_probe(struct vdpa_device *vdpa)
 	mdev->vdpa = vdpa;
 	kref_init(&mdev->ref);
 	mutex_init(&mdev->lock);
+	mutex_init(&mdev->mem_lock);
+	for (q = 0; q < MK_VIRTIO_MAX_QUEUES; q++) {
+		mdev->vqs[q].mdev = mdev;
+		mdev->vqs[q].index = q;
+	}
 	vdpa_set_drvdata(vdpa, mdev);
 
+	ret = mk_vdpa_mem_create(mdev);
+	if (ret) {
+		kfree(instance);
+		mk_vdpa_put(mdev);
+		return ret;
+	}
 	ret = mk_virtio_claim_by_name(instance, dot + 1, &mk_vdpa_backend, mdev);
 	kfree(instance);
-	if (ret)
+	if (ret) {
+		fput(mdev->mem);
 		mk_vdpa_put(mdev);
+	}
 	return ret;
 }
 
@@ -109,6 +209,7 @@ static void mk_vdpa_remove(struct vdpa_device *vdpa)
 	struct mk_vdpa *mdev = vdpa_get_drvdata(vdpa);
 
 	mk_virtio_unclaim(&mk_vdpa_backend, mdev);
+	fput(mdev->mem);
 	mk_vdpa_put(mdev);
 }
 
@@ -119,6 +220,7 @@ static struct vdpa_driver mk_vdpa_driver = {
 	.probe = mk_vdpa_probe,
 	.remove = mk_vdpa_remove,
 };
+
 module_vdpa_driver(mk_vdpa_driver);
 
 MODULE_DESCRIPTION("vDPA bus driver for multikernel spawn virtio devices");
