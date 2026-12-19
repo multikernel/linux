@@ -599,17 +599,4 @@ void mk_virtio_memory_added(struct mk_instance *instance, phys_addr_t start,
 void mk_virtio_memory_removing(struct mk_instance *instance, phys_addr_t start,
 			       size_t size);
 
-/* virtio_user.c: virtio devices served by a process */
-#ifdef CONFIG_MULTIKERNEL_VIRTIO_USER
-void mk_virtio_user_memory_added(struct mk_instance *instance,
-				 phys_addr_t start, size_t size);
-void mk_virtio_user_memory_removing(struct mk_instance *instance,
-				    phys_addr_t start, size_t size);
-#else
-static inline void mk_virtio_user_memory_added(struct mk_instance *instance,
-					       phys_addr_t start, size_t size) { }
-static inline void mk_virtio_user_memory_removing(struct mk_instance *instance,
-						  phys_addr_t start, size_t size) { }
-#endif
-
 #endif /* _KERNEL_MULTIKERNEL_INTERNAL_H */
