@@ -47,9 +47,6 @@
 
 #include "internal.h"
 
-/* Set in spawn kernels, once the context this kernel booted from checked out */
-static bool mk_boot_context_valid __ro_after_init;
-
 /*
  * What an instance boots through: the context, the trampoline page and
  * the pages of the identity page table, in that order. It is pool memory,
@@ -336,8 +333,6 @@ void __init mk_init_boot_context(phys_addr_t ctx_phys)
 		goto out;
 	}
 
-	mk_boot_context_valid = true;
-
 	/* Values given on the command line stay authoritative */
 	if (!preset_lpj && ctx->boot_lps)
 		preset_lpj = DIV_ROUND_CLOSEST_ULL(ctx->boot_lps, HZ);
@@ -450,7 +445,8 @@ static void __noreturn mk_spawn_stop_this_cpu(void)
 
 static int __init mk_spawn_reboot_init(void)
 {
-	if (!mk_boot_context_valid)
+	/* This early, only a spawn has a park table: it inherited one */
+	if (!mk_park_table_phys())
 		return 0;
 
 	mk_native_ops = machine_ops;
