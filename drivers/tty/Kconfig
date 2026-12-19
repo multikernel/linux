@@ -431,8 +431,8 @@ config MKTTY
 	  Console and terminal of a multikernel spawn, carried to the host
 	  over multikernel messages.
 
-	  A spawn gets /dev/mktty0, which is also its console when booted
-	  with console=mktty0. The host gets /dev/mktty: open it, write the
+	  A spawn gets /dev/ttyMK0, which is also its console when booted
+	  with console=ttyMK0. The host gets /dev/mktty: open it, write the
 	  ID of a spawn instance, then read its output and write its input.
 
 endif # TTY

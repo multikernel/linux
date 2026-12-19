@@ -4,8 +4,8 @@
  *
  * Multikernel TTY driver
  *
- * A spawn has /dev/mktty0, which is also its console when booted with
- * console=mktty0. The host reaches the consoles of its spawns through
+ * A spawn has /dev/ttyMK0, which is also its console when booted with
+ * console=ttyMK0. The host reaches the consoles of its spawns through
  * /dev/mktty, in the style of a PTY master:
  *
  *   fd = open("/dev/mktty", O_RDWR);
@@ -393,7 +393,7 @@ static struct tty_driver *mktty_spawn_console_device(struct console *con,
 }
 
 static struct console mktty_spawn_console = {
-	.name	= "mktty",
+	.name	= "ttyMK",
 	.write	= mktty_spawn_console_write,
 	.device	= mktty_spawn_console_device,
 	.flags	= CON_PRINTBUFFER,
@@ -425,7 +425,8 @@ static int __init mktty_spawn_init(void)
 		return PTR_ERR(driver);
 
 	driver->driver_name = "mktty";
-	driver->name = "mktty";
+	/* udev has systemd track tty[a-zA-Z]* devices, which a getty needs */
+	driver->name = "ttyMK";
 	driver->type = TTY_DRIVER_TYPE_CONSOLE;
 	driver->init_termios = tty_std_termios;
 	driver->init_termios.c_cflag = B115200 | CS8 | CREAD | HUPCL | CLOCAL;
