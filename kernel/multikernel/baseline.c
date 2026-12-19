@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/libfdt.h>
+#include <linux/lockdep.h>
 #include <linux/slab.h>
 #include <linux/cpumask.h>
 #include <linux/mm.h>
@@ -446,6 +447,8 @@ int mk_baseline_apply(const void *fdt)
 	struct mk_baseline baseline;
 	int resources_node;
 	int ret;
+
+	lockdep_assert_held(&mk_overlay_mutex);
 
 	if (!mk_self) {
 		pr_err("mk_self not initialized\n");

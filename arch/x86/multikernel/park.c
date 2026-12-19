@@ -24,7 +24,6 @@
 #define pr_fmt(fmt) "mk_park: " fmt
 
 #include <linux/atomic.h>
-#include <linux/cleanup.h>
 #include <linux/cpufeature.h>
 #include <linux/cpumask.h>
 #include <linux/err.h>
@@ -34,7 +33,6 @@
 #include <linux/mem_encrypt.h>
 #include <linux/mm.h>
 #include <linux/multikernel.h>
-#include <linux/mutex.h>
 #include <linux/numa.h>
 #include <linux/overflow.h>
 #include <linux/printk.h>
@@ -145,7 +143,8 @@ static int mk_park_table_adopt(struct mk_park_table *t)
 	if (ret)
 		return ret;
 
-	mk_park = t;
+	/* Readers take the pointer without a lock, so publish a complete table */
+	smp_store_release(&mk_park, t);
 	return 0;
 }
 
@@ -192,17 +191,14 @@ err_return:
 /**
  * mk_arch_park_setup - Give this kernel a park table
  *
- * Called when a baseline is applied. The first one builds the table; a
- * kernel that inherited one from its parent keeps using that.
+ * Called when a baseline is applied, which the pool lock serializes. The
+ * first one builds the table; a kernel that inherited one from its parent
+ * keeps using that.
  *
  * Return: 0 if there is a table now, a negative errno otherwise.
  */
 int mk_arch_park_setup(void)
 {
-	static DEFINE_MUTEX(lock);
-
-	guard(mutex)(&lock);
-
 	return mk_park ? 0 : mk_park_table_create();
 }
 
