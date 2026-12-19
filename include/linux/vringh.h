@@ -232,7 +232,18 @@ int vringh_getdesc_kern(struct vringh *vrh,
 			u16 *head,
 			gfp_t gfp);
 
+int vringh_getdesc_kern_range(struct vringh *vrh,
+			      struct vringh_kiov *riov,
+			      struct vringh_kiov *wiov,
+			      u16 *head,
+			      bool (*getrange)(struct vringh *vrh, u64 addr,
+					       struct vringh_range *r),
+			      gfp_t gfp);
+
 int vringh_complete_kern(struct vringh *vrh, u16 head, u32 len);
+int vringh_complete_multi_kern(struct vringh *vrh,
+			       const struct vring_used_elem used[],
+			       unsigned int num_used);
 
 bool vringh_notify_enable_kern(struct vringh *vrh);
 void vringh_notify_disable_kern(struct vringh *vrh);

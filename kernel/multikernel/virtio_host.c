@@ -6,12 +6,15 @@
  * spawn's driver, and the backends that serve the devices.
  */
 #include <linux/interrupt.h>
+#include <linux/io.h>
 #include <linux/irqdomain.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/virtio_config.h>
+#include <linux/virtio_ring.h>
+#include <linux/vringh.h>
 #include <linux/multikernel.h>
 #include <uapi/linux/multikernel_virtio.h>
 #include "internal.h"
@@ -205,6 +208,142 @@ void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev)
 	mk_doorbell_ring(hdev->instance, hdev->line + MK_VIRTIO_LINE_CTRL);
 }
 EXPORT_SYMBOL_GPL(mk_virtio_hdev_config_call);
+
+struct mk_virtio_map {
+	unsigned int nr;
+	struct vringh_range ranges[] __counted_by(nr);
+};
+
+/**
+ * mk_virtio_hdev_map - Map the memory of a device's instance
+ * @hdev: The device
+ *
+ * Instance memory is hot-removed from this kernel and so is not in its
+ * direct map. Every address the driver hands over is looked up in the
+ * returned map before it is used: the driver is another kernel, and a
+ * bad address must break the ring, never this kernel.
+ *
+ * Return: the map, or an ERR_PTR()
+ */
+struct mk_virtio_map *mk_virtio_hdev_map(struct mk_virtio_hdev *hdev)
+{
+	struct mk_virtio_map *map;
+	struct mk_range *region;
+	unsigned int nr = 0, i;
+
+	scoped_guard(mutex, &mk_resources_lock) {
+		list_for_each_entry(region, &hdev->instance->res.memory, list)
+			nr++;
+		map = kzalloc_flex(*map, ranges, nr);
+		if (!map)
+			return ERR_PTR(-ENOMEM);
+		map->nr = nr;
+		i = 0;
+		list_for_each_entry(region, &hdev->instance->res.memory, list) {
+			map->ranges[i].start = region->res.start;
+			map->ranges[i].end_incl = region->res.end;
+			i++;
+		}
+	}
+
+	for (i = 0; i < map->nr; i++) {
+		struct vringh_range *r = &map->ranges[i];
+		void *va = memremap(r->start, r->end_incl - r->start + 1,
+				    MEMREMAP_WB);
+
+		if (!va) {
+			map->nr = i;
+			mk_virtio_unmap(map);
+			return ERR_PTR(-ENOMEM);
+		}
+		r->offset = (u64)(unsigned long)va - r->start;
+	}
+	return map;
+}
+EXPORT_SYMBOL_GPL(mk_virtio_hdev_map);
+
+void mk_virtio_unmap(struct mk_virtio_map *map)
+{
+	unsigned int i;
+
+	for (i = 0; i < map->nr; i++)
+		memunmap((void *)(unsigned long)(map->ranges[i].start +
+						 map->ranges[i].offset));
+	kfree(map);
+}
+EXPORT_SYMBOL_GPL(mk_virtio_unmap);
+
+/**
+ * mk_virtio_map_range - Find the range of the instance's memory at an address
+ * @map: The instance's memory
+ * @addr: A physical address the driver handed over
+ * @range: Filled with the range, and the offset that turns an address in
+ *	   it into a kernel address
+ *
+ * The getrange of a vringh, see vringh_getdesc_kern_range().
+ *
+ * Return: whether @addr is in the instance's memory
+ */
+bool mk_virtio_map_range(const struct mk_virtio_map *map, u64 addr,
+			 struct vringh_range *range)
+{
+	unsigned int i;
+
+	for (i = 0; i < map->nr; i++) {
+		if (addr >= map->ranges[i].start &&
+		    addr <= map->ranges[i].end_incl) {
+			*range = map->ranges[i];
+			return true;
+		}
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(mk_virtio_map_range);
+
+static void *mk_virtio_map_va(const struct mk_virtio_map *map, u64 addr,
+			      u64 len)
+{
+	struct vringh_range r;
+
+	if (addr + len - 1 < addr || !mk_virtio_map_range(map, addr, &r) ||
+	    addr + len - 1 > r.end_incl)
+		return NULL;
+	return (void *)(unsigned long)(addr + r.offset);
+}
+
+/**
+ * mk_virtio_hdev_vring - Find a queue's split ring in the instance's memory
+ * @hdev: The device
+ * @map: The instance's memory
+ * @queue: The queue
+ * @vr: Filled with the ring's size and kernel addresses
+ *
+ * Return: 0, -ENXIO if the driver has not set the queue up, or -EINVAL
+ * if the ring is not in the instance's memory
+ */
+int mk_virtio_hdev_vring(struct mk_virtio_hdev *hdev,
+			 const struct mk_virtio_map *map, unsigned int queue,
+			 struct vring *vr)
+{
+	struct mk_virtio_queue *q = &hdev->entry->queues[queue];
+	u32 num = READ_ONCE(q->num);
+
+	if (!READ_ONCE(q->enable) || !num || num > 32768 || !is_power_of_2(num))
+		return -ENXIO;
+
+	vr->num = num;
+	vr->desc = mk_virtio_map_va(map, READ_ONCE(q->desc),
+				    num * sizeof(struct vring_desc));
+	vr->avail = mk_virtio_map_va(map, READ_ONCE(q->avail),
+				     sizeof(struct vring_avail) +
+				     (num + 1) * sizeof(__virtio16));
+	vr->used = mk_virtio_map_va(map, READ_ONCE(q->used),
+				    sizeof(struct vring_used) +
+				    num * sizeof(struct vring_used_elem) +
+				    sizeof(__virtio16));
+	return vr->desc && vr->avail && vr->used ? 0 : -EINVAL;
+}
+EXPORT_SYMBOL_GPL(mk_virtio_hdev_vring);
 
 static const struct mk_virtio_backend *mk_virtio_find_backend(u32 device_id)
 {

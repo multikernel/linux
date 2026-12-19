@@ -544,6 +544,21 @@ void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue);
 void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev);
 
 /*
+ * The instance's memory, mapped for a backend that reaches its rings and
+ * buffers in place. Mapping and unmapping may sleep.
+ */
+struct mk_virtio_map;
+struct vring;
+struct vringh_range;
+struct mk_virtio_map *mk_virtio_hdev_map(struct mk_virtio_hdev *hdev);
+void mk_virtio_unmap(struct mk_virtio_map *map);
+bool mk_virtio_map_range(const struct mk_virtio_map *map, u64 addr,
+			 struct vringh_range *range);
+int mk_virtio_hdev_vring(struct mk_virtio_hdev *hdev,
+			 const struct mk_virtio_map *map, unsigned int queue,
+			 struct vring *vr);
+
+/*
  * Called from code that is built without CONFIG_MULTIKERNEL too
  */
 #ifdef CONFIG_MULTIKERNEL

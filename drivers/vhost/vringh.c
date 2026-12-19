@@ -922,6 +922,36 @@ int vringh_init_kern(struct vringh *vrh, u64 features,
 }
 EXPORT_SYMBOL(vringh_init_kern);
 
+static inline int
+__vringh_getdesc_kern(struct vringh *vrh, struct vringh_kiov *riov,
+		      struct vringh_kiov *wiov, u16 *head,
+		      bool (*rcheck)(struct vringh *vrh, u64 addr, size_t *len,
+				     struct vringh_range *range,
+				     bool (*getrange)(struct vringh *, u64,
+						      struct vringh_range *)),
+		      bool (*getrange)(struct vringh *, u64,
+				       struct vringh_range *),
+		      gfp_t gfp)
+{
+	int err;
+
+	err = __vringh_get_head(vrh, getu16_kern, &vrh->last_avail_idx);
+	if (err < 0)
+		return err;
+
+	/* Empty... */
+	if (err == vrh->vring.num)
+		return 0;
+
+	*head = err;
+	err = __vringh_iov(vrh, *head, riov, wiov, rcheck, getrange,
+			   gfp, copydesc_kern);
+	if (err)
+		return err;
+
+	return 1;
+}
+
 /**
  * vringh_getdesc_kern - get next available descriptor from kernelspace ring.
  * @vrh: the kernelspace vring.
@@ -948,25 +978,42 @@ int vringh_getdesc_kern(struct vringh *vrh,
 			u16 *head,
 			gfp_t gfp)
 {
-	int err;
-
-	err = __vringh_get_head(vrh, getu16_kern, &vrh->last_avail_idx);
-	if (err < 0)
-		return err;
-
-	/* Empty... */
-	if (err == vrh->vring.num)
-		return 0;
-
-	*head = err;
-	err = __vringh_iov(vrh, *head, riov, wiov, no_range_check, NULL,
-			   gfp, copydesc_kern);
-	if (err)
-		return err;
-
-	return 1;
+	return __vringh_getdesc_kern(vrh, riov, wiov, head, no_range_check,
+				     NULL, gfp);
 }
 EXPORT_SYMBOL(vringh_getdesc_kern);
+
+/**
+ * vringh_getdesc_kern_range - get next available descriptor from a
+ *			       kernelspace ring whose buffer addresses are
+ *			       not kernel addresses.
+ * @vrh: the kernelspace vring.
+ * @riov: where to put the readable descriptors (or NULL)
+ * @wiov: where to put the writable descriptors (or NULL)
+ * @head: head index we received, for passing to vringh_complete_kern().
+ * @getrange: function to call to check ranges.
+ * @gfp: flags for allocating larger riov/wiov.
+ *
+ * Like vringh_getdesc_kern(), but for a ring whose descriptors carry
+ * addresses of the other side, such as physical ones, in memory the
+ * kernel has mapped. @getrange returns the range an address is in, with
+ * the offset that turns it into a kernel address: indirect tables are
+ * read through it, and the iovs hold kernel addresses.
+ *
+ * Returns 0 if there was no descriptor, 1 if there was, or -errno.
+ */
+int vringh_getdesc_kern_range(struct vringh *vrh,
+			      struct vringh_kiov *riov,
+			      struct vringh_kiov *wiov,
+			      u16 *head,
+			      bool (*getrange)(struct vringh *vrh, u64 addr,
+					       struct vringh_range *r),
+			      gfp_t gfp)
+{
+	return __vringh_getdesc_kern(vrh, riov, wiov, head, range_check,
+				     getrange, gfp);
+}
+EXPORT_SYMBOL(vringh_getdesc_kern_range);
 
 /**
  * vringh_complete_kern - we've finished with descriptor, publish it.
@@ -987,6 +1034,24 @@ int vringh_complete_kern(struct vringh *vrh, u16 head, u32 len)
 	return __vringh_complete(vrh, &used, 1, putu16_kern, putused_kern);
 }
 EXPORT_SYMBOL(vringh_complete_kern);
+
+/**
+ * vringh_complete_multi_kern - we've finished with many descriptors.
+ * @vrh: the vring.
+ * @used: the head, length pairs.
+ * @num_used: the number of used elements.
+ *
+ * You should check vringh_need_notify_kern() after one or more calls
+ * to this function.
+ */
+int vringh_complete_multi_kern(struct vringh *vrh,
+			       const struct vring_used_elem used[],
+			       unsigned int num_used)
+{
+	return __vringh_complete(vrh, used, num_used,
+				 putu16_kern, putused_kern);
+}
+EXPORT_SYMBOL(vringh_complete_multi_kern);
 
 /**
  * vringh_notify_enable_kern - we want to know if something changes.

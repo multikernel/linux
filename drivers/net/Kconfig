@@ -442,6 +442,7 @@ config TUN_VNET_CROSS_LE
 config MK_VNET
 	tristate "Multikernel virtio-net backend"
 	depends on MULTIKERNEL
+	select VHOST_RING
 	depends on IPV6 || !IPV6
 	help
 	  Serves the virtio-net devices of multikernel spawns from this
