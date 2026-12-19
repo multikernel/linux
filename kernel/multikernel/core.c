@@ -16,7 +16,6 @@
 #include <linux/notifier.h>
 #include <linux/pci.h>
 #include <linux/reboot.h>
-#include <linux/suspend.h>
 #include <linux/vmalloc.h>
 #include "internal.h"
 
@@ -695,19 +694,6 @@ void __noreturn mk_halt_to_pool(void)
 	mk_arch_enter_pool_state(NULL);
 }
 
-/* As reboot(2) halts, so that this kernel's drivers shut their devices down */
-static void mk_shutdown_work_fn(struct work_struct *work)
-{
-	mutex_lock(&system_transition_mutex);
-	kernel_halt();
-}
-
-/*
- * The halt never returns, and a work item never runs twice at once, so a
- * repeated request stays queued behind the first and starts nothing.
- */
-static DECLARE_WORK(mk_shutdown_work, mk_shutdown_work_fn);
-
 /*
  * The kernel of a halted instance is going or gone: nothing more is said
  * to it, and it has no device left to drive. No wakeups are published
@@ -788,8 +774,14 @@ static void mk_system_msg_handler(struct mk_instance *from, u32 msg_type, u32 su
 			return;
 		}
 
+		/*
+		 * User space stops its services first, as for a power
+		 * button. Its power off parks the CPUs as any halt of a
+		 * spawn does, and if it cannot be started the kernel
+		 * powers off by itself.
+		 */
 		pr_info("Shutdown requested by the host\n");
-		schedule_work(&mk_shutdown_work);
+		orderly_poweroff(true);
 		break;
 	case MK_SYS_HALTED:
 		/*
