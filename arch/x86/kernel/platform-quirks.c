@@ -21,7 +21,6 @@
 #include <asm/apicdef.h>
 #include <linux/cpufeature.h>
 #include <asm/mpspec.h>
-#include <asm/numa.h>
 #include <asm/page.h>
 #include <linux/pgtable.h>
 #include <asm/pgtable.h>
@@ -289,7 +288,6 @@ void __init x86_early_init_platform_quirks(void)
 		 * screen_info and hands it to vgacon.
 		 */
 		memset(&boot_params.screen_info, 0, sizeof(boot_params.screen_info));
-		numa_set_off();
 		break;
 	}
 
