@@ -3,7 +3,7 @@
 # Makefile for multikernel support
 #
 
-obj-y += core.o cpuset.o chunk.o mem.o pool.o resources.o kernfs.o dts.o instance_dt.o manifest.o ipi.o messaging.o overlay.o hotplug.o baseline.o arch.o lsm.o virtio.o doorbell.o virtio_host.o
+obj-y += core.o cpuset.o chunk.o mem.o pool.o resources.o kernfs.o dts.o instance_dt.o manifest.o ipi.o messaging.o overlay.o hotplug.o baseline.o arch.o lsm.o doorbell.o virtio_host.o
 obj-$(CONFIG_MULTIKERNEL_FW_PARK) += boot_dtb.o
 obj-$(CONFIG_OF) += fault.o
 obj-$(CONFIG_PCI) += pci.o pciback.o lease.o
@@ -19,4 +19,3 @@ obj-$(CONFIG_DMABUF_HEAPS) += dma_heap.o
 CFLAGS_dts.o = -I $(srctree)/scripts/dtc/libfdt
 CFLAGS_overlay.o = -I $(srctree)/scripts/dtc/libfdt
 CFLAGS_baseline.o = -I $(srctree)/scripts/dtc/libfdt
-CFLAGS_virtio.o = -I $(srctree)/scripts/dtc/libfdt

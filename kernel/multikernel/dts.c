@@ -828,6 +828,37 @@ static int mk_dt_emit_bridges(const struct mk_resources *res, void *fdt)
 	return mk_dt_emit_host_bridges(&res->pci_devices, fdt);
 }
 
+static int mk_virtio_emit_nodes(struct mk_instance *instance, void *fdt)
+{
+	struct mk_virtio_table *table = instance->virtio_table;
+	phys_addr_t base;
+	int i, ret;
+
+	if (!table)
+		return 0;
+
+	base = virt_to_phys(table);
+	for (i = 0; i < table->num_devices; i++) {
+		u64 phys = base + MK_VIRTIO_ENTRY_OFFSET(i);
+		fdt64_t reg[2] = { cpu_to_fdt64(phys), cpu_to_fdt64(MK_VIRTIO_ENTRY_SIZE) };
+		char name[32];
+
+		snprintf(name, sizeof(name), "virtio@%llx", phys);
+		ret = fdt_begin_node(fdt, name);
+		if (!ret)
+			ret = fdt_property_string(fdt, "compatible", "multikernel,virtio");
+		if (!ret)
+			ret = fdt_property(fdt, "reg", reg, sizeof(reg));
+		if (!ret)
+			ret = fdt_property_u64(fdt, "multikernel,table", base);
+		if (!ret)
+			ret = fdt_end_node(fdt);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 /**
  * mk_dt_emit_tree() - Write one instance device tree into @fdt
  * @instance: Instance to describe

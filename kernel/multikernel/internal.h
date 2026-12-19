@@ -582,18 +582,12 @@ int mk_doorbell_block_alloc(struct mk_instance *child);
 void mk_doorbell_reset(struct mk_instance *child);
 void mk_doorbell_destroy(struct mk_instance *peer);
 
-/* virtio.c: the table, boot tree nodes */
+/* virtio_host.c: the table shared with a spawn and the host-side device model */
 int mk_virtio_table_alloc(struct mk_instance *instance);
 void mk_virtio_table_reset(struct mk_instance *instance);
-int mk_virtio_emit_nodes(struct mk_instance *instance, void *fdt);
 void mk_virtio_devices_free(struct mk_instance *instance);
-
-/* virtio_host.c: the host-side device model */
 int mk_virtio_claim(struct mk_instance *instance, const char *name,
 		    const struct mk_virtio_backend *backend, void *priv);
-int mk_virtio_host_create(struct mk_instance *instance);
-void mk_virtio_host_destroy(struct mk_instance *instance);
-void mk_virtio_host_stop_all(struct mk_instance *instance);
 void mk_virtio_memory_added(struct mk_instance *instance, phys_addr_t start,
 			    size_t size);
 void mk_virtio_memory_removing(struct mk_instance *instance, phys_addr_t start,
