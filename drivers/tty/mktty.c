@@ -19,6 +19,7 @@
 #include <linux/cleanup.h>
 #include <linux/console.h>
 #include <linux/init.h>
+#include <linux/irq_work.h>
 #include <linux/kfifo.h>
 #include <linux/miscdevice.h>
 #include <linux/multikernel.h>
@@ -43,14 +44,19 @@ struct mktty_host_conn {
 	struct list_head list;
 	int instance_id;		/* -1 until connected */
 	wait_queue_head_t wait;
+	struct irq_work wake;
 	/* Filled under mktty_host_conns_lock */
 	struct kfifo rx;
 	/* Serializes the readers of rx */
 	struct mutex read_lock;
 };
 
+/*
+ * Messages are handled in hard interrupt context even on PREEMPT_RT, so
+ * the handlers take raw locks only and leave the wakeups to irq_work.
+ */
 static LIST_HEAD(mktty_host_conns);
-static DEFINE_SPINLOCK(mktty_host_conns_lock);
+static DEFINE_RAW_SPINLOCK(mktty_host_conns_lock);
 
 static struct mktty_host_conn *mktty_find_conn(int instance_id)
 {
@@ -61,6 +67,13 @@ static struct mktty_host_conn *mktty_find_conn(int instance_id)
 			return conn;
 	}
 	return NULL;
+}
+
+static void mktty_host_wake(struct irq_work *work)
+{
+	struct mktty_host_conn *conn = container_of(work, struct mktty_host_conn, wake);
+
+	wake_up_interruptible(&conn->wait);
 }
 
 static int mktty_host_open(struct inode *inode, struct file *filp)
@@ -80,9 +93,10 @@ static int mktty_host_open(struct inode *inode, struct file *filp)
 
 	conn->instance_id = -1;
 	init_waitqueue_head(&conn->wait);
+	init_irq_work(&conn->wake, mktty_host_wake);
 	mutex_init(&conn->read_lock);
 
-	scoped_guard(spinlock_irqsave, &mktty_host_conns_lock)
+	scoped_guard(raw_spinlock_irqsave, &mktty_host_conns_lock)
 		list_add(&conn->list, &mktty_host_conns);
 
 	filp->private_data = conn;
@@ -93,8 +107,9 @@ static int mktty_host_release(struct inode *inode, struct file *filp)
 {
 	struct mktty_host_conn *conn = filp->private_data;
 
-	scoped_guard(spinlock_irqsave, &mktty_host_conns_lock)
+	scoped_guard(raw_spinlock_irqsave, &mktty_host_conns_lock)
 		list_del(&conn->list);
+	irq_work_sync(&conn->wake);
 
 	kfifo_free(&conn->rx);
 	kfree(conn);
@@ -150,7 +165,7 @@ static int mktty_host_connect(struct mktty_host_conn *conn,
 		return -ENODEV;
 	mk_instance_put(instance);
 
-	guard(spinlock_irqsave)(&mktty_host_conns_lock);
+	guard(raw_spinlock_irqsave)(&mktty_host_conns_lock);
 	conn->instance_id = id;
 	return 0;
 }
@@ -222,13 +237,13 @@ static void mktty_host_msg_handler(struct mk_instance *from, u32 msg_type,
 	if (subtype != MKTTY_MSG_OUTPUT)
 		return;
 
-	guard(spinlock_irqsave)(&mktty_host_conns_lock);
+	guard(raw_spinlock_irqsave)(&mktty_host_conns_lock);
 	conn = mktty_find_conn(from->id);
 	if (!conn)
 		return;
 
 	kfifo_in(&conn->rx, payload, len);
-	wake_up_interruptible(&conn->wait);
+	irq_work_queue(&conn->wake);
 }
 
 static int __init mktty_host_init(void)
@@ -315,23 +330,37 @@ static const struct tty_operations mktty_spawn_ops = {
 	.write_room	= mktty_spawn_write_room,
 };
 
+/* The handler fills it and the irq_work empties it, one of each at a time */
+static DEFINE_KFIFO(mktty_spawn_rx, u8, MKTTY_RX_BUF_SIZE);
+
+/* The tty core takes sleeping locks on PREEMPT_RT, the handler may not */
+static void mktty_spawn_rx_push(struct irq_work *work)
+{
+	struct tty_struct *tty = tty_port_tty_get(&mktty_spawn_port);
+	u8 buf[64];
+	unsigned int n;
+
+	/* Input nobody has the tty open for would pile up in the port */
+	while ((n = kfifo_out(&mktty_spawn_rx, buf, sizeof(buf))))
+		if (tty)
+			tty_insert_flip_string(&mktty_spawn_port, buf, n);
+	if (!tty)
+		return;
+	tty_flip_buffer_push(&mktty_spawn_port);
+	tty_kref_put(tty);
+}
+
+static DEFINE_IRQ_WORK(mktty_spawn_rx_work, mktty_spawn_rx_push);
+
 static void mktty_spawn_msg_handler(struct mk_instance *from, u32 msg_type,
 				    u32 subtype, u64 seq, void *payload,
 				    u32 len, void *ctx)
 {
-	struct tty_struct *tty;
-
 	if (subtype != MKTTY_MSG_INPUT)
 		return;
 
-	/* Input nobody has the tty open for would pile up in the port */
-	tty = tty_port_tty_get(&mktty_spawn_port);
-	if (!tty)
-		return;
-
-	tty_insert_flip_string(&mktty_spawn_port, payload, len);
-	tty_flip_buffer_push(&mktty_spawn_port);
-	tty_kref_put(tty);
+	kfifo_in(&mktty_spawn_rx, (u8 *)payload, len);
+	irq_work_queue(&mktty_spawn_rx_work);
 }
 
 static void mktty_spawn_console_write(struct console *con, const char *s,
