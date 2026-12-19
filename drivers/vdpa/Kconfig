@@ -32,6 +32,17 @@ config VDPA_SIM_BLOCK
 	  vDPA block device simulator which terminates IO request in a
 	  memory buffer.
 
+config MK_VDPA
+	tristate "vDPA driver for multikernel spawn virtio devices"
+	depends on MULTIKERNEL
+	help
+	  Serves virtio devices of multikernel spawns with remote-only vDPA
+	  devices, such as VDUSE devices a process created for a spawn.
+	  The vDPA device named <instance>.<device> serves that device of
+	  the instance once bound to this driver through driver_override.
+
+	  If unsure, say N.
+
 config VDPA_USER
 	tristate "VDUSE (vDPA Device in Userspace) support"
 	depends on EVENTFD && MMU
