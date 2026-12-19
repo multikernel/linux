@@ -392,15 +392,11 @@ static inline void mk_register_ram(phys_addr_t start, u64 size)
 
 /* pcifront.c: PCI buses of a spawn kernel */
 #if defined(CONFIG_PCI) && defined(CONFIG_OF)
-void mk_pcifront_host_fenced(void);
 int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn, u16 vendor,
 			     u16 device, const char *label,
 			     const struct mk_pci_bus_desc *desc);
 int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn);
 #else
-static inline void mk_pcifront_host_fenced(void)
-{
-}
 static inline int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn,
 					   u16 vendor, u16 device,
 					   const char *label,

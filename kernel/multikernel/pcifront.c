@@ -68,8 +68,6 @@ struct mk_pcifront_bus {
  */
 static LIST_HEAD(mk_pcifront_buses);
 
-static bool mk_pcifront_direct_access;
-
 /* Serializes the functions and buses this kernel is handed while running */
 static DEFINE_MUTEX(mk_pcifront_mutex);
 
@@ -138,34 +136,6 @@ static int mk_pcifront_direct(struct mk_pcifront_bus *fb, unsigned int devfn,
 	return PCIBIOS_SUCCESSFUL;
 }
 
-/**
- * mk_pcifront_host_fenced - The host can no longer touch config space
- *
- * Called once a fence has confirmed every CPU of the host parked. From
- * then on this kernel reaches the config space of its devices itself,
- * and may adopt the host's functions, also when it was armed with no
- * device and has no bus of its own yet.
- */
-void mk_pcifront_host_fenced(void)
-{
-	struct mk_pcifront_bus *fb;
-	bool any = false, direct = false;
-
-	if (READ_ONCE(mk_pcifront_direct_access))
-		return;
-	WRITE_ONCE(mk_pcifront_direct_access, true);
-
-	rcu_read_lock();
-	list_for_each_entry_rcu(fb, &mk_pcifront_buses, list) {
-		any = true;
-		direct |= !!fb->ecam;
-	}
-	rcu_read_unlock();
-	if (any)
-		pr_info("Host fenced: config space is reached %s\n",
-			direct ? "directly through ECAM" : "nowhere");
-}
-
 static int mk_pcifront_access(struct mk_pcifront_bus *fb, unsigned int devfn,
 			      int where, int size, u32 *val, u32 subtype)
 {
@@ -178,7 +148,7 @@ static int mk_pcifront_access(struct mk_pcifront_bus *fb, unsigned int devfn,
 		return PCIBIOS_DEVICE_NOT_FOUND;
 	}
 
-	if (READ_ONCE(mk_pcifront_direct_access))
+	if (mk_host_fenced())
 		return mk_pcifront_direct(fb, devfn, where, size, val, subtype);
 
 	ret = mk_pcifront_ask(fb, devfn, where, size, val, subtype, &result);
@@ -247,19 +217,18 @@ int mk_pcifront_config(unsigned int domain, unsigned int bus,
 
 /* Mapped now: nothing can be mapped under the PCI core's lock, where it is used */
 static void mk_pcifront_map_ecam(struct device_node *np,
-				 struct mk_pcifront_bus *fb)
+				 struct mk_pcifront_bus *fb,
+				 struct resource *ecam)
 {
-	struct resource ecam;
-
-	if (of_address_to_resource(np, 0, &ecam))
+	if (of_address_to_resource(np, 0, ecam))
 		return;
 
-	if (resource_size(&ecam) < SZ_1M) {
-		pr_warn("%pOF: ECAM window %pR is too small\n", np, &ecam);
+	if (resource_size(ecam) < SZ_1M) {
+		pr_warn("%pOF: ECAM window %pR is too small\n", np, ecam);
 		return;
 	}
 
-	fb->ecam = ioremap(ecam.start, SZ_1M);
+	fb->ecam = ioremap(ecam->start, SZ_1M);
 }
 
 static struct pci_ops mk_pcifront_ops = {
@@ -314,6 +283,7 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 	struct device_node *np = pdev->dev.of_node;
 	struct pci_host_bridge *bridge;
 	struct resource_entry *entry;
+	struct resource ecam = {};
 	struct mk_pcifront_bus *fb;
 	struct device_node *child;
 	struct resource *bus_res;
@@ -336,7 +306,7 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 	fb = pci_host_bridge_priv(bridge);
 	fb->domain = domain;
 	fb->busnr = range[0];
-	mk_pcifront_map_ecam(np, fb);
+	mk_pcifront_map_ecam(np, fb, &ecam);
 	for_each_child_of_node(np, child) {
 		devfn = of_pci_get_devfn(child);
 		if (devfn >= 0)
@@ -383,7 +353,13 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 	list_add_tail_rcu(&fb->list, &mk_pcifront_buses);
 	pci_bus_add_devices(bridge->bus);
 	pci_unlock_rescan_remove();
-	dev_info(&pdev->dev, "root bus %04x:%02x\n", domain, range[0]);
+	/* How config space is reached once the host is fenced */
+	if (fb->ecam)
+		dev_info(&pdev->dev, "root bus %04x:%02x, ECAM %pR\n", domain,
+			 range[0], &ecam);
+	else
+		dev_info(&pdev->dev, "root bus %04x:%02x, no ECAM\n", domain,
+			 range[0]);
 	return 0;
 
 err_node:
@@ -712,7 +688,7 @@ int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn)
 		pci_dev_put(pdev);
 		return 0;
 	}
-	if (!READ_ONCE(mk_pcifront_direct_access))
+	if (!mk_host_fenced())
 		return -EPERM;
 
 	ret = mk_pcifront_host_ids(domain, bus, devfn, &vendor, &device, label,

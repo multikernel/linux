@@ -905,7 +905,6 @@ static void mk_promote(struct mk_instance *host)
 	int old_id;
 
 	mk_fault_publish();
-	mk_pcifront_host_fenced();
 	mk_instance_set_state(host, MK_STATE_FENCED);
 	mk_arch_promote();
 	/* With an armed successor of its own, a panic here is its cue, not a reset */
