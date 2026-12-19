@@ -952,6 +952,40 @@ static bool mptcp_rtx_timer_pending(struct sock *sk)
 	return timer_pending(&sk->mptcp_retransmit_timer);
 }
 
+/* Keep the age of the oldest pending data across retransmissions and
+ * partial DATA_ACKs. When the data-level window is closed, include
+ * data waiting to be sent.
+ */
+static long mptcp_user_timeout_remaining(const struct sock *sk)
+{
+	const struct mptcp_sock *msk = mptcp_sk(sk);
+	struct mptcp_data_frag *dfrag;
+	u32 timeout = READ_ONCE(inet_csk(sk)->icsk_user_timeout);
+	u32 elapsed;
+
+	/* TCP fallback owns its own user-timeout timer and error reporting. */
+	if (!timeout || __mptcp_check_fallback(msk))
+		return MAX_SCHEDULE_TIMEOUT;
+	if (list_empty(&msk->rtx_queue)) {
+		if (!mptcp_data_fin_enabled(msk) ||
+		    msk->snd_nxt != msk->write_seq ||
+		    READ_ONCE(msk->snd_una) == READ_ONCE(msk->write_seq))
+			return MAX_SCHEDULE_TIMEOUT;
+		elapsed = jiffies_to_msecs(tcp_jiffies32 - msk->user_timeout_fin_stamp);
+		goto remaining;
+	}
+	dfrag = list_first_entry(&msk->rtx_queue, struct mptcp_data_frag, list);
+	/* An unsent queue on an open window can be local scheduling pressure. */
+	if (!dfrag->user_timeout_sent &&
+	    after64(READ_ONCE(msk->wnd_end), msk->snd_nxt))
+		return MAX_SCHEDULE_TIMEOUT;
+	elapsed = jiffies_to_msecs(tcp_jiffies32 - dfrag->user_timeout_stamp);
+remaining:
+	if (elapsed >= timeout)
+		return 0;
+	return msecs_to_jiffies(timeout - elapsed);
+}
+
 static void mptcp_reset_rtx_timer(struct sock *sk)
 {
 	unsigned long tout;
@@ -960,8 +994,15 @@ static void mptcp_reset_rtx_timer(struct sock *sk)
 	if (unlikely(inet_sk_state_load(sk) == TCP_CLOSE))
 		return;
 
-	tout = mptcp_sk(sk)->timer_ival;
+	tout = min_t(unsigned long, mptcp_sk(sk)->timer_ival,
+		     max_t(long, 1, mptcp_user_timeout_remaining(sk)));
 	sk_reset_timer(sk, &sk->mptcp_retransmit_timer, jiffies + tout);
+}
+
+void mptcp_user_timeout_rearm(struct sock *sk)
+{
+	if (mptcp_rtx_timer_pending(sk))
+		mptcp_reset_rtx_timer(sk);
 }
 
 bool mptcp_schedule_work(struct sock *sk)
@@ -1005,7 +1046,8 @@ static bool mptcp_frag_can_collapse_to(const struct mptcp_sock *msk,
 				       const struct page_frag *pfrag,
 				       const struct mptcp_data_frag *df)
 {
-	return df && pfrag->page == df->page &&
+	return !READ_ONCE(inet_csk((const struct sock *)msk)->icsk_user_timeout) &&
+	       df && pfrag->page == df->page &&
 		pfrag->size - pfrag->offset > 0 &&
 		pfrag->offset == (df->offset + df->data_len) &&
 		df->data_seq + df->data_len == msk->write_seq;
@@ -1146,6 +1188,8 @@ mptcp_carve_data_frag(const struct mptcp_sock *msk, struct page_frag *pfrag,
 	dfrag->overhead = offset - orig_offset + sizeof(struct mptcp_data_frag);
 	dfrag->offset = offset + sizeof(struct mptcp_data_frag);
 	dfrag->already_sent = 0;
+	dfrag->user_timeout_stamp = tcp_jiffies32;
+	dfrag->user_timeout_sent = false;
 	dfrag->page = pfrag->page;
 
 	return dfrag;
@@ -1540,6 +1584,10 @@ static void mptcp_update_post_push(struct mptcp_sock *msk,
 {
 	u64 snd_nxt_new = dfrag->data_seq;
 
+	if (sent && !dfrag->user_timeout_sent) {
+		dfrag->user_timeout_stamp = tcp_jiffies32;
+		dfrag->user_timeout_sent = true;
+	}
 	dfrag->already_sent += sent;
 
 	msk->snd_burst -= sent;
@@ -2519,13 +2567,14 @@ static void __mptcp_close_ssk(struct sock *sk, struct sock *ssk,
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	bool dispose_it, need_push = false;
-	int fwd_remaining;
+	int fwd_remaining, uto_error;
 
 	/* Do not pass RX data to the msk, even if the subflow socket is not
 	 * going to be freed (i.e. even for the first subflow on graceful
 	 * subflow close.
 	 */
 	lock_sock_nested(ssk, SINGLE_DEPTH_NESTING);
+	uto_error = READ_ONCE(ssk->sk_err);
 	subflow->closing = 1;
 
 	/* Borrow the fwd allocated page left-over; fwd memory for the subflow
@@ -2598,6 +2647,31 @@ out:
 	__mptcp_sync_sndbuf(sk);
 	if (need_push)
 		__mptcp_push_pending(sk, 0);
+
+	/* Preserve the TCP keepalive/user-timeout failure when the final usable
+	 * path closes. A single failed path must not abort a healthy connection.
+	 */
+	if (READ_ONCE(inet_csk(sk)->icsk_user_timeout) &&
+	    !__mptcp_check_fallback(msk) && uto_error == ETIMEDOUT &&
+	    inet_sk_state_load(sk) != TCP_CLOSE) {
+		struct mptcp_subflow_context *sf;
+		bool active = false;
+
+		mptcp_for_each_subflow(msk, sf)
+			if (inet_sk_state_load(mptcp_subflow_tcp_sock(sf)) != TCP_CLOSE) {
+				active = true;
+				break;
+			}
+		if (!active) {
+			mptcp_stop_rtx_timer(sk);
+			mptcp_set_state(sk, TCP_CLOSE);
+			WRITE_ONCE(sk->sk_err, ETIMEDOUT);
+			WRITE_ONCE(sk->sk_shutdown, SHUTDOWN_MASK);
+			mptcp_close_wake_up(sk);
+			sk_error_report(sk);
+			return;
+		}
+	}
 
 	/* Catch every 'all subflows closed' scenario, including peers silently
 	 * closing them, e.g. due to timeout.
@@ -2949,6 +3023,29 @@ static void mptcp_worker(struct work_struct *work)
 	if (unlikely((1 << state) & (TCPF_CLOSE | TCPF_LISTEN)))
 		goto unlock;
 
+	/* Check DATA_ACK progress, not individual-path loss. A surviving path
+	 * must continue to carry the connection even if another TCP times out.
+	 */
+	if (READ_ONCE(inet_csk(sk)->icsk_user_timeout) &&
+	    !__mptcp_check_fallback(msk)) {
+		mptcp_clean_una_wakeup(sk);
+		if (!mptcp_user_timeout_remaining(sk)) {
+			struct mptcp_subflow_context *subflow, *tmp;
+
+			mptcp_stop_rtx_timer(sk);
+			mptcp_do_fastclose(sk);
+			mptcp_for_each_subflow_safe(msk, subflow, tmp)
+				__mptcp_close_ssk(sk, subflow->tcp_sock, subflow, 0);
+			WRITE_ONCE(sk->sk_err, ETIMEDOUT);
+			WRITE_ONCE(sk->sk_shutdown, SHUTDOWN_MASK);
+			mptcp_close_wake_up(sk);
+			sk_error_report(sk);
+			if (sock_flag(sk, SOCK_DEAD))
+				__mptcp_destroy_sock(sk);
+			goto unlock;
+		}
+	}
+
 	mptcp_check_fastclose(msk);
 
 	mptcp_pm_worker(msk);
@@ -3187,6 +3284,7 @@ static void mptcp_check_send_data_fin(struct sock *sk)
 	    mptcp_send_head(sk))
 		return;
 
+	msk->user_timeout_fin_stamp = tcp_jiffies32;
 	WRITE_ONCE(msk->snd_nxt, msk->write_seq);
 
 	mptcp_for_each_subflow(msk, subflow) {
