@@ -1287,8 +1287,8 @@ static bool mk_journal_instance_gone(struct mk_journal_entry *e)
 	return gone;
 }
 
-static int mk_journal_revert_one(struct mk_overlay_tx *tx,
-				 struct mk_journal_entry *e)
+static int mk_journal_undo(struct mk_overlay_tx *tx,
+			   struct mk_journal_entry *e)
 {
 	if (e->kind >= MK_JOURNAL_INST_MEM_ADDED &&
 	    e->kind <= MK_JOURNAL_INST_DEV_REMOVED &&
@@ -1351,6 +1351,47 @@ static int mk_journal_revert_one(struct mk_overlay_tx *tx,
 	}
 
 	return -EINVAL;
+}
+
+/*
+ * Narrow, per-kind evidence that a recorded effect is no longer
+ * there: another transaction undid it, or its instance is gone.
+ * Anything else may be transient, so its entry stays for a retry.
+ */
+static bool mk_journal_effect_gone(enum mk_journal_kind kind, int ret)
+{
+	switch (kind) {
+	case MK_JOURNAL_POOL_MEM_ADDED:
+		return ret == -ENOENT;
+	case MK_JOURNAL_POOL_CPU_ADDED:
+	case MK_JOURNAL_POOL_DEV_ADDED:
+		return ret == -EBUSY;
+	case MK_JOURNAL_INST_MEM_ADDED:
+		return ret == -ENODEV || ret == -ENOENT;
+	case MK_JOURNAL_INST_CPU_ADDED:
+	case MK_JOURNAL_INST_DEV_ADDED:
+	case MK_JOURNAL_INST_MEM_REMOVED:
+	case MK_JOURNAL_INST_CPU_REMOVED:
+	case MK_JOURNAL_INST_DEV_REMOVED:
+		return ret == -ENODEV;
+	default:
+		return false;
+	}
+}
+
+static int mk_journal_revert_one(struct mk_overlay_tx *tx,
+				 struct mk_journal_entry *e)
+{
+	int ret;
+
+	ret = mk_journal_undo(tx, e);
+	if (ret && mk_journal_effect_gone(e->kind, ret)) {
+		pr_warn("Rollback tx%d: effect gone, treated as reverted: %d\n",
+			tx->id, ret);
+		ret = 0;
+	}
+
+	return ret;
 }
 
 /**
