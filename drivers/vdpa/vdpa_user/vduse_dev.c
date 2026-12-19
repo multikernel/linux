@@ -827,7 +827,31 @@ static void vduse_vdpa_get_config(struct vdpa_device *vdpa, unsigned int offset,
 static void vduse_vdpa_set_config(struct vdpa_device *vdpa, unsigned int offset,
 			const void *buf, unsigned int len)
 {
-	/* Now we only support read-only configuration space */
+	struct vduse_dev *dev = vdpa_to_vduse(vdpa);
+	struct vduse_dev_msg msg;
+	unsigned int chunk;
+
+	/* An older process would never hear of the write */
+	if (dev->api_version < VDUSE_API_VERSION_2 ||
+	    offset > dev->config_size || len > dev->config_size - offset)
+		return;
+
+	memcpy(dev->config + offset, buf, len);
+	while (len) {
+		memset(&msg, 0, sizeof(msg));
+		chunk = min_t(unsigned int, len, sizeof(msg.req.config_write.data));
+		msg.req.type = VDUSE_SET_CONFIG;
+		msg.req.config_write.offset = offset;
+		msg.req.config_write.length = chunk;
+		memcpy(msg.req.config_write.data, buf, chunk);
+		if (vduse_dev_msg_sync(dev, &msg)) {
+			dev->status |= VIRTIO_CONFIG_S_NEEDS_RESET;
+			return;
+		}
+		offset += chunk;
+		buf += chunk;
+		len -= chunk;
+	}
 }
 
 static int vduse_vdpa_reset(struct vdpa_device *vdpa)
@@ -1940,7 +1964,7 @@ static bool device_is_allowed(u32 device_id)
 	return false;
 }
 
-static bool features_is_valid(struct vduse_dev_config *config)
+static bool features_is_valid(struct vduse_dev_config *config, u64 api_version)
 {
 	if (!(config->features & BIT_ULL(VIRTIO_F_ACCESS_PLATFORM)))
 		return false;
@@ -1948,11 +1972,13 @@ static bool features_is_valid(struct vduse_dev_config *config)
 	if (config->flags & VDUSE_DEV_F_REMOTE)
 		return true;
 
-	/* Now we only support read-only configuration space */
-	if ((config->device_id == VIRTIO_ID_BLOCK) &&
+	/* Writes to the configuration space reach the process from version 2 */
+	if (api_version < VDUSE_API_VERSION_2 &&
+	    (config->device_id == VIRTIO_ID_BLOCK) &&
 			(config->features & BIT_ULL(VIRTIO_BLK_F_CONFIG_WCE)))
 		return false;
-	else if ((config->device_id == VIRTIO_ID_NET) &&
+
+	if ((config->device_id == VIRTIO_ID_NET) &&
 			(config->features & BIT_ULL(VIRTIO_NET_F_CTRL_VQ)))
 		return false;
 
@@ -2004,7 +2030,7 @@ static bool vduse_validate_config(struct vduse_dev_config *config,
 	    !device_is_allowed(config->device_id))
 		return false;
 
-	if (!features_is_valid(config))
+	if (!features_is_valid(config, api_version))
 		return false;
 
 	return true;

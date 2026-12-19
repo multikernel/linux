@@ -331,12 +331,15 @@ struct vduse_iotlb_entry_v2 {
  *                      specified IOVA range via VDUSE_IOTLB_GET_FD ioctl
  * @VDUSE_SET_VQ_GROUP_ASID: Notify userspace to update the address space of a
  *                           virtqueue group.
+ * @VDUSE_SET_CONFIG: the driver wrote the configuration space, which already
+ *                    holds what it wrote (if VDUSE_API_VERSION >= 2)
  */
 enum vduse_req_type {
 	VDUSE_GET_VQ_STATE,
 	VDUSE_SET_STATUS,
 	VDUSE_UPDATE_IOTLB,
 	VDUSE_SET_VQ_GROUP_ASID,
+	VDUSE_SET_CONFIG,
 };
 
 /**
@@ -385,6 +388,19 @@ struct vduse_iova_range_v2 {
 };
 
 /**
+ * struct vduse_config_write - a write of the driver to the configuration space
+ * @offset: where it starts
+ * @length: how many bytes, at most sizeof(data); a longer write comes as
+ *	    several requests
+ * @data: what was written
+ */
+struct vduse_config_write {
+	__u32 offset;
+	__u32 length;
+	__u8 data[120];
+};
+
+/**
  * struct vduse_dev_request - control request
  * @type: request type
  * @request_id: request id
@@ -411,6 +427,8 @@ struct vduse_dev_request {
 		 */
 		struct vduse_iova_range_v2 iova_v2;
 		struct vduse_vq_group_asid vq_group_asid;
+		/* Only if vduse api version >= 2 */
+		struct vduse_config_write config_write;
 		__u32 padding[32];
 	};
 };
