@@ -47,6 +47,7 @@
 #include <linux/multikernel.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
@@ -100,15 +101,15 @@ struct mk_pciback_work {
 	u64 seq;
 };
 
-static struct mk_pciback_dev *mk_pciback_find(int instance_id, u16 domain,
-					      u8 bus, u8 devfn)
+static struct mk_pciback_dev *mk_pciback_find(struct mk_instance *instance,
+					      u16 domain, u8 bus, u8 devfn)
 {
 	struct mk_pciback_dev *d;
 
 	lockdep_assert_held(&mk_pciback_lock);
 
 	list_for_each_entry(d, &mk_pciback_devs, list) {
-		if (d->instance->id == instance_id &&
+		if (d->instance == instance &&
 		    pci_domain_nr(d->pdev->bus) == domain &&
 		    d->pdev->bus->number == bus && d->pdev->devfn == devfn)
 			return d;
@@ -355,8 +356,7 @@ static void mk_pciback_work_fn(struct work_struct *work)
 	struct mk_pciback_dev *d;
 
 	scoped_guard(raw_spinlock_irqsave, &mk_pciback_lock) {
-		d = mk_pciback_find(w->from->id, ack->domain, ack->bus,
-				    ack->devfn);
+		d = mk_pciback_find(w->from, ack->domain, ack->bus, ack->devfn);
 		if (d)
 			refcount_inc(&d->ref);
 	}
@@ -375,12 +375,17 @@ static void mk_pciback_work_fn(struct work_struct *work)
 }
 
 static void mk_pciback_defer(struct mk_instance *from, u32 subtype, u64 seq,
-			     const struct mk_pci_cfg_payload *req)
+			     struct mk_pci_cfg_payload *req)
 {
-	struct mk_pciback_work *w = kzalloc(sizeof(*w), GFP_ATOMIC);
+	struct mk_pciback_work *w = kzalloc_obj(*w, GFP_ATOMIC);
 
-	if (!w)
+	/* Unanswered, the request would time out and silence @from for good */
+	if (!w) {
+		req->result = PCIBIOS_DEVICE_NOT_FOUND;
+		req->val = ~0U;
+		mk_reply(from, MK_MSG_PCI, subtype, seq, req, sizeof(*req));
 		return;
+	}
 	w->from = mk_instance_get(from);
 	w->req = *req;
 	w->subtype = subtype;
@@ -409,7 +414,7 @@ static void mk_pciback_msg_handler(struct mk_instance *from, u32 msg_type, u32 s
 
 	guard(raw_spinlock_irqsave)(&mk_pciback_lock);
 
-	d = mk_pciback_find(from->id, ack.domain, ack.bus, ack.devfn);
+	d = mk_pciback_find(from, ack.domain, ack.bus, ack.devfn);
 	if (!d) {
 		mk_pciback_defer(from, subtype, seq, &ack);
 		return;
@@ -523,18 +528,23 @@ static void mk_pciback_find_caps(struct mk_pciback_dev *d)
  *
  * Lent until the lease ends.
  *
- * Returns: 0 on success, or a negative error code
+ * Return: 0 on success, or a negative error code
  */
 int mk_pciback_lend(struct mk_instance *instance, struct pci_dev *pdev)
 {
 	struct mk_pciback_dev *d;
+	int ret;
 
-	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	d = kzalloc_obj(*d, GFP_KERNEL);
 	if (!d)
 		return -ENOMEM;
 
 	/* Config cycles to a function in D3cold come back as all ones */
-	pm_runtime_get_sync(&pdev->dev);
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret) {
+		kfree(d);
+		return ret;
+	}
 
 	refcount_set(&d->ref, 1);
 	d->pdev = pci_dev_get(pdev);

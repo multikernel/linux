@@ -220,7 +220,7 @@ static int mk_pcifront_write(struct pci_bus *bus, unsigned int devfn,
  * For architecture code that reaches config space by address, such as
  * the x86 raw accessors. Only the buses of this kernel's tree exist.
  *
- * Returns: a PCIBIOS_* code, or -ENODEV for a bus this kernel does not have
+ * Return: a PCIBIOS_* code, or -ENODEV for a bus this kernel does not have
  */
 int mk_pcifront_config(unsigned int domain, unsigned int bus,
 		       unsigned int devfn, int where, int size, u32 *val,
@@ -247,7 +247,7 @@ int mk_pcifront_config(unsigned int domain, unsigned int bus,
 
 /* Mapped now: nothing can be mapped under the PCI core's lock, where it is used */
 static void mk_pcifront_map_ecam(struct device_node *np,
-					struct mk_pcifront_bus *fb)
+				 struct mk_pcifront_bus *fb)
 {
 	struct resource ecam;
 
@@ -267,15 +267,15 @@ static struct pci_ops mk_pcifront_ops = {
 	.write = mk_pcifront_write,
 };
 
-static void mk_pcifront_add_windows(struct device_node *np,
-				    struct pci_host_bridge *bridge)
+static int mk_pcifront_add_windows(struct device_node *np,
+				   struct pci_host_bridge *bridge)
 {
 	struct of_pci_range_parser parser;
 	struct of_pci_range range;
 	struct resource *res;
 
 	if (of_pci_range_parser_init(&parser, np))
-		return;
+		return 0;
 
 	for_each_of_pci_range(&parser, &range) {
 		if (!(range.flags & (IORESOURCE_IO | IORESOURCE_MEM)))
@@ -283,7 +283,7 @@ static void mk_pcifront_add_windows(struct device_node *np,
 
 		res = kzalloc_obj(*res, GFP_KERNEL);
 		if (!res)
-			return;
+			return -ENOMEM;
 		if (of_pci_range_to_resource(&range, np, res)) {
 			kfree(res);
 			continue;
@@ -292,12 +292,9 @@ static void mk_pcifront_add_windows(struct device_node *np,
 		pci_add_resource_offset(&bridge->windows, res,
 					res->start - range.pci_addr);
 	}
+	return 0;
 }
 
-/*
- * Each bus node is a host bridge of its own, and its platform device is
- * the bridge's parent, from which the PCI core configures DMA.
- */
 /*
  * The PCI core takes a domain number set in a bridge for one it allocated
  * for emulation and frees it with the bridge. Ours is the host's number,
@@ -308,6 +305,10 @@ static void mk_pcifront_release_bridge(struct pci_host_bridge *bridge)
 	bridge->domain_nr = PCI_DOMAIN_NR_NOT_SET;
 }
 
+/*
+ * Each bus node is a host bridge of its own, and its platform device is
+ * the bridge's parent, from which the PCI core configures DMA.
+ */
 static int mk_pcifront_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -321,7 +322,7 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 
 	of_property_read_u32(np, "linux,pci-domain", &domain);
 	if (of_property_read_u32_array(np, "bus-range", range, 2)) {
-		pr_warn("%pOF has no bus-range, skipped\n", np);
+		dev_err(&pdev->dev, "no bus-range\n");
 		return -EINVAL;
 	}
 
@@ -347,7 +348,9 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 	bus_res->flags = IORESOURCE_BUS;
 	bus_res->name = np->full_name;
 	pci_add_resource(&bridge->windows, bus_res);
-	mk_pcifront_add_windows(np, bridge);
+	ret = mk_pcifront_add_windows(np, bridge);
+	if (ret)
+		goto err_free_windows;
 
 	bridge->dev.parent = &pdev->dev;
 	/* The bus binds to its node by identity, not by a bus number search */
@@ -380,11 +383,12 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 	list_add_tail_rcu(&fb->list, &mk_pcifront_buses);
 	pci_bus_add_devices(bridge->bus);
 	pci_unlock_rescan_remove();
-	pr_info("Root bus %04x:%02x from %pOF\n", domain, range[0], np);
+	dev_info(&pdev->dev, "root bus %04x:%02x\n", domain, range[0]);
 	return 0;
 
 err_node:
 	of_node_put(np);
+err_free_windows:
 	if (fb->ecam)
 		iounmap(fb->ecam);
 	resource_list_for_each_entry(entry, &bridge->windows)
@@ -559,8 +563,10 @@ static bool mk_pcifront_has_function(u16 domain, u8 busnr, u8 devfn)
 	pdev = bus ? pci_get_slot(bus, devfn) : NULL;
 	pci_unlock_rescan_remove();
 
+	if (!pdev)
+		return false;
 	pci_dev_put(pdev);
-	return pdev;
+	return true;
 }
 
 /**
@@ -577,7 +583,7 @@ static bool mk_pcifront_has_function(u16 domain, u8 busnr, u8 devfn)
  * when the tree has none, the way the host would have described them at
  * boot, then makes the bus a root bus or scans the function on it.
  *
- * Returns: 0 once the function is on a bus of this kernel, or -errno
+ * Return: 0 once the function is on a bus of this kernel, or -errno
  */
 int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn, u16 vendor,
 			     u16 device, const char *label,
@@ -689,7 +695,7 @@ static int mk_pcifront_host_bus(u16 domain, u8 bus, struct mk_pci_bus_desc *desc
  * Before the fence the function is the host's, and its config space is
  * out of reach: only the host may lend it.
  *
- * Returns: 0 once the function is on a bus of this kernel, -EPERM while
+ * Return: 0 once the function is on a bus of this kernel, -EPERM while
  * the host is not fenced, -ENOENT when the host did not describe it, or
  * another -errno
  */
@@ -791,11 +797,11 @@ static struct notifier_block mk_netdev_label_nb = {
 	.notifier_call = mk_netdev_label_event,
 };
 
+/* Before device_initcall, where the drivers that register netdevs run */
 static int __init mk_netdev_label_init(void)
 {
 	return mk_parent() ? register_netdevice_notifier(&mk_netdev_label_nb) : 0;
 }
-/* Before device_initcall, where the drivers that register netdevs run */
 subsys_initcall(mk_netdev_label_init);
 
 /**
@@ -806,7 +812,7 @@ subsys_initcall(mk_netdev_label_init);
  * bus nodes' platform devices exist by then, and the driver binds them
  * at once.
  *
- * Returns: 0, also when this kernel is not a spawn or has no PCI buses
+ * Return: 0, also when this kernel is not a spawn or has no PCI buses
  */
 int __init mk_pcifront_init(void)
 {
@@ -816,11 +822,6 @@ int __init mk_pcifront_init(void)
 	if (done || !mk_parent())
 		return 0;
 	done = true;
-
-	if (!mk_parent()) {
-		pr_err("No ring to the host, no PCI for this instance\n");
-		return 0;
-	}
 
 	ret = platform_driver_register(&mk_pcifront_driver);
 	if (ret)
