@@ -494,10 +494,19 @@ void _vdpa_unregister_device(struct vdpa_device *vdev);
  * @probe: the function to call when a device is found.  Returns 0 or -errno.
  * @remove: the function to call when a device is removed.
  */
+/**
+ * struct vdpa_driver - operations for a vDPA driver
+ * @driver: underlying device driver
+ * @probe: the function to call when a device is found
+ * @remove: the function to call when a device is removed
+ * @max_request_ms: how long the driver can wait for the device to carry
+ *		    out a request, 0 for as long as the device takes
+ */
 struct vdpa_driver {
 	struct device_driver driver;
 	int (*probe)(struct vdpa_device *vdev);
 	void (*remove)(struct vdpa_device *vdev);
+	unsigned int max_request_ms;
 };
 
 #define vdpa_register_driver(drv) \
