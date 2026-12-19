@@ -605,6 +605,54 @@ void mk_virtio_host_stop_all(struct mk_instance *instance)
 	mutex_unlock(&host->lock);
 }
 
+/**
+ * mk_virtio_memory_added() - An instance gained a memory region
+ * @instance: The instance
+ * @start: Physical start of the region
+ * @size: Its size
+ */
+void mk_virtio_memory_added(struct mk_instance *instance, phys_addr_t start,
+			    size_t size)
+{
+	struct mk_virtio_host *host = instance->virtio_host;
+	unsigned int i;
+
+	if (!host)
+		return;
+	guard(mutex)(&host->lock);
+	for (i = 0; i < host->table->num_devices; i++) {
+		struct mk_virtio_hdev *hdev = &host->devs[i];
+
+		if (hdev->started && hdev->backend->memory_added)
+			hdev->backend->memory_added(hdev, start, size);
+	}
+}
+
+/**
+ * mk_virtio_memory_removing() - An instance is about to lose a region
+ * @instance: The instance, which has already given the memory up
+ * @start: Physical start of the region
+ * @size: Its size
+ *
+ * When this returns no device of the instance reaches the region.
+ */
+void mk_virtio_memory_removing(struct mk_instance *instance, phys_addr_t start,
+			       size_t size)
+{
+	struct mk_virtio_host *host = instance->virtio_host;
+	unsigned int i;
+
+	if (!host)
+		return;
+	guard(mutex)(&host->lock);
+	for (i = 0; i < host->table->num_devices; i++) {
+		struct mk_virtio_hdev *hdev = &host->devs[i];
+
+		if (hdev->started && hdev->backend->memory_removing)
+			hdev->backend->memory_removing(hdev, start, size);
+	}
+}
+
 void mk_virtio_host_destroy(struct mk_instance *instance)
 {
 	struct mk_virtio_host *host = instance->virtio_host;

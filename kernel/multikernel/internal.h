@@ -594,6 +594,10 @@ int mk_virtio_claim(struct mk_instance *instance, const char *name,
 int mk_virtio_host_create(struct mk_instance *instance);
 void mk_virtio_host_destroy(struct mk_instance *instance);
 void mk_virtio_host_stop_all(struct mk_instance *instance);
+void mk_virtio_memory_added(struct mk_instance *instance, phys_addr_t start,
+			    size_t size);
+void mk_virtio_memory_removing(struct mk_instance *instance, phys_addr_t start,
+			       size_t size);
 
 /* virtio_user.c: virtio devices served by a process */
 #ifdef CONFIG_MULTIKERNEL_VIRTIO_USER
