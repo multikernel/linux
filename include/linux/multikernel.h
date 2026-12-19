@@ -477,15 +477,10 @@ u64 mk_pci_ecam_window(const struct resource *res, u64 first,
 
 /* PCI buses of a spawn kernel, config space reached through its host */
 #if defined(CONFIG_PCI) && defined(CONFIG_OF)
-int mk_pcifront_init(void);
 int mk_pcifront_config(unsigned int domain, unsigned int bus,
 		       unsigned int devfn, int where, int size, u32 *val,
 		       bool write);
 #else
-static inline int mk_pcifront_init(void)
-{
-	return 0;
-}
 static inline int mk_pcifront_config(unsigned int domain, unsigned int bus,
 				     unsigned int devfn, int where, int size,
 				     u32 *val, bool write)

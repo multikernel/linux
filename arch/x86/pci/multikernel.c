@@ -74,14 +74,11 @@ int __init pci_multikernel_arch_init(void)
 	return 0;
 }
 
+/*
+ * The root buses are the tree's, created by the front end at an earlier
+ * initcall, so never fall back to probing bus 0.
+ */
 int __init pci_multikernel_init(void)
 {
-	/*
-	 * Here rather than at the front end's own initcall: x86 sets up its
-	 * root buses before pcibios_init() and the PCI IRQ setup run. The
-	 * tree is the sole source of topology, so never fall back to
-	 * probing bus 0.
-	 */
-	mk_pcifront_init();
 	return 0;
 }

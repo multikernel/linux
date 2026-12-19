@@ -773,40 +773,25 @@ static struct notifier_block mk_netdev_label_nb = {
 	.notifier_call = mk_netdev_label_event,
 };
 
-/* Before device_initcall, where the drivers that register netdevs run */
-static int __init mk_netdev_label_init(void)
-{
-	return mk_parent() ? register_netdevice_notifier(&mk_netdev_label_nb) : 0;
-}
-subsys_initcall(mk_netdev_label_init);
-
-/**
- * mk_pcifront_init - Create the PCI buses of a spawn kernel
- *
- * Runs once. An architecture may call it from where its PCI init order
- * wants the buses; it runs at subsys_initcall otherwise. Either way the
- * bus nodes' platform devices exist by then, and the driver binds them
- * at once.
- *
- * Return: 0, also when this kernel is not a spawn or has no PCI buses
+/*
+ * Before device_initcall, where the drivers that register netdevs run.
+ * Also before x86's pci_subsys_init(), which links later, as its IRQ
+ * setup and pcibios_init() want the root buses there.
  */
-int __init mk_pcifront_init(void)
+static int __init mk_pcifront_init(void)
 {
-	static bool done;
 	int ret;
 
-	if (done || !mk_parent())
+	if (!mk_parent())
 		return 0;
-	done = true;
+
+	ret = register_netdevice_notifier(&mk_netdev_label_nb);
+	if (ret)
+		pr_warn("Interfaces keep the names their drivers give: %d\n", ret);
 
 	ret = platform_driver_register(&mk_pcifront_driver);
 	if (ret)
 		pr_err("No PCI for this instance: %d\n", ret);
 	return 0;
 }
-
-static int __init mk_pcifront_initcall(void)
-{
-	return mk_pcifront_init();
-}
-subsys_initcall(mk_pcifront_initcall);
+subsys_initcall(mk_pcifront_init);
