@@ -21,6 +21,7 @@
 #include <linux/libfdt.h>
 #include <linux/numa.h>
 #include <linux/pci.h>
+#include <linux/memory_hotplug.h>
 #include <linux/sort.h>
 #include <linux/kstrtox.h>
 #include <linux/multikernel.h>
@@ -64,7 +65,85 @@ struct mk_overlay_tx {
 	size_t dtbo_size;                /* Size of overlay blob */
 	struct kernfs_node *dir_kn;      /* Kernfs directory node */
 	struct list_head list;           /* Link in global transaction list */
+	struct list_head journal;        /* Applied effects, in apply order */
 };
+
+/*
+ * One resource action that took effect. Rollback reads these entries and
+ * never replays the overlay blob, so only what really happened is undone.
+ * String fields point into tx->dtbo_data and stay valid while the
+ * transaction lives.
+ */
+enum mk_journal_kind {
+	MK_JOURNAL_POOL_MEM_REMOVED,
+	MK_JOURNAL_POOL_MEM_ADDED,
+	MK_JOURNAL_POOL_CPU_ADDED,
+	MK_JOURNAL_POOL_CPU_REMOVED,
+	MK_JOURNAL_POOL_DEV_ADDED,
+	MK_JOURNAL_POOL_DEV_REMOVED,
+	MK_JOURNAL_INST_MEM_ADDED,
+	MK_JOURNAL_INST_MEM_REMOVED,
+	MK_JOURNAL_INST_CPU_ADDED,
+	MK_JOURNAL_INST_CPU_REMOVED,
+	MK_JOURNAL_INST_DEV_ADDED,
+	MK_JOURNAL_INST_DEV_REMOVED,
+	MK_JOURNAL_INSTANCE_CREATED,
+	MK_JOURNAL_INSTANCE_REMOVED,	/* irreversible */
+	MK_JOURNAL_IOMMU_CLAIMED,	/* irreversible */
+};
+
+struct mk_journal_entry {
+	enum mk_journal_kind kind;
+	u64 base;
+	u64 size;
+	mk_phys_cpu_t cpu;
+	u16 domain;
+	u8 bus, devfn;
+	u32 flags;
+	int node;
+	int instance_id;
+	u64 instance_serial;
+	u32 mem_type;
+	const char *label;             /* pool device label, into tx->dtbo_data */
+	const char *name;              /* instance name, into tx->dtbo_data */
+	const char *driver;            /* instance device driver, into tx->dtbo_data */
+	struct list_head list;
+};
+
+/*
+ * Records one effect before its action runs; the caller fills the fields,
+ * drops the entry with mk_journal_del() when the action fails.
+ */
+static struct mk_journal_entry *mk_journal_add(struct mk_overlay_tx *tx,
+					       enum mk_journal_kind kind)
+{
+	struct mk_journal_entry *e;
+
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e)
+		return NULL;
+
+	e->kind = kind;
+	e->node = NUMA_NO_NODE;
+	list_add_tail(&e->list, &tx->journal);
+	return e;
+}
+
+static void mk_journal_del(struct mk_journal_entry *e)
+{
+	list_del(&e->list);
+	kfree(e);
+}
+
+static void mk_journal_free(struct mk_overlay_tx *tx)
+{
+	struct mk_journal_entry *e, *tmp;
+
+	list_for_each_entry_safe(e, tmp, &tx->journal, list)
+		kfree(e);
+
+	INIT_LIST_HEAD(&tx->journal);
+}
 
 struct kernfs_node *mk_overlay_root_kn;          /* /sys/fs/multikernel/overlays */
 static LIST_HEAD(mk_overlay_tx_list);            /* List of all transactions */
@@ -508,6 +587,7 @@ static int mk_overlay_pool_memory_add(struct mk_overlay_tx *tx, const void *fdt,
 				      int item_node, const char *name, int node,
 				      bool undo)
 {
+	struct mk_journal_entry *e;
 	u64 size;
 	int ret;
 
@@ -521,20 +601,24 @@ static int mk_overlay_pool_memory_add(struct mk_overlay_tx *tx, const void *fdt,
 	if (ret)
 		return ret;
 
-	/*
-	 * The pool chose the base at grow time and the overlay never
-	 * recorded it, so the chunk cannot be identified for a shrink.
-	 */
 	if (undo) {
 		pr_warn("Rollback tx%d: cannot release the %llu MB the pool grew by\n",
 			tx->id, size >> 20);
 		return 0;
 	}
 
-	ret = mk_pool_mem_grow(size, node, NULL);
-	if (ret)
+	e = mk_journal_add(tx, MK_JOURNAL_POOL_MEM_ADDED);
+	if (!e)
+		return -ENOMEM;
+	e->size = ALIGN(size, MHP_SUBSECTIONS_ALIGN);
+	e->node = node;
+
+	ret = mk_pool_mem_grow(size, node, &e->base);
+	if (ret) {
+		mk_journal_del(e);
 		pr_err("Overlay tx%d: cannot grow the pool by %llu MB: %d\n",
 		       tx->id, size >> 20, ret);
+	}
 	return ret;
 }
 
@@ -542,6 +626,7 @@ static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
 					 const void *fdt, int item_node,
 					 const char *name, int node, bool undo)
 {
+	struct mk_journal_entry *e;
 	u64 base, size;
 	int ret;
 
@@ -550,10 +635,18 @@ static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
 		return ret;
 
 	if (!undo) {
+		e = mk_journal_add(tx, MK_JOURNAL_POOL_MEM_REMOVED);
+		if (!e)
+			return -ENOMEM;
+		e->size = size;
+		e->node = node;
+
 		ret = mk_pool_mem_shrink(base, size);
-		if (ret)
+		if (ret) {
+			mk_journal_del(e);
 			pr_err("Overlay tx%d: cannot take 0x%llx+0x%llx out of the pool: %d\n",
 			       tx->id, base, size, ret);
+		}
 		return ret;
 	}
 
@@ -591,8 +684,10 @@ static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
 		return ret;
 
 	fdt_for_each_subnode(item_node, fdt, op_node) {
+		struct mk_journal_entry *e = NULL;
 		const char *name = fdt_get_name(fdt, item_node, NULL);
 		u64 base, size;
+		u32 mem_type;
 		int node;
 
 		if (!name || strncmp(name, "memory@", 7))
@@ -620,12 +715,27 @@ static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
 		if (ret)
 			return ret;
 
+		mem_type = mk_overlay_parse_u32(fdt, item_node, "mem-type");
+
+		if (!undo) {
+			e = mk_journal_add(tx, give ?
+					   MK_JOURNAL_INST_MEM_ADDED :
+					   MK_JOURNAL_INST_MEM_REMOVED);
+			if (!e)
+				return -ENOMEM;
+			e->base = base;
+			e->size = size;
+			e->node = node;
+			e->instance_id = target->instance->id;
+			e->instance_serial = target->instance->serial;
+			e->mem_type = mem_type;
+		}
+
 		if (give)
 			ret = mk_send_mem_add(target->instance->id,
 					      base >> PAGE_SHIFT,
 					      size >> PAGE_SHIFT, (u32)node,
-					      mk_overlay_parse_u32(fdt, item_node,
-								   "mem-type"));
+					      mem_type);
 		else
 			ret = mk_send_mem_remove(target->instance->id,
 						 base >> PAGE_SHIFT,
@@ -634,6 +744,8 @@ static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
 			pr_err("%s tx%d: cannot move memory 0x%llx-0x%llx %s %s: %d\n",
 			       verb, tx->id, base, base + size - 1,
 			       give ? "to" : "from", target->instance->name, ret);
+			if (e)
+				mk_journal_del(e);
 			return ret;
 		}
 	}
@@ -658,6 +770,7 @@ static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 		return ret;
 
 	fdt_for_each_subnode(item_node, fdt, op_node) {
+		struct mk_journal_entry *e = NULL;
 		const char *name = fdt_get_name(fdt, item_node, NULL);
 		mk_phys_cpu_t cpu_id;
 		int node;
@@ -676,6 +789,23 @@ static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 
 		flags = mk_overlay_parse_u32(fdt, item_node, "flags");
 
+		if (!undo) {
+			e = mk_journal_add(tx, target->kind == MK_OVERLAY_TARGET_POOL ?
+					   (give ? MK_JOURNAL_POOL_CPU_ADDED :
+						   MK_JOURNAL_POOL_CPU_REMOVED) :
+					   (give ? MK_JOURNAL_INST_CPU_ADDED :
+						   MK_JOURNAL_INST_CPU_REMOVED));
+			if (!e)
+				return -ENOMEM;
+			e->cpu = cpu_id;
+			e->node = node;
+			e->flags = flags;
+			if (target->kind != MK_OVERLAY_TARGET_POOL) {
+				e->instance_id = target->instance->id;
+				e->instance_serial = target->instance->serial;
+			}
+		}
+
 		if (target->kind == MK_OVERLAY_TARGET_POOL)
 			ret = give ? mk_pool_cpu_add(cpu_id) :
 				     mk_pool_cpu_remove(cpu_id, (u32)node, flags);
@@ -689,6 +819,8 @@ static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 			pr_err("%s tx%d: cannot move CPU %llu %s %s: %d\n",
 			       verb, tx->id, cpu_id, give ? "to" : "from",
 			       mk_overlay_target_name(target), ret);
+			if (e)
+				mk_journal_del(e);
 			return ret;
 		}
 	}
@@ -714,6 +846,7 @@ static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 		return ret;
 
 	fdt_for_each_subnode(item_node, fdt, op_node) {
+		struct mk_journal_entry *e = NULL;
 		const char *name = fdt_get_name(fdt, item_node, NULL);
 		const char *driver, *label;
 		u16 domain;
@@ -738,6 +871,26 @@ static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 		}
 		flags = mk_overlay_parse_u32(fdt, item_node, "flags");
 
+		if (!undo) {
+			e = mk_journal_add(tx, target->kind == MK_OVERLAY_TARGET_POOL ?
+					   (give ? MK_JOURNAL_POOL_DEV_ADDED :
+						   MK_JOURNAL_POOL_DEV_REMOVED) :
+					   (give ? MK_JOURNAL_INST_DEV_ADDED :
+						   MK_JOURNAL_INST_DEV_REMOVED));
+			if (!e)
+				return -ENOMEM;
+			e->domain = domain;
+			e->bus = bus;
+			e->devfn = devfn;
+			e->flags = flags;
+			e->label = label;
+			e->driver = driver;
+			if (target->kind != MK_OVERLAY_TARGET_POOL) {
+				e->instance_id = target->instance->id;
+				e->instance_serial = target->instance->serial;
+			}
+		}
+
 		if (target->kind == MK_OVERLAY_TARGET_POOL)
 			ret = give ? mk_pool_device_add(domain, bus, devfn,
 							label) :
@@ -755,6 +908,8 @@ static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 			       verb, tx->id, domain, bus, PCI_SLOT(devfn),
 			       PCI_FUNC(devfn), give ? "to" : "from",
 			       mk_overlay_target_name(target), ret);
+			if (e)
+				mk_journal_del(e);
 			return ret;
 		}
 	}
@@ -784,6 +939,7 @@ static int mk_overlay_op_iommu_add(struct mk_overlay_tx *tx, const void *fdt,
 	}
 
 	fdt_for_each_subnode(item_node, fdt, op_node) {
+		struct mk_journal_entry *e;
 		const fdt64_t *reg;
 		u64 base;
 		int len;
@@ -795,10 +951,17 @@ static int mk_overlay_op_iommu_add(struct mk_overlay_tx *tx, const void *fdt,
 			return -EINVAL;
 		}
 		base = fdt64_to_cpu(*reg);
+
+		e = mk_journal_add(tx, MK_JOURNAL_IOMMU_CLAIMED);
+		if (!e)
+			return -ENOMEM;
+		e->base = base;
+
 		ret = mk_arch_iommu_claim(base);
 		if (ret) {
 			pr_err("Overlay tx%d: cannot take over IOMMU %llx: %d\n",
 			       tx->id, base, ret);
+			mk_journal_del(e);
 			return ret;
 		}
 	}
@@ -837,6 +1000,7 @@ static int mk_overlay_op_instance_create(struct mk_overlay_tx *tx,
 					 const void *fdt, int op_node,
 					 const struct mk_overlay_target *target)
 {
+	struct mk_journal_entry *e;
 	const char *instance_name;
 	const fdt32_t *id_prop;
 	int resources_node, chosen_node;
@@ -865,12 +1029,18 @@ static int mk_overlay_op_instance_create(struct mk_overlay_tx *tx,
 	/* The boot handoff user space asks for, copied into /chosen at exec */
 	chosen_node = fdt_subnode_offset(fdt, op_node, "chosen");
 
+	e = mk_journal_add(tx, MK_JOURNAL_INSTANCE_CREATED);
+	if (!e)
+		return -ENOMEM;
+	e->name = instance_name;
+
 	mutex_lock(&mk_instance_mutex);
 
 	if (mk_instance_find_by_name(instance_name)) {
 		mutex_unlock(&mk_instance_mutex);
 		pr_err("Overlay tx%d: instance '%s' already exists\n",
 		       tx->id, instance_name);
+		mk_journal_del(e);
 		return -EEXIST;
 	}
 
@@ -878,6 +1048,7 @@ static int mk_overlay_op_instance_create(struct mk_overlay_tx *tx,
 		mutex_unlock(&mk_instance_mutex);
 		pr_err("Overlay tx%d: instance ID %d is already in use\n",
 		       tx->id, instance_id);
+		mk_journal_del(e);
 		return -EEXIST;
 	}
 
@@ -885,9 +1056,11 @@ static int mk_overlay_op_instance_create(struct mk_overlay_tx *tx,
 					  chosen_node, resources_node);
 	mutex_unlock(&mk_instance_mutex);
 
-	if (ret)
+	if (ret) {
+		mk_journal_del(e);
 		pr_err("Overlay tx%d: cannot create instance '%s': %d\n",
 		       tx->id, instance_name, ret);
+	}
 	return ret;
 }
 
@@ -929,6 +1102,7 @@ static int mk_overlay_op_instance_remove(struct mk_overlay_tx *tx,
 					 const struct mk_overlay_target *target,
 					 bool undo)
 {
+	struct mk_journal_entry *e;
 	const char *instance_name;
 	int ret;
 
@@ -952,7 +1126,15 @@ static int mk_overlay_op_instance_remove(struct mk_overlay_tx *tx,
 		return 0;
 	}
 
-	return mk_overlay_destroy_instance(tx, instance_name, false);
+	e = mk_journal_add(tx, MK_JOURNAL_INSTANCE_REMOVED);
+	if (!e)
+		return -ENOMEM;
+	e->name = instance_name;
+
+	ret = mk_overlay_destroy_instance(tx, instance_name, false);
+	if (ret < 0)
+		mk_journal_del(e);
+	return ret;
 }
 
 /* Undo of instance-create: destroy what the transaction created */
@@ -1151,6 +1333,7 @@ static int mk_overlay_create_tx_files(struct mk_overlay_tx *tx)
 
 static void mk_overlay_tx_free(struct mk_overlay_tx *tx)
 {
+	mk_journal_free(tx);
 	kfree(tx->dtbo_data);
 	kfree(tx);
 }
@@ -1173,12 +1356,13 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 	tx->dtbo_size = dtbo_size;
 	tx->id = atomic_inc_return(&mk_overlay_next_id);
 	INIT_LIST_HEAD(&tx->list);
+	INIT_LIST_HEAD(&tx->journal);
 
 	mk_overlay_parse_metadata(tx, dtbo_data);
 
 	guard(mutex)(&mk_overlay_mutex);
 
-	ret = mk_overlay_walk(tx, dtbo_data, false);
+	ret = mk_overlay_walk(tx, tx->dtbo_data, false);
 	if (ret < 0) {
 		pr_err("Overlay tx%d: not applied to %s: %d\n", tx->id,
 		       tx->target_path, ret);
