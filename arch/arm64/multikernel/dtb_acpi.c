@@ -247,6 +247,22 @@ int mk_dtb_add_platform_acpi(void *fdt)
 }
 
 #ifdef CONFIG_ACPI_MCFG
+/*
+ * Whether a region read with @ops is plain ECAM, as a spawn reaches it:
+ * with whole aligned dword reads, and writes of any size.
+ */
+static bool mk_pci_ecam_plain(const struct pci_ecam_ops *ops)
+{
+	if (ops == &pci_generic_ecam_ops)
+		return true;
+#ifdef CONFIG_PCI_QUIRKS
+	/* Only narrower reads are broken: the layout is ECAM's */
+	if (ops == &pci_32b_read_ops)
+		return true;
+#endif
+	return false;
+}
+
 u64 mk_arch_pci_bus_ecam(struct pci_bus *bus)
 {
 	struct acpi_device *adev = ACPI_COMPANION(&pci_find_host_bridge(bus)->dev);
@@ -259,7 +275,7 @@ u64 mk_arch_pci_bus_ecam(struct pci_bus *bus)
 
 	/* A quirk's accessors may not read the region as plain ECAM */
 	root = acpi_driver_data(adev);
-	if (pci_mcfg_lookup(root, &res, &ops) || ops != &pci_generic_ecam_ops)
+	if (pci_mcfg_lookup(root, &res, &ops) || !mk_pci_ecam_plain(ops))
 		return 0;
 
 	return mk_pci_ecam_window(&res, root->secondary.start, bus->number);

@@ -119,21 +119,23 @@ static int mk_pcifront_direct(struct mk_pcifront_bus *fb, unsigned int devfn,
 		return PCIBIOS_DEVICE_NOT_FOUND;
 	}
 
-	addr = fb->ecam + (devfn << 12) + where;
+	addr = fb->ecam + (devfn << 12);
 	if (subtype == MK_PCI_CFG_READ) {
-		if (size == 1)
-			*val = readb(addr);
-		else if (size == 2)
-			*val = readw(addr);
-		else
-			*val = readl(addr);
+		/*
+		 * Reading config space has no side effect, so the whole
+		 * dword is right on any ECAM, and the only read some take:
+		 * the host hands over windows that need 32-bit reads too.
+		 */
+		*val = readl(addr + (where & ~3));
+		if (size < 4)
+			*val = (*val >> (8 * (where & 3))) &
+			       GENMASK(size * 8 - 1, 0);
+	} else if (size == 1) {
+		writeb(*val, addr + where);
+	} else if (size == 2) {
+		writew(*val, addr + where);
 	} else {
-		if (size == 1)
-			writeb(*val, addr);
-		else if (size == 2)
-			writew(*val, addr);
-		else
-			writel(*val, addr);
+		writel(*val, addr + where);
 	}
 	return PCIBIOS_SUCCESSFUL;
 }
