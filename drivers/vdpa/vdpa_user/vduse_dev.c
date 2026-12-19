@@ -142,6 +142,7 @@ struct vduse_dev {
 	u32 vq_align;
 	u32 ngroups;
 	u32 nas;
+	bool remote;
 	struct vduse_vq_group *groups;
 	unsigned int bounce_size;
 	struct mutex domain_lock;
@@ -1520,7 +1521,9 @@ static long vduse_dev_ioctl(struct file *file, unsigned int cmd,
 
 		ret = 0;
 		index = array_index_nospec(index, dev->vq_num);
-		if (!vduse_vq_signal_irqfd(dev->vqs[index])) {
+		if (dev->remote) {
+			vduse_vq_irq_inject(&dev->vqs[index]->inject);
+		} else if (!vduse_vq_signal_irqfd(dev->vqs[index])) {
 			vduse_vq_update_effective_cpu(dev->vqs[index]);
 			ret = vduse_dev_queue_irq_work(dev,
 						&dev->vqs[index]->inject,
@@ -1924,6 +1927,9 @@ static bool features_is_valid(struct vduse_dev_config *config)
 	if (!(config->features & BIT_ULL(VIRTIO_F_ACCESS_PLATFORM)))
 		return false;
 
+	if (config->flags & VDUSE_DEV_F_REMOTE)
+		return true;
+
 	/* Now we only support read-only configuration space */
 	if ((config->device_id == VIRTIO_ID_BLOCK) &&
 			(config->features & BIT_ULL(VIRTIO_BLK_F_CONFIG_WCE)))
@@ -1958,6 +1964,12 @@ static bool vduse_validate_config(struct vduse_dev_config *config,
 			return false;
 	}
 
+	if (api_version < VDUSE_API_VERSION_2 && config->flags)
+		return false;
+
+	if (config->flags & ~VDUSE_DEV_F_REMOTE)
+		return false;
+
 	if (config->vq_align > PAGE_SIZE)
 		return false;
 
@@ -1970,7 +1982,8 @@ static bool vduse_validate_config(struct vduse_dev_config *config,
 	if (!config->name[0])
 		return false;
 
-	if (!device_is_allowed(config->device_id))
+	if (!(config->flags & VDUSE_DEV_F_REMOTE) &&
+	    !device_is_allowed(config->device_id))
 		return false;
 
 	if (!features_is_valid(config))
@@ -2071,6 +2084,7 @@ static int vduse_create_dev(struct vduse_dev_config *config,
 		goto err;
 
 	dev->api_version = api_version;
+	dev->remote = config->flags & VDUSE_DEV_F_REMOTE;
 	dev->device_features = config->features;
 	dev->device_id = config->device_id;
 	dev->vendor_id = config->vendor_id;
@@ -2161,7 +2175,7 @@ static long vduse_ioctl(struct file *file, unsigned int cmd,
 			break;
 
 		ret = -EINVAL;
-		if (api_version > VDUSE_API_VERSION_1)
+		if (api_version > VDUSE_API_VERSION_2)
 			break;
 
 		ret = 0;
@@ -2268,6 +2282,7 @@ static int vduse_dev_init_vdpa(struct vduse_dev *dev, const char *name)
 	dev->vdev = vdev;
 	vdev->dev = dev;
 	vdev->vdpa.mdev = &vduse_mgmt->mgmt_dev;
+	vdev->vdpa.remote = dev->remote;
 
 	return 0;
 }

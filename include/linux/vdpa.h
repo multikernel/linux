@@ -86,6 +86,7 @@ struct vdpa_mgmt_dev;
  * @nvqs: maximum number of supported virtqueues
  * @mdev: management device pointer; caller must setup when registering device as part
  *	  of dev_add() mgmtdev ops callback before invoking _vdpa_register_device().
+ * @remote: the device serves a driver outside this kernel only
  */
 struct vdpa_device {
 	struct device dev;
@@ -101,6 +102,7 @@ struct vdpa_device {
 	struct vdpa_mgmt_dev *mdev;
 	unsigned int ngroups;
 	unsigned int nas;
+	bool remote;
 };
 
 /**

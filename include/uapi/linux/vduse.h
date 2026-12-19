@@ -14,6 +14,10 @@
 
 #define VDUSE_API_VERSION_1	1
 
+/* Remote-only devices */
+
+#define VDUSE_API_VERSION_2	2
+
 /*
  * Get the version of VDUSE API that kernel supported (VDUSE_API_VERSION).
  * This is used for future extension.
@@ -33,6 +37,7 @@
  * @vq_align: the allocation alignment of virtqueue's metadata
  * @ngroups: number of vq groups that VDUSE device declares
  * @nas: number of address spaces that VDUSE device declares
+ * @flags: VDUSE_DEV_F_*, if VDUSE_API_VERSION >= 2
  * @reserved: for future use, needs to be initialized to zero
  * @config_size: the size of the configuration space
  * @config: the buffer of the configuration space
@@ -49,10 +54,17 @@ struct vduse_dev_config {
 	__u32 vq_align;
 	__u32 ngroups; /* if VDUSE_API_VERSION >= 1 */
 	__u32 nas; /* if VDUSE_API_VERSION >= 1 */
-	__u32 reserved[11];
+	__u32 flags; /* if VDUSE_API_VERSION >= 2 */
+	__u32 reserved[10];
 	__u32 config_size;
 	__u8 config[];
 };
+
+/*
+ * The device serves a driver outside this kernel only: no virtio driver of
+ * this kernel binds it, so any device type is allowed.
+ */
+#define VDUSE_DEV_F_REMOTE	(1 << 0)
 
 /* Create a VDUSE device which is represented by a char device (/dev/vduse/$NAME) */
 #define VDUSE_CREATE_DEV	_IOW(VDUSE_BASE, 0x02, struct vduse_dev_config)
