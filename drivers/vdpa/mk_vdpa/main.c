@@ -25,6 +25,35 @@ void mk_vdpa_put(struct mk_vdpa *mdev)
 	kref_put(&mdev->ref, mk_vdpa_release);
 }
 
+/*
+ * Under the device's irq lock, which its reset waits for while the device
+ * model holds its own lock: the work does what needs sleeping.
+ */
+static irqreturn_t mk_vdpa_config_changed(void *data)
+{
+	struct mk_vdpa *mdev = data;
+
+	schedule_work(&mdev->config_work);
+	return IRQ_HANDLED;
+}
+
+static void mk_vdpa_config_work(struct work_struct *work)
+{
+	struct mk_vdpa *mdev = container_of(work, struct mk_vdpa, config_work);
+	struct mk_virtio_entry *entry;
+
+	guard(mutex)(&mdev->lock);
+	if (!mdev->hdev)
+		return;
+	entry = mdev->hdev->entry;
+	vdpa_get_config(mdev->vdpa, 0, mdev->shadow, mdev->config_len);
+	memcpy(entry->config, mdev->shadow, mdev->config_len);
+	/* The driver rereads config space when it sees a new generation */
+	smp_wmb();
+	WRITE_ONCE(entry->config_generation, entry->config_generation + 1);
+	mk_virtio_hdev_config_call(mdev->hdev);
+}
+
 static int mk_vdpa_bind(struct mk_virtio_hdev *hdev)
 {
 	struct mk_vdpa *mdev = hdev->priv;
@@ -33,6 +62,10 @@ static int mk_vdpa_bind(struct mk_virtio_hdev *hdev)
 	struct mk_virtio_entry *entry = hdev->entry;
 	u16 num_max = ops->get_vq_num_max(vdpa);
 	size_t len = ops->get_config_size(vdpa);
+	struct vdpa_callback cb = {
+		.callback = mk_vdpa_config_changed,
+		.private = mdev,
+	};
 	unsigned int q;
 
 	if (ops->get_device_id(vdpa) != entry->device_id ||
@@ -49,13 +82,18 @@ static int mk_vdpa_bind(struct mk_virtio_hdev *hdev)
 	entry->device_features = mdev->device_features & ~BIT_ULL(VIRTIO_F_ACCESS_PLATFORM);
 	vdpa_get_config(vdpa, 0, mdev->shadow, len);
 	memcpy(entry->config, mdev->shadow, len);
+	ops->set_config_cb(vdpa, &cb);
 	return 0;
 }
 
 static void mk_vdpa_unbind(struct mk_virtio_hdev *hdev)
 {
 	struct mk_vdpa *mdev = hdev->priv;
+	struct vdpa_callback none = {};
 
+	/* No callback runs once this returns, so no work is queued after the cancel */
+	mdev->vdpa->config->set_config_cb(mdev->vdpa, &none);
+	cancel_work_sync(&mdev->config_work);
 	guard(mutex)(&mdev->lock);
 	WRITE_ONCE(mdev->hdev, NULL);
 }
@@ -159,6 +197,34 @@ fail:
 	return ret;
 }
 
+/*
+ * The driver waits for its write to be acked and then reads what the
+ * device made of it: pass the changed bytes on, then read the space back.
+ */
+static void mk_vdpa_config_written(struct mk_virtio_hdev *hdev)
+{
+	struct mk_vdpa *mdev = hdev->priv;
+	struct vdpa_device *vdpa = mdev->vdpa;
+	struct mk_virtio_entry *entry = hdev->entry;
+	u8 config[MK_VIRTIO_CONFIG_SIZE];
+	size_t len = mdev->config_len, first, last;
+
+	guard(mutex)(&mdev->lock);
+	/* Once: the spawn may keep writing */
+	memcpy(config, entry->config, len);
+	for (first = 0; first < len && config[first] == mdev->shadow[first]; first++)
+		;
+	if (first == len)
+		return;
+	for (last = len - 1; config[last] == mdev->shadow[last]; last--)
+		;
+	vdpa_set_config(vdpa, first, config + first, last - first + 1);
+	if (vdpa->config->get_status(vdpa) & VIRTIO_CONFIG_S_NEEDS_RESET)
+		mk_vdpa_fail(mdev);
+	vdpa_get_config(vdpa, 0, mdev->shadow, len);
+	memcpy(entry->config, mdev->shadow, len);
+}
+
 /* Hardirq, under the RCU read side the device model takes around a kick */
 static void mk_vdpa_kick(struct mk_virtio_hdev *hdev, unsigned int queue)
 {
@@ -182,6 +248,7 @@ static const struct mk_virtio_backend mk_vdpa_backend = {
 	.start = mk_vdpa_start,
 	.stop = mk_vdpa_stop,
 	.kick = mk_vdpa_kick,
+	.config_written = mk_vdpa_config_written,
 };
 
 static int mk_vdpa_probe(struct vdpa_device *vdpa)
@@ -210,6 +277,7 @@ static int mk_vdpa_probe(struct vdpa_device *vdpa)
 	kref_init(&mdev->ref);
 	mutex_init(&mdev->lock);
 	mutex_init(&mdev->mem_lock);
+	INIT_WORK(&mdev->config_work, mk_vdpa_config_work);
 	for (q = 0; q < MK_VIRTIO_MAX_QUEUES; q++) {
 		mdev->vqs[q].mdev = mdev;
 		mdev->vqs[q].index = q;

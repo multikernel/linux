@@ -8,6 +8,7 @@
 #include <linux/kref.h>
 #include <linux/mutex.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 #include <linux/multikernel.h>
 #include <uapi/linux/multikernel_virtio.h>
 
@@ -36,6 +37,8 @@ struct mk_vdpa {
 	size_t config_len;
 	/* The config space as last read from the device */
 	u8 shadow[MK_VIRTIO_CONFIG_SIZE];
+	/* The device changed its config space */
+	struct work_struct config_work;
 	struct mk_vdpa_vq vqs[MK_VIRTIO_MAX_QUEUES];
 
 	/* The spawn's memory as the device process maps it */
