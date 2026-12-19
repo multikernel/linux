@@ -3,7 +3,7 @@
  * Multikernel Messaging System
  * Copyright (C) 2025 Multikernel Technologies, Inc. All rights reserved
  *
- * Typed messages between kernels, on top of the IPI ring
+ * Typed messages between kernels, on the IPI ring
  */
 
 #define pr_fmt(fmt) "multikernel: " fmt
@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/list.h>
+#include <linux/rculist.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/completion.h>
@@ -25,53 +26,52 @@ struct mk_msg_type_handler {
 	u32 msg_type;
 	mk_msg_handler_t msg_handler;
 	void *context;
-	struct mk_ipi_handler *ipi_handler;
 };
 
-/* Only walked to register and unregister; a message finds its handler by ctx */
+/* Walked under RCU by a drain, which runs with interrupts off */
 static LIST_HEAD(mk_msg_type_handlers);
 static DEFINE_MUTEX(mk_msg_type_handlers_lock);
 
 static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
 				const void *reply, u32 reply_len);
 
-static void mk_message_ipi_callback(struct mk_ipi_data *data,
-				    struct mk_instance *from, void *ctx)
+/**
+ * mk_message_receive - Hand a message in a ring slot to its handler
+ * @msg: The slot, which its sender can still write
+ * @size: Its size, as the drain read it once
+ * @from: The kernel whose ring it came in on
+ */
+void mk_message_receive(struct mk_message *msg, u32 size,
+			struct mk_instance *from)
 {
-	struct mk_msg_type_handler *type_handler = ctx;
-	struct mk_message *msg = (struct mk_message *)data->buffer;
-	size_t data_size;
+	u32 msg_type = READ_ONCE(msg->msg_type);
+	struct mk_msg_type_handler *type_handler;
 	u32 payload_len;
 
-	/*
-	 * The slot is shared memory its sender can still write: check and
-	 * use one copy of each size, or the payload can run past the slot.
-	 */
-	data_size = READ_ONCE(data->data_size);
-	if (data_size < sizeof(*msg) || data_size > MK_MAX_DATA_SIZE) {
-		pr_warn_ratelimited("message 0x%x of %zu bytes dropped\n",
-				    type_handler->msg_type, data_size);
+	if (size < offsetof(struct mk_message, payload) || size > sizeof(*msg)) {
+		pr_warn_ratelimited("message 0x%x of %u bytes dropped\n",
+				    msg_type, size);
 		return;
 	}
-
-	payload_len = READ_ONCE(msg->payload_len);
-	if (payload_len > data_size - sizeof(*msg)) {
-		pr_warn_ratelimited("message 0x%x with a payload of %u bytes in %zu dropped\n",
-				    type_handler->msg_type, payload_len,
-				    data_size - sizeof(*msg));
-		return;
-	}
+	payload_len = size - offsetof(struct mk_message, payload);
 
 	if (READ_ONCE(msg->flags) & MK_MSG_REPLY) {
-		mk_request_complete(from, type_handler->msg_type,
-				    READ_ONCE(msg->seq), msg->payload, payload_len);
+		mk_request_complete(from, msg_type, READ_ONCE(msg->seq),
+				    msg->payload, payload_len);
 		return;
 	}
 
-	type_handler->msg_handler(from, type_handler->msg_type,
-				  READ_ONCE(msg->msg_subtype), READ_ONCE(msg->seq),
-				  payload_len ? msg->payload : NULL, payload_len,
-				  type_handler->context);
+	guard(rcu)();
+	list_for_each_entry_rcu(type_handler, &mk_msg_type_handlers, list) {
+		if (type_handler->msg_type != msg_type)
+			continue;
+		type_handler->msg_handler(from, msg_type,
+					  READ_ONCE(msg->msg_subtype),
+					  READ_ONCE(msg->seq),
+					  payload_len ? msg->payload : NULL,
+					  payload_len, type_handler->context);
+		return;
+	}
 }
 
 /**
@@ -104,15 +104,7 @@ int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx)
 	type_handler->msg_type = msg_type;
 	type_handler->msg_handler = handler;
 	type_handler->context = ctx;
-	type_handler->ipi_handler =
-		multikernel_register_handler(mk_message_ipi_callback,
-					     type_handler, msg_type);
-	if (!type_handler->ipi_handler) {
-		kfree(type_handler);
-		return -ENOMEM;
-	}
-
-	list_add(&type_handler->list, &mk_msg_type_handlers);
+	list_add_rcu(&type_handler->list, &mk_msg_type_handlers);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mk_register_msg_handler);
@@ -129,54 +121,21 @@ void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler)
 {
 	struct mk_msg_type_handler *type_handler;
 
-	guard(mutex)(&mk_msg_type_handlers_lock);
-
-	list_for_each_entry(type_handler, &mk_msg_type_handlers, list) {
-		if (type_handler->msg_type != msg_type ||
-		    type_handler->msg_handler != handler)
-			continue;
-
-		list_del(&type_handler->list);
-		multikernel_unregister_handler(type_handler->ipi_handler);
-		kfree(type_handler);
+	scoped_guard(mutex, &mk_msg_type_handlers_lock) {
+		list_for_each_entry(type_handler, &mk_msg_type_handlers, list) {
+			if (type_handler->msg_type == msg_type &&
+			    type_handler->msg_handler == handler) {
+				list_del_rcu(&type_handler->list);
+				goto found;
+			}
+		}
 		return;
 	}
+found:
+	synchronize_rcu();
+	kfree(type_handler);
 }
 EXPORT_SYMBOL_GPL(mk_unregister_msg_handler);
-
-static int mk_message_send(struct mk_instance *instance, u32 msg_type,
-			   u32 subtype, u64 seq, u32 flags, void *payload,
-			   u32 payload_len)
-{
-	struct mk_message *msg;
-	size_t size;
-	int ret;
-
-	if (payload_len > MK_MAX_DATA_SIZE - sizeof(*msg))
-		return -EMSGSIZE;
-	size = struct_size(msg, payload, payload_len);
-
-	msg = kzalloc(size, GFP_ATOMIC);
-	if (!msg)
-		return -ENOMEM;
-
-	msg->msg_type = msg_type;
-	msg->msg_subtype = subtype;
-	msg->seq = seq;
-	msg->flags = flags;
-	msg->payload_len = payload_len;
-	if (payload && payload_len)
-		memcpy(msg->payload, payload, payload_len);
-
-	ret = mk_ipi_send(instance, msg, size, msg_type);
-	kfree(msg);
-
-	/* A stopped instance is no news to the caller that reports it */
-	if (ret < 0 && ret != -EHOSTDOWN)
-		pr_err("message 0x%x/0x%x not sent to instance %d: %d\n",
-		       msg_type, subtype, instance->id, ret);
-	return ret;
-}
 
 /**
  * mk_send_message_to - Send a message to an instance
@@ -191,10 +150,10 @@ static int mk_message_send(struct mk_instance *instance, u32 msg_type,
  * Return: 0 on success, negative error code on failure.
  */
 int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
-		       void *payload, u32 payload_len)
+		       const void *payload, u32 payload_len)
 {
-	return mk_message_send(instance, msg_type, subtype, 0, 0, payload,
-			       payload_len);
+	return mk_ipi_send(instance, msg_type, subtype, 0, 0, payload,
+			   payload_len);
 }
 EXPORT_SYMBOL_GPL(mk_send_message_to);
 
@@ -211,7 +170,7 @@ EXPORT_SYMBOL_GPL(mk_send_message_to);
  * Return: 0 on success, negative error code on failure.
  */
 int mk_send_message(int instance_id, u32 msg_type, u32 subtype,
-		    void *payload, u32 payload_len)
+		    const void *payload, u32 payload_len)
 {
 	struct mk_instance *instance = mk_instance_find(instance_id);
 	int ret;
@@ -298,8 +257,8 @@ static int mk_request_begin(struct mk_request *r, struct mk_instance *to,
 	scoped_guard(raw_spinlock_irqsave, &mk_requests_lock)
 		list_add(&r->list, &mk_requests);
 
-	return mk_message_send(to, msg_type, subtype, r->seq, 0, payload,
-			       payload_len);
+	return mk_ipi_send(to, msg_type, subtype, r->seq, 0, payload,
+			   payload_len);
 }
 
 /* Off the list before the stack frame goes: a late reply finds nothing */
@@ -417,7 +376,7 @@ int mk_reply(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
 {
 	if (!seq)
 		return 0;
-	return mk_message_send(to, msg_type, subtype, seq, MK_MSG_REPLY, payload,
-			       payload_len);
+	return mk_ipi_send(to, msg_type, subtype, seq, MK_MSG_REPLY, payload,
+			   payload_len);
 }
 EXPORT_SYMBOL_GPL(mk_reply);

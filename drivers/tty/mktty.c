@@ -28,37 +28,12 @@
 #include <linux/tty.h>
 #include <linux/tty_flip.h>
 
-#define MKTTY_IPI_TYPE		0x4D4B5459U	/* "MKTY" */
-#define MKTTY_MAX_DATA		(MK_MAX_DATA_SIZE - 16)
+#define MKTTY_MAX_DATA		MK_MSG_MAX_PAYLOAD
 #define MKTTY_RX_BUF_SIZE	16384
 
+/* Subtypes of MK_MSG_TTY */
 #define MKTTY_MSG_INPUT		1	/* host -> spawn */
 #define MKTTY_MSG_OUTPUT	2	/* spawn -> host */
-
-struct mktty_message {
-	u32 type;
-	u32 console_id;
-	u32 len;
-	u32 reserved;
-	char data[MKTTY_MAX_DATA];
-};
-
-static_assert(sizeof(struct mktty_message) == MK_MAX_DATA_SIZE);
-
-#define MKTTY_HDR_SIZE		offsetof(struct mktty_message, data)
-
-/* The sender can still write the slot: the length returned is the one to use */
-static int mktty_msg_len(const struct mk_ipi_data *data, u32 type)
-{
-	const struct mktty_message *msg = (const void *)data->buffer;
-	u32 len;
-
-	if (data->data_size < MKTTY_HDR_SIZE || msg->type != type)
-		return -EINVAL;
-
-	len = READ_ONCE(msg->len);
-	return len <= MKTTY_MAX_DATA ? len : -EINVAL;
-}
 
 /*
  * Host side: a misc device, one connection per open file
@@ -193,24 +168,18 @@ static ssize_t mktty_host_write(struct file *filp, const char __user *buf,
 		return ret ?: count;
 	}
 
-	struct mktty_message *msg __free(kfree) = kmalloc_obj(*msg, GFP_KERNEL);
-	if (!msg)
+	u8 *data __free(kfree) = kmalloc(MKTTY_MAX_DATA, GFP_KERNEL);
+	if (!data)
 		return -ENOMEM;
-
-	msg->type = MKTTY_MSG_INPUT;
-	msg->console_id = 0;
-	msg->reserved = 0;
 
 	for (sent = 0; sent < count; sent += chunk) {
 		chunk = min(count - sent, MKTTY_MAX_DATA);
-		if (copy_from_user(msg->data, buf + sent, chunk)) {
+		if (copy_from_user(data, buf + sent, chunk)) {
 			ret = -EFAULT;
 			break;
 		}
-		msg->len = chunk;
 
-		ret = mk_ipi_send_by_id(id, msg, MKTTY_HDR_SIZE + chunk,
-					MKTTY_IPI_TYPE);
+		ret = mk_send_message(id, MK_MSG_TTY, MKTTY_MSG_INPUT, data, chunk);
 		if (ret < 0)
 			break;
 	}
@@ -244,39 +213,35 @@ static struct miscdevice mktty_host_miscdev = {
 	.fops	= &mktty_host_fops,
 };
 
-static void mktty_host_ipi_handler(struct mk_ipi_data *data,
-				   struct mk_instance *from, void *ctx)
+static void mktty_host_msg_handler(struct mk_instance *from, u32 msg_type,
+				   u32 subtype, u64 seq, void *payload,
+				   u32 len, void *ctx)
 {
-	const struct mktty_message *msg = (const void *)data->buffer;
 	struct mktty_host_conn *conn;
-	int len;
 
-	len = mktty_msg_len(data, MKTTY_MSG_OUTPUT);
-	if (len < 0)
+	if (subtype != MKTTY_MSG_OUTPUT)
 		return;
 
 	guard(spinlock_irqsave)(&mktty_host_conns_lock);
-	conn = mktty_find_conn(msg->console_id);
+	conn = mktty_find_conn(from->id);
 	if (!conn)
 		return;
 
-	kfifo_in(&conn->rx, msg->data, len);
+	kfifo_in(&conn->rx, payload, len);
 	wake_up_interruptible(&conn->wait);
 }
 
 static int __init mktty_host_init(void)
 {
-	struct mk_ipi_handler *handler;
 	int ret;
 
-	handler = multikernel_register_handler(mktty_host_ipi_handler, NULL,
-					       MKTTY_IPI_TYPE);
-	if (!handler)
-		return -ENOMEM;
+	ret = mk_register_msg_handler(MK_MSG_TTY, mktty_host_msg_handler, NULL);
+	if (ret)
+		return ret;
 
 	ret = misc_register(&mktty_host_miscdev);
 	if (ret)
-		multikernel_unregister_handler(handler);
+		mk_unregister_msg_handler(MK_MSG_TTY, mktty_host_msg_handler);
 	return ret;
 }
 
@@ -291,32 +256,24 @@ static struct tty_port mktty_spawn_port;
 static const struct tty_port_operations mktty_spawn_port_ops;
 
 /* Console and tty output can both come with interrupts off */
-static struct mktty_message mktty_spawn_msg;
-static DEFINE_SPINLOCK(mktty_spawn_msg_lock);
+static DEFINE_SPINLOCK(mktty_spawn_send_lock);
 
 static ssize_t mktty_spawn_send(const u8 *buf, size_t count)
 {
 	struct mk_instance *host = mk_parent();
-	struct mktty_message *msg = &mktty_spawn_msg;
 	size_t sent, chunk;
 	int ret = 0;
 
 	if (!host)
 		return -ENODEV;
 
-	guard(spinlock_irqsave)(&mktty_spawn_msg_lock);
-
-	msg->type = MKTTY_MSG_OUTPUT;
-	msg->console_id = mk_self->id;
-	msg->reserved = 0;
+	/* The chunks of one write go out together */
+	guard(spinlock_irqsave)(&mktty_spawn_send_lock);
 
 	for (sent = 0; sent < count; sent += chunk) {
 		chunk = min(count - sent, MKTTY_MAX_DATA);
-		msg->len = chunk;
-		memcpy(msg->data, buf + sent, chunk);
-
-		ret = mk_ipi_send(host, msg, MKTTY_HDR_SIZE + chunk,
-				  MKTTY_IPI_TYPE);
+		ret = mk_send_message_to(host, MK_MSG_TTY, MKTTY_MSG_OUTPUT,
+					 buf + sent, chunk);
 		if (ret < 0)
 			break;
 	}
@@ -358,15 +315,13 @@ static const struct tty_operations mktty_spawn_ops = {
 	.write_room	= mktty_spawn_write_room,
 };
 
-static void mktty_spawn_ipi_handler(struct mk_ipi_data *data,
-				    struct mk_instance *from, void *ctx)
+static void mktty_spawn_msg_handler(struct mk_instance *from, u32 msg_type,
+				    u32 subtype, u64 seq, void *payload,
+				    u32 len, void *ctx)
 {
-	const struct mktty_message *msg = (const void *)data->buffer;
 	struct tty_struct *tty;
-	int len;
 
-	len = mktty_msg_len(data, MKTTY_MSG_INPUT);
-	if (len < 0)
+	if (subtype != MKTTY_MSG_INPUT)
 		return;
 
 	/* Input nobody has the tty open for would pile up in the port */
@@ -374,7 +329,7 @@ static void mktty_spawn_ipi_handler(struct mk_ipi_data *data,
 	if (!tty)
 		return;
 
-	tty_insert_flip_string(&mktty_spawn_port, msg->data, len);
+	tty_insert_flip_string(&mktty_spawn_port, payload, len);
 	tty_flip_buffer_push(&mktty_spawn_port);
 	tty_kref_put(tty);
 }
@@ -415,7 +370,6 @@ early_initcall(mktty_spawn_console_init);
 
 static int __init mktty_spawn_init(void)
 {
-	struct mk_ipi_handler *handler;
 	struct tty_driver *driver;
 	int ret;
 
@@ -436,12 +390,9 @@ static int __init mktty_spawn_init(void)
 	mktty_spawn_port.ops = &mktty_spawn_port_ops;
 	tty_port_link_device(&mktty_spawn_port, driver, 0);
 
-	handler = multikernel_register_handler(mktty_spawn_ipi_handler, NULL,
-					       MKTTY_IPI_TYPE);
-	if (!handler) {
-		ret = -ENOMEM;
+	ret = mk_register_msg_handler(MK_MSG_TTY, mktty_spawn_msg_handler, NULL);
+	if (ret)
 		goto err_port;
-	}
 
 	ret = tty_register_driver(driver);
 	if (ret)
@@ -451,7 +402,7 @@ static int __init mktty_spawn_init(void)
 	return 0;
 
 err_handler:
-	multikernel_unregister_handler(handler);
+	mk_unregister_msg_handler(MK_MSG_TTY, mktty_spawn_msg_handler);
 err_port:
 	tty_port_destroy(&mktty_spawn_port);
 	tty_driver_kref_put(driver);

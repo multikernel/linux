@@ -90,22 +90,26 @@ static inline mk_phys_cpu_t mk_cpu_set_first(const struct mk_cpu_set *set)
  * What a kernel shares with one child instance
  */
 
-#define MK_MAX_DATA_SIZE 4096
-
 /* A power of 2 */
 #define MK_IPI_RING_SIZE 64
 
-struct mk_ipi_data {
-	u64 sender_cpu;		/* Physical ID */
-	unsigned int type;
-	size_t data_size;
-	char buffer[MK_MAX_DATA_SIZE];
+#define MK_MSG_SIZE		4096
+#define MK_MSG_MAX_PAYLOAD	(MK_MSG_SIZE - 24)
+
+/* A slot of the ring, which the sender fills in place */
+struct mk_message {
+	u32 data_size;		/* Header and payload; nonzero publishes the slot */
+	u32 msg_type;
+	u32 msg_subtype;
+	u32 flags;		/* MK_MSG_* */
+	u64 seq;		/* Of a request, echoed by its reply; 0 if none is awaited */
+	u8 payload[MK_MSG_MAX_PAYLOAD];
 };
 
 struct mk_ipi_ring {
 	atomic_t head;		/* Producer index */
 	atomic_t tail;		/* Consumer index */
-	struct mk_ipi_data entries[MK_IPI_RING_SIZE];
+	struct mk_message entries[MK_IPI_RING_SIZE];
 };
 
 /*
@@ -395,28 +399,6 @@ int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms);
 int mk_instance_force_halt(struct mk_instance *instance);
 int mk_fence_host(struct mk_instance *host);
 
-/*
- * IPI ring: raw data to a peer
- *
- * Each kernel numbers the kernels it talks to its own way, so @from, the
- * kernel whose ring the message came in on, is what an answer goes to,
- * never an ID the sender wrote into the message.
- */
-typedef void (*mk_ipi_callback_t)(struct mk_ipi_data *data, struct mk_instance *from,
-				  void *ctx);
-
-struct mk_ipi_handler;
-
-struct mk_ipi_handler *multikernel_register_handler(mk_ipi_callback_t callback,
-						    void *ctx,
-						    unsigned int ipi_type);
-void multikernel_unregister_handler(struct mk_ipi_handler *handler);
-
-/* Looking an instance up by ID takes a mutex; with a reference held, use mk_ipi_send() */
-int mk_ipi_send_by_id(int instance_id, void *data, size_t data_size, unsigned long type);
-int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
-		unsigned long type);
-
 void generic_multikernel_interrupt(void);
 
 /*
@@ -428,7 +410,7 @@ unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 			     const struct irq_affinity_desc *affinity);
 
 /*
- * Messages: typed, on top of the IPI ring
+ * Messages: typed, on the IPI ring
  */
 
 #define MK_MSG_IO           0x1000
@@ -436,6 +418,7 @@ unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 #define MK_MSG_SYSTEM       0x3000
 #define MK_MSG_NETWORK      0x5000
 #define MK_MSG_PCI          0x6000
+#define MK_MSG_TTY          0x7000
 
 /*
  * MK_MSG_IO is the architecture's: how an instance has its host route
@@ -448,16 +431,11 @@ unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 /* The message answers the request whose @seq it carries */
 #define MK_MSG_REPLY        BIT(0)
 
-struct mk_message {
-	u32 msg_type;
-	u32 msg_subtype;
-	u64 seq;		/* Of a request, echoed by its reply; 0 if none is awaited */
-	u32 payload_len;
-	u32 flags;		/* MK_MSG_* */
-	u8 payload[];
-};
-
 /*
+ * Each kernel numbers the kernels it talks to its own way, so @from, the
+ * kernel whose ring the message came in on, is what an answer goes to,
+ * never an ID the sender wrote into the message.
+ *
  * A non-zero @seq is a request: its sender waits for mk_reply() to @from
  * with that @seq. Replies themselves never reach a handler.
  */
@@ -467,9 +445,12 @@ typedef void (*mk_msg_handler_t)(struct mk_instance *from, u32 msg_type, u32 sub
 int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx);
 void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler);
 
+/* Callable with interrupts off, from a console write too */
+int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
+		       const void *payload, u32 payload_len);
 /* Looking an instance up by ID may sleep */
 int mk_send_message(int instance_id, u32 msg_type, u32 subtype,
-		    void *payload, u32 payload_len);
+		    const void *payload, u32 payload_len);
 
 /*
  * A request and its reply. The reply is matched to the request by the

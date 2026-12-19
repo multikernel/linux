@@ -252,10 +252,11 @@ void mk_ipi_rx_del(struct mk_instance *instance);
 /* Drain the message ring where the doorbell interrupt cannot be taken */
 void mk_ipi_poll(struct mk_instance *peer);
 bool mk_ipi_in_drain(void);
+int mk_ipi_send(struct mk_instance *instance, u32 msg_type, u32 subtype,
+		u64 seq, u32 flags, const void *payload, u32 payload_len);
 
 /* messaging.c */
-int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
-		       void *payload, u32 payload_len);
+void mk_message_receive(struct mk_message *msg, u32 size, struct mk_instance *from);
 int mk_instance_alloc_ring(struct mk_instance *instance);
 void mk_instance_free_ring(struct mk_instance *instance);
 

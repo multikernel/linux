@@ -10,7 +10,7 @@
  *
  * A CID is an instance ID as this kernel knows it, so its host is 0 and a
  * child is the ID it got here, whatever IDs the sender writes; see
- * mk_ipi_callback_t.
+ * mk_msg_handler_t.
  *
  * There is no flow control: a sender is never held back, and what a socket
  * has not read yet is queued without bound.
@@ -31,7 +31,7 @@
 #include <net/af_vsock.h>
 #include <net/sock.h>
 
-#define MK_VSOCK_MAX_PKT_SIZE	(MK_MAX_DATA_SIZE - sizeof(struct mk_message))
+#define MK_VSOCK_MAX_PKT_SIZE	MK_MSG_MAX_PAYLOAD
 #define MK_VSOCK_BUF_SIZE	SZ_64K
 
 static struct vsock_transport mk_transport;

@@ -12,25 +12,13 @@
 #include <linux/smp.h>
 #include <linux/percpu.h>
 #include <linux/ratelimit.h>
-#include <linux/rculist.h>
-#include <linux/mutex.h>
-#include <linux/slab.h>
 #include <linux/multikernel.h>
 #include <linux/kexec.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include "internal.h"
 
-struct mk_ipi_handler {
-	struct list_head list;
-	mk_ipi_callback_t callback;
-	void *context;
-	unsigned int ipi_type;
-};
-
-/* Walked under RCU by a drain, which runs with interrupts off */
-static LIST_HEAD(mk_handlers);
-static DEFINE_MUTEX(mk_handlers_lock);
+static_assert(sizeof(struct mk_message) == MK_MSG_SIZE);
 
 static DEFINE_PER_CPU(bool, mk_draining);
 static DEFINE_RATELIMIT_STATE(mk_ipi_full_rs, DEFAULT_RATELIMIT_INTERVAL, 1);
@@ -189,56 +177,6 @@ void mk_instance_free_ring(struct mk_instance *instance)
 }
 
 /**
- * multikernel_register_handler - Register the handler of an IPI type
- * @callback: Function to call for each message, with interrupts off
- * @ctx: Context pointer passed to the callback
- * @ipi_type: IPI type this handler should process
- *
- * Return: the handler, or NULL on failure.
- */
-struct mk_ipi_handler *multikernel_register_handler(mk_ipi_callback_t callback,
-						    void *ctx,
-						    unsigned int ipi_type)
-{
-	struct mk_ipi_handler *handler;
-
-	if (!callback)
-		return NULL;
-
-	handler = kzalloc_obj(*handler, GFP_KERNEL);
-	if (!handler)
-		return NULL;
-
-	handler->callback = callback;
-	handler->context = ctx;
-	handler->ipi_type = ipi_type;
-
-	guard(mutex)(&mk_handlers_lock);
-	list_add_rcu(&handler->list, &mk_handlers);
-	return handler;
-}
-EXPORT_SYMBOL_GPL(multikernel_register_handler);
-
-/**
- * multikernel_unregister_handler - Unregister the handler of an IPI type
- * @handler: Handler pointer returned from multikernel_register_handler
- *
- * The callback is not running any more when this returns. Must not be
- * called from a multikernel IPI callback.
- */
-void multikernel_unregister_handler(struct mk_ipi_handler *handler)
-{
-	if (!handler)
-		return;
-
-	scoped_guard(mutex, &mk_handlers_lock)
-		list_del_rcu(&handler->list);
-	synchronize_rcu();
-	kfree(handler);
-}
-EXPORT_SYMBOL_GPL(multikernel_unregister_handler);
-
-/**
  * mk_arm_force_halt - Post the force-halt marker for an instance
  * @instance: Instance about to be NMIed
  *
@@ -264,60 +202,37 @@ void mk_arm_force_halt(struct mk_instance *instance)
 }
 
 /**
- * mk_ipi_send_by_id - Send data to an instance known by its ID
- * @instance_id: Target multikernel instance ID
- * @data: Pointer to data to send
- * @data_size: Size of data
- * @type: User-defined type identifier
- *
- * Looking the ID up takes a mutex, so use mk_ipi_send() with interrupts
- * off.
- *
- * Return: 0 on success, negative error code on failure.
- */
-int mk_ipi_send_by_id(int instance_id, void *data, size_t data_size, unsigned long type)
-{
-	struct mk_instance *instance = mk_instance_find(instance_id);
-	int ret;
-
-	if (!instance)
-		return -EINVAL;
-
-	ret = mk_ipi_send(instance, data, data_size, type);
-	mk_instance_put(instance);
-	return ret;
-}
-
-/**
- * mk_ipi_send - Queue data on the ring to an instance and ring its doorbell
+ * mk_ipi_send - Write a message into the ring to an instance and ring its doorbell
  * @instance: Target instance, a reference held by the caller
- * @data: Pointer to data to send
- * @data_size: Size of data
- * @type: User-defined type identifier
+ * @msg_type: Message type
+ * @subtype: Message subtype
+ * @seq: Sequence number, see struct mk_message
+ * @flags: MK_MSG_*
+ * @payload: Payload, or NULL
+ * @payload_len: Length of @payload
  *
- * Does not sleep, so it can be called with interrupts off.
+ * Does not sleep, so consoles can send with interrupts off.
  *
  * Return: 0 on success, -EHOSTDOWN if @instance is not running, -ENOSPC
  * if its ring is full, or another negative error code.
  */
-int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
-		unsigned long type)
+int mk_ipi_send(struct mk_instance *instance, u32 msg_type, u32 subtype,
+		u64 seq, u32 flags, const void *payload, u32 payload_len)
 {
+	u32 data_size = offsetof(struct mk_message, payload) + payload_len;
 	struct mk_ipi_ring *ring;
-	struct mk_ipi_data *slot;
+	struct mk_message *slot;
 	unsigned int head, next_head, tail;
 
 	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE ||
 	    READ_ONCE(instance->chan.silent))
 		return -EHOSTDOWN;
-	if (data_size > MK_MAX_DATA_SIZE)
-		return -EINVAL;
+	if (payload_len > MK_MSG_MAX_PAYLOAD)
+		return -EMSGSIZE;
 
 	ring = READ_ONCE(instance->chan.tx);
-	if (!ring) {
-		pr_err("no IPI ring to instance %d\n", instance->id);
+	if (!ring)
 		return -ENODEV;
-	}
 
 	do {
 		head = mk_ring_idx(atomic_read(&ring->head));
@@ -342,10 +257,12 @@ int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
 	} while (atomic_cmpxchg(&ring->head, head, next_head) != head);
 
 	slot = &ring->entries[head];
-	slot->sender_cpu = arch_cpu_physical_id(smp_processor_id());
-	slot->type = type;
-	if (data && data_size > 0)
-		memcpy(slot->buffer, data, data_size);
+	slot->msg_type = msg_type;
+	slot->msg_subtype = subtype;
+	slot->flags = flags;
+	slot->seq = seq;
+	if (payload_len)
+		memcpy(slot->payload, payload, payload_len);
 
 	/*
 	 * data_size publishes the slot: the reader treats a zero as "the
@@ -359,25 +276,11 @@ int mk_ipi_send(struct mk_instance *instance, void *data, size_t data_size,
 	return 0;
 }
 
-static void mk_ipi_dispatch(struct mk_ipi_data *slot, struct mk_instance *from)
-{
-	unsigned long type = READ_ONCE(slot->type);
-	struct mk_ipi_handler *handler;
-
-	guard(rcu)();
-	list_for_each_entry_rcu(handler, &mk_handlers, list) {
-		if (handler->ipi_type == type) {
-			handler->callback(slot, from, handler->context);
-			return;
-		}
-	}
-}
-
 static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from)
 {
-	struct mk_ipi_data *slot;
+	struct mk_message *slot;
 	unsigned int head, tail;
-	size_t data_size;
+	u32 data_size;
 	int i;
 
 	/* Bounded, so that a peer that keeps sending cannot hold this CPU */
@@ -405,11 +308,7 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 		if (data_size == 0)
 			break;
 
-		if (data_size > MK_MAX_DATA_SIZE)
-			pr_warn_once("IPI slot %u has bad size %zu\n", tail,
-				     data_size);
-		else
-			mk_ipi_dispatch(slot, from);
+		mk_message_receive(slot, data_size, from);
 
 		/* Mark consumed so the slot reads as unpublished again */
 		slot->data_size = 0;
