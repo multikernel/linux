@@ -773,17 +773,12 @@ static struct notifier_block mk_netdev_label_nb = {
 	.notifier_call = mk_netdev_label_event,
 };
 
-/*
- * Before device_initcall, where the drivers that register netdevs run.
- * Also before x86's pci_subsys_init(), which links later, as its IRQ
- * setup and pcibios_init() want the root buses there.
- */
-static int __init mk_pcifront_init(void)
+void __init mk_pcifront_init(void)
 {
 	int ret;
 
 	if (!mk_parent())
-		return 0;
+		return;
 
 	ret = register_netdevice_notifier(&mk_netdev_label_nb);
 	if (ret)
@@ -792,6 +787,4 @@ static int __init mk_pcifront_init(void)
 	ret = platform_driver_register(&mk_pcifront_driver);
 	if (ret)
 		pr_err("No PCI for this instance: %d\n", ret);
-	return 0;
 }
-subsys_initcall(mk_pcifront_init);

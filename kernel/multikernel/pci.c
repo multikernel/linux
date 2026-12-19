@@ -8,6 +8,9 @@
  * lost.
  */
 
+#define pr_fmt(fmt) "mk_pci: " fmt
+
+#include <linux/init.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pci.h>
@@ -175,4 +178,25 @@ void mk_pci_bus_describe(struct pci_bus *bus, struct mk_pci_bus_desc *desc)
 	if (mk_pci_bus_coherent(bus))
 		desc->flags |= MK_PCI_BUS_COHERENT;
 	mk_pci_bus_windows(bus, desc);
+}
+
+/*
+ * Runs at subsys_initcall, which reaches a spawn's buses before
+ * device_initcall, where the drivers that register netdevs run, and
+ * before x86's pci_subsys_init(), which links later, as its IRQ setup
+ * and pcibios_init() want the root buses there.
+ */
+void __init mk_pci_init(void)
+{
+	int ret;
+
+	ret = mk_pciback_init();
+	if (ret)
+		pr_err("No config space served to instances: %d\n", ret);
+
+	ret = mk_lease_init();
+	if (ret)
+		pr_err("No PCI function can be lent: %d\n", ret);
+
+	mk_pcifront_init();
 }

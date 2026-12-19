@@ -396,7 +396,11 @@ int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn, u16 vendor,
 			     u16 device, const char *label,
 			     const struct mk_pci_bus_desc *desc);
 int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn);
+void mk_pcifront_init(void);
 #else
+static inline void mk_pcifront_init(void)
+{
+}
 static inline int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn,
 					   u16 vendor, u16 device,
 					   const char *label,
@@ -429,6 +433,8 @@ static inline int mk_dt_emit_pci_buses(void *fdt)
 /* lease.c */
 struct pci_dev;
 #ifdef CONFIG_PCI
+void mk_pci_init(void);
+int mk_lease_init(void);
 struct mk_lease *mk_lease_get(struct pci_dev *pdev);
 void mk_lease_put(struct mk_lease *lease);
 void mk_lease_leave(struct mk_lease *lease);
@@ -449,8 +455,12 @@ int mk_instance_allow_cpu_msi(struct mk_instance *instance, mk_phys_cpu_t cpu);
 void mk_instance_forbid_cpu_msi(struct mk_instance *instance, mk_phys_cpu_t cpu);
 
 /* pciback.c: config space of a leased function, served to its instance */
+int mk_pciback_init(void);
 int mk_pciback_lend(struct mk_instance *instance, struct pci_dev *pdev);
 #else
+static inline void mk_pci_init(void)
+{
+}
 static inline struct mk_lease *mk_lease_get(struct pci_dev *pdev)
 {
 	return NULL;

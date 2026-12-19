@@ -1048,6 +1048,8 @@ static int __init multikernel_init(void)
 		return ret;
 	}
 
+	mk_pci_init();
+
 	pr_info("Multikernel support initialized\n");
 	return 0;
 }

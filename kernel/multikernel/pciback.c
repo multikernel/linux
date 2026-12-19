@@ -558,9 +558,7 @@ int mk_pciback_lend(struct mk_instance *instance, struct pci_dev *pdev)
 	return devm_add_action_or_reset(&pdev->dev, mk_pciback_unlend, d);
 }
 
-/* Answers reach a spawn's front end from its first bus scan, at subsys_initcall */
-static int __init mk_pciback_init(void)
+int __init mk_pciback_init(void)
 {
 	return mk_register_msg_handler(MK_MSG_PCI, mk_pciback_msg_handler, NULL);
 }
-arch_initcall(mk_pciback_init);

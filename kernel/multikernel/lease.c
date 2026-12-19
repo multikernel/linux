@@ -631,8 +631,7 @@ int mk_instance_allow_cpu_msi(struct mk_instance *instance, mk_phys_cpu_t cpu)
 				      PAGE_SIZE, true);
 }
 
-static int __init mk_lease_init(void)
+int __init mk_lease_init(void)
 {
 	return pci_register_driver(&mk_lease_driver);
 }
-fs_initcall(mk_lease_init);
