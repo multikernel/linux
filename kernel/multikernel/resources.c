@@ -248,7 +248,7 @@ bool mk_pci_held(const struct mk_resources *res, u16 domain, u8 bus, u8 devfn)
  * @devfn: PCI device and function (combined)
  *
  * This kernel keeps no record of the functions it drives, so one of them
- * does not move to a holder: it appears there, once mk_pciback holds it.
+ * does not move to a holder: it appears there, once mk_lease holds it.
  *
  * Return: 0 on success, -EEXIST if a holder has it already, -ENODEV if
  * the function does not exist or is not held.

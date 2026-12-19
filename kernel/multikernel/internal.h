@@ -119,7 +119,7 @@ struct mk_pci_request {
 };
 
 /*
- * A PCI function this kernel let go of and holds with mk_pciback, which
+ * A PCI function this kernel let go of and holds with mk_lease, which
  * an instance may be lent: the record of who has it, see lease.c.
  */
 struct mk_lease {

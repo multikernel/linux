@@ -6,10 +6,10 @@
  *
  * A function moves between kernels by hotplug: mk_do_device_remove()
  * when this kernel stops driving it, mk_do_device_add() when it drives
- * it again. In between, the function is bound to mk_pciback, a driver
+ * it again. In between, the function is bound to mk_lease, a driver
  * that does nothing with it but hold it. No other driver of this kernel
  * can bind it, and where an IOMMU confines the DMA of instances,
- * mk_pciback owns the function's DMA, which leaves it in the IOMMU's
+ * mk_lease owns the function's DMA, which leaves it in the IOMMU's
  * blocking domain whenever no instance is using it.
  *
  * An instance uses a function under a lease, from the instance's start,
@@ -38,7 +38,7 @@
 
 #include "internal.h"
 
-#define MK_LEASE_DRIVER	"mk_pciback"
+#define MK_LEASE_DRIVER	"mk_lease"
 
 static struct pci_driver mk_lease_driver;
 
@@ -49,7 +49,8 @@ static struct pci_driver mk_lease_driver;
  */
 static DEFINE_SPINLOCK(mk_lease_data_lock);
 
-static bool mk_lease_bound(struct pci_dev *pdev)
+/* Whether this kernel let go of the function, lent or not */
+bool mk_lease_held(struct pci_dev *pdev)
 {
 	struct device_driver *drv = READ_ONCE(pdev->dev.driver);
 
@@ -61,7 +62,7 @@ struct mk_lease *mk_lease_get(struct pci_dev *pdev)
 	struct mk_lease *lease = NULL;
 
 	guard(spinlock)(&mk_lease_data_lock);
-	if (mk_lease_bound(pdev))
+	if (mk_lease_held(pdev))
 		lease = pci_get_drvdata(pdev);
 	if (lease)
 		kref_get(&lease->ref);
@@ -99,16 +100,10 @@ void mk_lease_leave(struct mk_lease *lease)
 	mk_lease_put(lease);
 }
 
-/* Whether this kernel let go of the function, lent or not */
-bool mk_lease_held(struct pci_dev *pdev)
-{
-	return mk_lease_bound(pdev);
-}
-
 /* Whether a driver of this kernel has the function, which it then cannot lend */
 bool mk_lease_driven(struct pci_dev *pdev)
 {
-	return READ_ONCE(pdev->dev.driver) && !mk_lease_bound(pdev);
+	return READ_ONCE(pdev->dev.driver) && !mk_lease_held(pdev);
 }
 
 static int mk_lease_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -210,7 +205,7 @@ int mk_lease_bind(struct pci_dev *pdev)
 	if (pci_is_bridge(pdev))
 		return -EINVAL;
 
-	if (mk_lease_bound(pdev))
+	if (mk_lease_held(pdev))
 		return 0;
 	if (pdev->dev.driver)
 		return -EBUSY;
@@ -487,7 +482,7 @@ int mk_instance_grant_devices(struct mk_instance *instance)
 
 /*
  * What an instance holds is what its leases say, whatever its list says
- * at the time: walk the functions mk_pciback has.
+ * at the time: walk the functions mk_lease has.
  */
 struct mk_lease_walk {
 	struct mk_instance *instance;

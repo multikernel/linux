@@ -18,7 +18,7 @@
  *
  * The IOMMU cannot tell the functions of an IOMMU group apart, so they
  * share one domain and one instance. The first lease to be granted
- * attaches the domain, once every function of the group that mk_pciback
+ * attaches the domain, once every function of the group that mk_lease
  * holds is the instance's, and the first lease to end takes it away,
  * which blocks the whole group before any function of it is reset. Each
  * lease has a lock of its own, so mk_iommu_lock is what keeps the domain
@@ -27,7 +27,7 @@
  * What this kernel keeps in a group, the bridge above its functions for
  * one, is never lent and does not count.
  *
- * Outside a lease the device's DMA belongs to mk_pciback, which holds
+ * Outside a lease the device's DMA belongs to mk_lease, which holds
  * every function this kernel let go of, and the device sits in the
  * IOMMU's blocking domain.
  *
@@ -154,11 +154,11 @@ static int mk_iommu_collect_unbound(struct device *dev, void *data)
 /**
  * mk_iommu_reprobe_group - Let the rest of a function's IOMMU group find
  * its drivers
- * @pdev: A function mk_pciback just took, or just let go of
+ * @pdev: A function mk_lease just took, or just let go of
  *
  * An IOMMU group has one DMA owner, while its functions change hands one
  * at a time. One that went ahead of the owner was left without a driver:
- * mk_pciback could not claim it next to a driver of this kernel, nor a
+ * mk_lease could not claim it next to a driver of this kernel, nor a
  * driver of this kernel use it next to the claim.
  */
 void mk_iommu_reprobe_group(struct pci_dev *pdev)
@@ -191,9 +191,9 @@ struct mk_iommu_grant {
 };
 
 /*
- * What this kernel kept in the group does no DMA, or mk_pciback could
+ * What this kernel kept in the group does no DMA, or mk_lease could
  * not have claimed the group: a bridge under its port driver, a function
- * without a driver. Only what mk_pciback holds can be another
+ * without a driver. Only what mk_lease holds can be another
  * instance's.
  *
  * A hot added function is not in its instance's list until the instance
@@ -298,7 +298,7 @@ static void mk_iommu_unconfine(void *data)
  *
  * Return: 0, or a negative error code, in which case the instance must
  * not have the device: it would either fault or roam. -EXDEV if
- * mk_pciback holds a function of the device's IOMMU group that is not the
+ * mk_lease holds a function of the device's IOMMU group that is not the
  * instance's.
  */
 int mk_iommu_confine(struct mk_instance *instance, struct pci_dev *pdev)
