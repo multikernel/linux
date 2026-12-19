@@ -1454,6 +1454,10 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 		ret = PTR_ERR(tx->dir_kn);
 		pr_err("Failed to create kernfs directory for transaction %d: %d\n",
 		       tx->id, ret);
+		if (mk_journal_revert(tx))
+			pr_err("Rollback tx%d: %d effect(s) of the transaction could not "
+			       "be reverted; the effects stay in place\n",
+			       tx->id, mk_journal_count(tx));
 		mk_overlay_tx_free(tx);
 		return ret;
 	}
@@ -1463,6 +1467,10 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 		pr_err("Failed to create attribute files for transaction %d: %d\n",
 		       tx->id, ret);
 		kernfs_remove(tx->dir_kn);
+		if (mk_journal_revert(tx))
+			pr_err("Rollback tx%d: %d effect(s) of the transaction could not "
+			       "be reverted; the effects stay in place\n",
+			       tx->id, mk_journal_count(tx));
 		mk_overlay_tx_free(tx);
 		return ret;
 	}
