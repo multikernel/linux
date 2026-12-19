@@ -1289,6 +1289,11 @@ void smp_send_stop(void)
 	}
 
 skip_ipi:
+	/*
+	 * This CPU stays on with SDEI masked, spinning in panic() or halted:
+	 * a successor fencing this kernel must not signal it the SDEI stop.
+	 */
+	mk_sdei_unreachable();
 	sdei_mask_local_cpu();
 }
 
