@@ -494,12 +494,12 @@ static void vduse_dev_reset(struct vduse_dev *dev)
 		vq->num = 0;
 		memset(&vq->state, 0, sizeof(vq->state));
 
-		spin_lock(&vq->kick_lock);
+		spin_lock_irq(&vq->kick_lock);
 		vq->kicked = false;
 		if (vq->kickfd)
 			eventfd_ctx_put(vq->kickfd);
 		vq->kickfd = NULL;
-		spin_unlock(&vq->kick_lock);
+		spin_unlock_irq(&vq->kick_lock);
 
 		spin_lock(&vq->irq_lock);
 		vq->cb.callback = NULL;
@@ -527,9 +527,12 @@ static int vduse_vdpa_set_vq_address(struct vdpa_device *vdpa, u16 idx,
 	return 0;
 }
 
+/* Also from a vDPA driver's hard interrupt handler */
 static void vduse_vq_kick(struct vduse_virtqueue *vq)
 {
-	spin_lock(&vq->kick_lock);
+	unsigned long flags;
+
+	spin_lock_irqsave(&vq->kick_lock, flags);
 	if (!vq->ready)
 		goto unlock;
 
@@ -538,7 +541,7 @@ static void vduse_vq_kick(struct vduse_virtqueue *vq)
 	else
 		vq->kicked = true;
 unlock:
-	spin_unlock(&vq->kick_lock);
+	spin_unlock_irqrestore(&vq->kick_lock, flags);
 }
 
 static void vduse_vq_kick_work(struct work_struct *work)
@@ -1094,7 +1097,7 @@ static int vduse_kickfd_setup(struct vduse_dev *dev,
 	} else if (eventfd->fd != VDUSE_EVENTFD_DEASSIGN)
 		return 0;
 
-	spin_lock(&vq->kick_lock);
+	spin_lock_irq(&vq->kick_lock);
 	if (vq->kickfd)
 		eventfd_ctx_put(vq->kickfd);
 	vq->kickfd = ctx;
@@ -1102,7 +1105,7 @@ static int vduse_kickfd_setup(struct vduse_dev *dev,
 		eventfd_signal(vq->kickfd);
 		vq->kicked = false;
 	}
-	spin_unlock(&vq->kick_lock);
+	spin_unlock_irq(&vq->kick_lock);
 
 	return 0;
 }
