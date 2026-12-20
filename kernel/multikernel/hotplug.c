@@ -571,8 +571,8 @@ static void mk_hotplug_work_fn(struct work_struct *work)
 }
 
 /*
- * Called in the interrupt a request arrived in, where none of it can be
- * done: hand it to a worker, which answers it.
+ * A request may wait for the kernel it came from, which the worker of its
+ * messages must not: hand it to a work of its own, which answers it.
  */
 static int mk_hotplug_queue(struct mk_instance *from, u32 operation, u64 seq,
 			    void *payload, u32 payload_len)
@@ -604,7 +604,7 @@ static int mk_hotplug_queue(struct mk_instance *from, u32 operation, u64 seq,
 	if (from != mk_parent())
 		return -EPERM;
 
-	hp = kmalloc_obj(*hp, GFP_ATOMIC);
+	hp = kmalloc_obj(*hp, GFP_KERNEL);
 	if (!hp)
 		return -ENOMEM;
 
@@ -646,7 +646,8 @@ int __init mk_hotplug_init(void)
 	int ret;
 
 	/* Register handler for resource management messages */
-	ret = mk_register_msg_handler(MK_MSG_RESOURCE, mk_resource_msg_handler, NULL);
+	ret = mk_register_msg_worker(MK_MSG_RESOURCE, NULL,
+				     mk_resource_msg_handler, NULL);
 	if (ret < 0) {
 		pr_err("Failed to register the message handler: %d\n", ret);
 		return ret;

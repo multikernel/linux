@@ -27,7 +27,6 @@
 #include <linux/slab.h>
 #include <linux/uio.h>
 #include <linux/virtio_vsock.h>
-#include <linux/workqueue.h>
 #include <net/af_vsock.h>
 #include <net/sock.h>
 
@@ -35,10 +34,6 @@
 #define MK_VSOCK_BUF_SIZE	SZ_64K
 
 static struct vsock_transport mk_transport;
-
-/* What the message handler received, for the work to deliver */
-static struct sk_buff_head mk_vsock_rx_queue;
-static struct workqueue_struct *mk_vsock_wq;
 
 /* What a socket received and has not read yet */
 struct mk_vsock_sock {
@@ -441,22 +436,6 @@ out:
 	kfree_skb(skb);
 }
 
-static void mk_vsock_rx_work_fn(struct work_struct *work)
-{
-	struct sk_buff_head pkts;
-	struct sk_buff *skb;
-
-	skb_queue_head_init(&pkts);
-	spin_lock_irq(&mk_vsock_rx_queue.lock);
-	skb_queue_splice_init(&mk_vsock_rx_queue, &pkts);
-	spin_unlock_irq(&mk_vsock_rx_queue.lock);
-
-	while ((skb = __skb_dequeue(&pkts)))
-		mk_vsock_rx_pkt(skb);
-}
-
-static DECLARE_WORK(mk_vsock_rx_work, mk_vsock_rx_work_fn);
-
 static void mk_vsock_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
 				 u64 seq, void *payload, u32 payload_len, void *ctx)
 {
@@ -466,12 +445,11 @@ static void mk_vsock_msg_handler(struct mk_instance *from, u32 msg_type, u32 sub
 	if (subtype != MK_NET_VSOCK_PKT || payload_len < sizeof(*hdr))
 		return;
 
-	skb = alloc_skb(payload_len, GFP_ATOMIC);
+	skb = alloc_skb(payload_len, GFP_KERNEL);
 	if (!skb)
 		return;
 	skb_put_data(skb, payload, payload_len);
 
-	/* Checked in the copy: the sender can still write the message */
 	hdr = virtio_vsock_hdr(skb);
 	if (le32_to_cpu(hdr->len) != payload_len - sizeof(*hdr)) {
 		kfree_skb(skb);
@@ -486,8 +464,7 @@ static void mk_vsock_msg_handler(struct mk_instance *from, u32 msg_type, u32 sub
 	hdr->src_cid = cpu_to_le64(from->id);
 	hdr->dst_cid = cpu_to_le64(mk_transport_get_local_cid());
 
-	skb_queue_tail(&mk_vsock_rx_queue, skb);
-	queue_work(mk_vsock_wq, &mk_vsock_rx_work);
+	mk_vsock_rx_pkt(skb);
 }
 
 static DEFINE_MUTEX(mk_vsock_stop_lock);
@@ -509,7 +486,7 @@ static int mk_vsock_instance_stopped(struct notifier_block *nb,
 	struct mk_instance *instance = data;
 
 	/* A late RESPONSE must not connect a socket after the reset */
-	flush_work(&mk_vsock_rx_work);
+	mk_message_flush(instance);
 
 	mutex_lock(&mk_vsock_stop_lock);
 	mk_vsock_stopped_cid = instance->id;
@@ -527,14 +504,10 @@ static int __init mk_vsock_transport_init(void)
 {
 	int ret;
 
-	skb_queue_head_init(&mk_vsock_rx_queue);
-	mk_vsock_wq = alloc_workqueue("mk_vsock_wq", WQ_UNBOUND, 0);
-	if (!mk_vsock_wq)
-		return -ENOMEM;
-
-	ret = mk_register_msg_handler(MK_MSG_NETWORK, mk_vsock_msg_handler, NULL);
+	ret = mk_register_msg_worker(MK_MSG_NETWORK, NULL, mk_vsock_msg_handler,
+				     NULL);
 	if (ret < 0)
-		goto err_wq;
+		return ret;
 
 	ret = vsock_core_register(&mk_transport, VSOCK_TRANSPORT_F_MULTIKERNEL);
 	if (ret < 0)
@@ -545,8 +518,6 @@ static int __init mk_vsock_transport_init(void)
 
 err_handler:
 	mk_unregister_msg_handler(MK_MSG_NETWORK, mk_vsock_msg_handler);
-err_wq:
-	destroy_workqueue(mk_vsock_wq);
 	return ret;
 }
 
@@ -555,8 +526,6 @@ static void __exit mk_vsock_transport_exit(void)
 	mk_unregister_stop_notifier(&mk_vsock_stop_nb);
 	vsock_core_unregister(&mk_transport);
 	mk_unregister_msg_handler(MK_MSG_NETWORK, mk_vsock_msg_handler);
-	destroy_workqueue(mk_vsock_wq);
-	skb_queue_purge(&mk_vsock_rx_queue);
 }
 
 module_init(mk_vsock_transport_init);

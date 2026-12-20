@@ -46,7 +46,6 @@
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
-#include <linux/workqueue.h>
 
 #include "internal.h"
 
@@ -77,13 +76,6 @@ static struct pci_dev *mk_msi_pdev(u32 domain, u32 rid)
 /*
  * Host side
  */
-
-struct mk_msi_work {
-	struct work_struct work;
-	struct mk_instance *instance;
-	u64 seq;
-	struct mk_io_msi_payload req;
-};
 
 /*
  * What a MAP resolved about a device, for the MOVEs that follow. The ITS
@@ -231,21 +223,22 @@ put:
 	return ret;
 }
 
-static void mk_msi_map_work(struct work_struct *work)
+static void mk_msi_map_worker(struct mk_instance *from, u32 msg_type, u32 subtype,
+			      u64 seq, void *payload, u32 payload_len, void *ctx)
 {
-	struct mk_msi_work *w = container_of(work, struct mk_msi_work, work);
-	struct mk_io_msi_payload *req = &w->req;
+	struct mk_io_msi_payload *req = payload;
 
-	req->result = mk_msi_map_for(w->instance, req);
+	if (subtype != MK_IO_MSI_MAP)
+		return;
+
+	req->result = mk_msi_map_for(from, req);
 	if (req->result < 0)
 		pr_err("Instance %d: no MSI for %04x:%02x:%02x.%x event %u: %d\n",
-		       w->instance->id, req->domain, PCI_BUS_NUM(req->rid),
+		       from->id, req->domain, PCI_BUS_NUM(req->rid),
 		       PCI_SLOT(req->rid), PCI_FUNC(req->rid), req->event,
 		       req->result);
 
-	mk_reply(w->instance, MK_MSG_IO, MK_IO_MSI_MAP, w->seq, req, sizeof(*req));
-	mk_instance_put(w->instance);
-	kfree(w);
+	mk_reply(from, MK_MSG_IO, MK_IO_MSI_MAP, seq, req, sizeof(*req));
 }
 
 /*
@@ -555,34 +548,21 @@ void mk_msi_proxy_rebind(void)
 	}
 }
 
-static void mk_msi_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
-			       u64 seq, void *payload, u32 payload_len, void *ctx)
+/* Takes what is too short too, so that the worker sees whole requests */
+static bool mk_msi_msg_fast(struct mk_instance *from, u32 msg_type, u32 subtype,
+			    u64 seq, void *payload, u32 payload_len, void *ctx)
 {
-	struct mk_io_msi_payload *p = payload;
-	struct mk_msi_work *w;
-
-	if (payload_len < sizeof(*p))
-		return;
-
-	switch (subtype) {
-	case MK_IO_MSI_MAP:
-		w = kzalloc_obj(*w, GFP_ATOMIC);
-		if (!w)
-			return;
-		w->instance = mk_instance_get(from);
-		w->seq = seq;
-		w->req = *p;
-		INIT_WORK(&w->work, mk_msi_map_work);
-		schedule_work(&w->work);
-		break;
-	case MK_IO_MSI_MOVE:
-		mk_msi_move(from, seq, p);
-		break;
-	}
+	if (payload_len < sizeof(struct mk_io_msi_payload))
+		return true;
+	if (subtype != MK_IO_MSI_MOVE)
+		return false;
+	mk_msi_move(from, seq, payload);
+	return true;
 }
 
 static int __init mk_msi_proxy_init(void)
 {
-	return mk_register_msg_handler(MK_MSG_IO, mk_msi_msg_handler, NULL);
+	return mk_register_msg_worker(MK_MSG_IO, mk_msi_msg_fast,
+				      mk_msi_map_worker, NULL);
 }
 fs_initcall(mk_msi_proxy_init);

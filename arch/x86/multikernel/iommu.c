@@ -31,8 +31,6 @@
 #include <linux/multikernel.h>
 #include <linux/of.h>
 #include <linux/pci.h>
-#include <linux/slab.h>
-#include <linux/workqueue.h>
 #include <asm/multikernel.h>
 
 #include "iommu.h"
@@ -147,47 +145,21 @@ int mk_irte_write(u64 unit, u32 index, u32 mask, u64 low, u64 high)
 	return ret ? ret : result;
 }
 
-struct mk_irte_work {
-	struct work_struct work;
-	struct mk_instance *from;
-	u64 seq;
-	struct mk_irte_payload req;
-};
-
-static void mk_irte_work_fn(struct work_struct *work)
+static void mk_iommu_msg_worker(struct mk_instance *from, u32 msg_type, u32 subtype,
+				u64 seq, void *payload, u32 payload_len, void *ctx)
 {
-	struct mk_irte_work *w = container_of(work, struct mk_irte_work, work);
 	int result;
 
-	result = mk_iommu_vtd() ? mk_dmar_irte_apply(w->from, &w->req) :
-				  mk_amd_vi_irte_apply(w->from, &w->req);
-	mk_reply(w->from, MK_MSG_IO, MK_IO_IRTE_WRITE, w->seq, &result,
-		 sizeof(result));
-	mk_instance_put(w->from);
-	kfree(w);
-}
-
-static void mk_iommu_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
-				 u64 seq, void *payload, u32 payload_len, void *ctx)
-{
-	struct mk_irte_payload *p = payload;
-	struct mk_irte_work *w;
-
-	if (subtype != MK_IO_IRTE_WRITE || payload_len < sizeof(*p))
+	if (subtype != MK_IO_IRTE_WRITE || payload_len < sizeof(struct mk_irte_payload))
 		return;
 
-	w = kzalloc_obj(*w, GFP_ATOMIC);
-	if (!w)
-		return;
-	w->from = mk_instance_get(from);
-	w->seq = seq;
-	w->req = *p;
-	INIT_WORK(&w->work, mk_irte_work_fn);
-	schedule_work(&w->work);
+	result = mk_iommu_vtd() ? mk_dmar_irte_apply(from, payload) :
+				  mk_amd_vi_irte_apply(from, payload);
+	mk_reply(from, MK_MSG_IO, MK_IO_IRTE_WRITE, seq, &result, sizeof(result));
 }
 
 static int __init mk_iommu_init(void)
 {
-	return mk_register_msg_handler(MK_MSG_IO, mk_iommu_msg_handler, NULL);
+	return mk_register_msg_worker(MK_MSG_IO, NULL, mk_iommu_msg_worker, NULL);
 }
 fs_initcall(mk_iommu_init);

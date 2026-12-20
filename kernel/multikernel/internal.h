@@ -256,7 +256,9 @@ int mk_ipi_send(struct mk_instance *instance, u32 msg_type, u32 subtype,
 		u64 seq, u32 flags, const void *payload, u32 payload_len);
 
 /* messaging.c */
-void mk_message_receive(struct mk_message *msg, u32 size, struct mk_instance *from);
+bool mk_message_receive(struct mk_message *msg, u32 size, struct mk_instance *from);
+int mk_message_defer_init(struct mk_instance *from);
+void mk_message_defer_free(struct mk_instance *from);
 int mk_instance_alloc_ring(struct mk_instance *instance);
 void mk_instance_free_ring(struct mk_instance *instance);
 

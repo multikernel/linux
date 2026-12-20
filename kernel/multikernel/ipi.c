@@ -168,6 +168,7 @@ void mk_instance_free_ring(struct mk_instance *instance)
 		irq_dispose_mapping(instance->chan.irq);
 		instance->chan.irq = 0;
 	}
+	mk_message_defer_free(instance);
 	mk_doorbell_destroy(instance);
 	mk_pool_mem_zfree(instance->chan.phys, sizeof(struct mk_shared_data));
 	mk_channel_close(&instance->chan);
@@ -308,7 +309,9 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 		if (data_size == 0)
 			break;
 
-		mk_message_receive(slot, data_size, from);
+		/* No room for it yet: the worker comes back for it */
+		if (!mk_message_receive(slot, data_size, from))
+			break;
 
 		/* Mark consumed so the slot reads as unpublished again */
 		slot->data_size = 0;
@@ -344,6 +347,9 @@ int mk_ipi_request_irq(struct mk_instance *peer)
 
 	if (peer->chan.irq)
 		return 0;
+	ret = mk_message_defer_init(peer);
+	if (ret)
+		return ret;
 	irq = mk_doorbell_irq(peer, MK_DOORBELL_LINE_MSG, NULL);
 	if (!irq)
 		return -ENOMEM;

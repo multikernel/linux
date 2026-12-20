@@ -14,6 +14,8 @@
 #include <linux/rculist.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
+#include <linux/srcu.h>
+#include <linux/workqueue.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -25,23 +27,124 @@ struct mk_msg_type_handler {
 	struct list_head list;
 	u32 msg_type;
 	mk_msg_handler_t msg_handler;
+	mk_msg_fast_t fast;
+	mk_msg_handler_t worker;
 	void *context;
 };
 
-/* Walked under RCU by a drain, which runs with interrupts off */
+/*
+ * Walked under RCU by a drain, which runs with interrupts off, and under
+ * SRCU by the work that runs the workers, which may sleep.
+ */
 static LIST_HEAD(mk_msg_type_handlers);
+DEFINE_STATIC_SRCU(mk_msg_workers_srcu);
 static DEFINE_MUTEX(mk_msg_type_handlers_lock);
 
 static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
 				const void *reply, u32 reply_len);
+
+/* In the drain of @from, which is the only one to add */
+static bool mk_message_defer(struct mk_instance *from, struct mk_message *msg,
+			     u32 size)
+{
+	struct mk_deferred *d = &from->chan.deferred;
+	unsigned int head = d->head;
+	struct mk_message *copy;
+
+	if (head - READ_ONCE(d->tail) >= MK_IPI_RING_SIZE)
+		return false;
+
+	copy = &d->msgs[head % MK_IPI_RING_SIZE];
+	memcpy(copy, msg, size);
+	copy->data_size = size;
+	/* Pairs with the load_acquire in mk_message_work() */
+	smp_store_release(&d->head, head + 1);
+	queue_work(system_unbound_wq, &d->work);
+	return true;
+}
+
+static void mk_message_work_one(struct mk_instance *from, struct mk_message *msg)
+{
+	u32 payload_len = msg->data_size - offsetof(struct mk_message, payload);
+	struct mk_msg_type_handler *type_handler;
+	int idx = srcu_read_lock(&mk_msg_workers_srcu);
+
+	list_for_each_entry_srcu(type_handler, &mk_msg_type_handlers, list,
+				 srcu_read_lock_held(&mk_msg_workers_srcu)) {
+		if (type_handler->msg_type != msg->msg_type)
+			continue;
+		if (type_handler->worker)
+			type_handler->worker(from, msg->msg_type,
+					     msg->msg_subtype, msg->seq,
+					     payload_len ? msg->payload : NULL,
+					     payload_len, type_handler->context);
+		break;
+	}
+	srcu_read_unlock(&mk_msg_workers_srcu, idx);
+}
+
+static void mk_message_work(struct work_struct *work)
+{
+	struct mk_instance *from = container_of(work, struct mk_instance,
+						chan.deferred.work);
+	struct mk_deferred *d = &from->chan.deferred;
+	unsigned int tail = d->tail;
+
+	/* Pairs with the store_release in mk_message_defer() */
+	while (tail != smp_load_acquire(&d->head)) {
+		mk_message_work_one(from, &d->msgs[tail % MK_IPI_RING_SIZE]);
+		WRITE_ONCE(d->tail, ++tail);
+	}
+
+	/* A drain that found no room here left the rest in the ring */
+	mk_ipi_poll(from);
+}
+
+int mk_message_defer_init(struct mk_instance *from)
+{
+	struct mk_deferred *d = &from->chan.deferred;
+
+	if (d->msgs)
+		return 0;
+	d->msgs = kvcalloc(MK_IPI_RING_SIZE, sizeof(*d->msgs), GFP_KERNEL);
+	if (!d->msgs)
+		return -ENOMEM;
+	INIT_WORK(&d->work, mk_message_work);
+	return 0;
+}
+
+/* The message line of @from is gone: nothing drains its ring any more */
+void mk_message_defer_free(struct mk_instance *from)
+{
+	struct mk_deferred *d = &from->chan.deferred;
+
+	if (!d->msgs)
+		return;
+	cancel_work_sync(&d->work);
+	kvfree(d->msgs);
+	d->msgs = NULL;
+}
+
+/**
+ * mk_message_flush - Wait for the workers of what an instance has sent
+ * @from: The instance, which is not drained any more
+ */
+void mk_message_flush(struct mk_instance *from)
+{
+	if (from->chan.deferred.msgs)
+		flush_work(&from->chan.deferred.work);
+}
+EXPORT_SYMBOL_GPL(mk_message_flush);
 
 /**
  * mk_message_receive - Hand a message in a ring slot to its handler
  * @msg: The slot, which its sender can still write
  * @size: Its size, as the drain read it once
  * @from: The kernel whose ring it came in on
+ *
+ * Return: false if the message has to stay in its slot for now.
  */
-void mk_message_receive(struct mk_message *msg, u32 size,
+bool mk_message_receive(struct mk_message *msg, u32 size,
 			struct mk_instance *from)
 {
 	u32 msg_type = READ_ONCE(msg->msg_type);
@@ -51,43 +154,46 @@ void mk_message_receive(struct mk_message *msg, u32 size,
 	if (size < offsetof(struct mk_message, payload) || size > sizeof(*msg)) {
 		pr_warn_ratelimited("message 0x%x of %u bytes dropped\n",
 				    msg_type, size);
-		return;
+		return true;
 	}
 	payload_len = size - offsetof(struct mk_message, payload);
 
 	if (READ_ONCE(msg->flags) & MK_MSG_REPLY) {
 		mk_request_complete(from, msg_type, READ_ONCE(msg->seq),
 				    msg->payload, payload_len);
-		return;
+		return true;
 	}
 
 	guard(rcu)();
 	list_for_each_entry_rcu(type_handler, &mk_msg_type_handlers, list) {
+		void *payload = payload_len ? msg->payload : NULL;
+		u32 subtype = READ_ONCE(msg->msg_subtype);
+		void *ctx = type_handler->context;
+		u64 seq = READ_ONCE(msg->seq);
+
 		if (type_handler->msg_type != msg_type)
 			continue;
-		type_handler->msg_handler(from, msg_type,
-					  READ_ONCE(msg->msg_subtype),
-					  READ_ONCE(msg->seq),
-					  payload_len ? msg->payload : NULL,
-					  payload_len, type_handler->context);
-		return;
+		if (type_handler->msg_handler) {
+			type_handler->msg_handler(from, msg_type, subtype, seq,
+						  payload, payload_len, ctx);
+			return true;
+		}
+		if (type_handler->fast &&
+		    type_handler->fast(from, msg_type, subtype, seq, payload,
+				       payload_len, ctx))
+			return true;
+		return mk_message_defer(from, msg, size);
 	}
+	return true;
 }
 
-/**
- * mk_register_msg_handler - Register the handler of a message type
- * @msg_type: Message type to handle
- * @handler: Handler function, called with interrupts off
- * @ctx: Context pointer passed to @handler
- *
- * Return: 0 on success, -EEXIST if the type has a handler, or another
- * negative error code.
- */
-int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx)
+static int mk_msg_type_register(u32 msg_type, mk_msg_handler_t handler,
+				mk_msg_fast_t fast, mk_msg_handler_t worker,
+				void *ctx)
 {
 	struct mk_msg_type_handler *type_handler;
 
-	if (!handler)
+	if (!handler && !worker)
 		return -EINVAL;
 
 	guard(mutex)(&mk_msg_type_handlers_lock);
@@ -103,16 +209,63 @@ int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx)
 
 	type_handler->msg_type = msg_type;
 	type_handler->msg_handler = handler;
+	type_handler->fast = fast;
+	type_handler->worker = worker;
 	type_handler->context = ctx;
 	list_add_rcu(&type_handler->list, &mk_msg_type_handlers);
 	return 0;
 }
+
+/**
+ * mk_register_msg_handler - Register the handler of a message type
+ * @msg_type: Message type to handle
+ * @handler: Handler function
+ * @ctx: Context pointer passed to @handler
+ *
+ * @handler runs where the message arrives: in an interrupt that is never
+ * threaded, or under the raw locks of a kernel that polls for a reply. It
+ * cannot allocate or take a lock that sleeps on any configuration; what
+ * needs to has mk_register_msg_worker().
+ *
+ * Return: 0 on success, -EEXIST if the type has a handler, or another
+ * negative error code.
+ */
+int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx)
+{
+	if (!handler)
+		return -EINVAL;
+	return mk_msg_type_register(msg_type, handler, NULL, NULL, ctx);
+}
 EXPORT_SYMBOL_GPL(mk_register_msg_handler);
+
+/**
+ * mk_register_msg_worker - Register a handler that may sleep
+ * @msg_type: Message type to handle
+ * @fast: Takes the messages it can where they arrive, or NULL
+ * @worker: Handles the others in a worker, on a copy the sender cannot write
+ * @ctx: Context pointer passed to both
+ *
+ * The messages of one instance reach @worker in the order they were sent,
+ * one at a time. While it runs, those behind it wait, and once as many
+ * wait as the ring holds, so does everything else the instance sends,
+ * replies included: @worker must not wait for the instance it works for.
+ *
+ * Return: 0 on success, -EEXIST if the type has a handler, or another
+ * negative error code.
+ */
+int mk_register_msg_worker(u32 msg_type, mk_msg_fast_t fast,
+			   mk_msg_handler_t worker, void *ctx)
+{
+	if (!worker)
+		return -EINVAL;
+	return mk_msg_type_register(msg_type, NULL, fast, worker, ctx);
+}
+EXPORT_SYMBOL_GPL(mk_register_msg_worker);
 
 /**
  * mk_unregister_msg_handler - Unregister the handler of a message type
  * @msg_type: Message type
- * @handler: The handler registered for it
+ * @handler: The handler registered for it, or the worker
  *
  * The handler is not running any more when this returns. Must not be
  * called from a message handler.
@@ -124,7 +277,8 @@ void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler)
 	scoped_guard(mutex, &mk_msg_type_handlers_lock) {
 		list_for_each_entry(type_handler, &mk_msg_type_handlers, list) {
 			if (type_handler->msg_type == msg_type &&
-			    type_handler->msg_handler == handler) {
+			    (type_handler->msg_handler == handler ||
+			     type_handler->worker == handler)) {
 				list_del_rcu(&type_handler->list);
 				goto found;
 			}
@@ -133,6 +287,7 @@ void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler)
 	}
 found:
 	synchronize_rcu();
+	synchronize_srcu(&mk_msg_workers_srcu);
 	kfree(type_handler);
 }
 EXPORT_SYMBOL_GPL(mk_unregister_msg_handler);

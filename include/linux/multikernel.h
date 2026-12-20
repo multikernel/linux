@@ -235,6 +235,7 @@ struct mk_doorbell_rx;
  * @db_rx: the doorbell lines it takes
  * @doorbell: what it keeps for the lines it takes
  * @irq: the message line, MK_DOORBELL_LINE_MSG
+ * @deferred: messages taken off @rx for handlers that run in a worker
  * @rx_on: @rx is drained: for a child, only while it runs
  * @silent: the peer halted or left a request unanswered, and nothing more
  *	    is sent to it
@@ -245,6 +246,17 @@ struct mk_doorbell_rx;
  * channel is opened, and no user of one has to ask. There is none while
  * the pointers are NULL.
  */
+/*
+ * Filled by the drain of the ring, emptied by the work. As large as the
+ * ring, and never allocated from where a message arrives.
+ */
+struct mk_deferred {
+	struct mk_message *msgs;
+	unsigned int head;
+	unsigned int tail;
+	struct work_struct work;
+};
+
 struct mk_channel {
 	struct mk_ipi_ring *tx;
 	struct mk_ipi_ring *rx;
@@ -252,6 +264,7 @@ struct mk_channel {
 	struct mk_doorbell_dir *db_rx;
 	struct mk_doorbell_rx *doorbell;
 	unsigned int irq;
+	struct mk_deferred deferred;
 	bool rx_on;
 	bool silent;
 	phys_addr_t phys;
@@ -442,7 +455,14 @@ unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 typedef void (*mk_msg_handler_t)(struct mk_instance *from, u32 msg_type, u32 subtype,
 				 u64 seq, void *payload, u32 payload_len, void *ctx);
 
+/* Returns whether it took the message; if not, the worker gets it */
+typedef bool (*mk_msg_fast_t)(struct mk_instance *from, u32 msg_type, u32 subtype,
+			      u64 seq, void *payload, u32 payload_len, void *ctx);
+
 int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx);
+int mk_register_msg_worker(u32 msg_type, mk_msg_fast_t fast,
+			   mk_msg_handler_t worker, void *ctx);
+void mk_message_flush(struct mk_instance *from);
 void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler);
 
 /* Callable with interrupts off, from a console write too */
