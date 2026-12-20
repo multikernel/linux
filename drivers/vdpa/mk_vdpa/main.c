@@ -124,7 +124,7 @@ static void mk_vdpa_warn(struct mk_vdpa *mdev)
 static void mk_vdpa_halt(struct mk_vdpa *mdev)
 {
 	lockdep_assert_held(&mdev->lock);
-	mk_vdpa_mem_allow(mdev, NULL, 0);
+	mk_vdpa_mem_allow(mdev, NULL);
 	if (vdpa_reset(mdev->vdpa, 0))
 		mk_vdpa_warn(mdev);
 	mk_vdpa_mem_zap(mdev, 0, 0);
@@ -142,7 +142,7 @@ static void mk_vdpa_fail(struct mk_vdpa *mdev)
 
 	lockdep_assert_held(&mdev->lock);
 	mk_vdpa_warn(mdev);
-	mk_vdpa_mem_allow(mdev, NULL, 0);
+	mk_vdpa_mem_allow(mdev, NULL);
 	mk_vdpa_mem_zap(mdev, 0, 0);
 	mdev->started = false;
 	WRITE_ONCE(entry->status, READ_ONCE(entry->status) | VIRTIO_CONFIG_S_NEEDS_RESET);
@@ -164,7 +164,7 @@ static int mk_vdpa_start(struct mk_virtio_hdev *hdev)
 				(mdev->device_features & BIT_ULL(VIRTIO_F_ACCESS_PLATFORM)));
 	if (ret)
 		goto fail;
-	mk_vdpa_mem_allow_instance(mdev);
+	mk_vdpa_mem_allow(mdev, hdev->instance);
 	ret = mk_vdpa_mem_set_map(mdev);
 	if (ret)
 		goto fail;
@@ -241,12 +241,15 @@ static void mk_vdpa_memory_added(struct mk_virtio_hdev *hdev, phys_addr_t start,
 	guard(mutex)(&mdev->lock);
 	if (!mdev->started)
 		return;
-	mk_vdpa_mem_allow_instance(mdev);
+	mk_vdpa_mem_allow(mdev, hdev->instance);
 	if (mk_vdpa_mem_set_map(mdev))
 		mk_vdpa_fail(mdev);
 }
 
-/* The process hears of the removal first, so that its I/O on it can end */
+/*
+ * The range is already out of what the memory file allows. The process
+ * hears of the removal first, so that its I/O on it can end.
+ */
 static void mk_vdpa_memory_removing(struct mk_virtio_hdev *hdev, phys_addr_t start,
 				    size_t size)
 {
@@ -256,7 +259,6 @@ static void mk_vdpa_memory_removing(struct mk_virtio_hdev *hdev, phys_addr_t sta
 	guard(mutex)(&mdev->lock);
 	if (!mdev->started)
 		return;
-	mk_vdpa_mem_drop(mdev, start, size);
 	ret = mk_vdpa_mem_set_map(mdev);
 	mk_vdpa_mem_zap(mdev, start, size);
 	if (ret)

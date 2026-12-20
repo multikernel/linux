@@ -592,6 +592,13 @@ int mk_doorbell_block_alloc(struct mk_instance *child);
 void mk_doorbell_reset(struct mk_instance *child);
 void mk_doorbell_destroy(struct mk_instance *peer);
 
+/* grant.c: an instance's memory, mapped here */
+int mk_grant_add(struct mk_instance *instance, phys_addr_t start, size_t size);
+int mk_grant_close(struct mk_instance *instance, phys_addr_t start, size_t size);
+void mk_grant_reopen(struct mk_instance *instance, phys_addr_t start, size_t size);
+void mk_grant_remove(struct mk_instance *instance, phys_addr_t start, size_t size);
+void mk_grant_free(struct mk_instance *instance);
+
 /* virtio_host.c: the table shared with a spawn and the host-side device model */
 int mk_virtio_table_alloc(struct mk_instance *instance);
 void mk_virtio_table_reset(struct mk_instance *instance);

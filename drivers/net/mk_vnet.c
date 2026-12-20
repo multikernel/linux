@@ -45,10 +45,11 @@
 			  BIT_ULL(VIRTIO_NET_F_GUEST_TSO4) |		\
 			  BIT_ULL(VIRTIO_NET_F_GUEST_TSO6))
 
-/* A virtqueue of the spawn, reached through the map of its memory */
+/* A virtqueue of the spawn, reached in its memory */
 struct mk_vnet_queue {
 	struct vringh vrh;
-	struct mk_virtio_map *map;
+	struct mk_virtio_vring ring;
+	struct mk_instance *instance;
 	struct vringh_kiov iov;		/* the chain at hand */
 	struct kvec *kvec;
 	struct vring_used_elem *used;	/* completed, not yet published */
@@ -60,7 +61,7 @@ struct mk_vnet {
 	struct net_device *ndev;
 	struct mk_virtio_hdev *hdev;
 	struct napi_struct napi;
-	struct mk_virtio_map *map;	/* set while started, under rx_lock */
+	bool started;			/* the rings are held; under rx_lock */
 	struct mk_vnet_queue rx;	/* MK_VNET_RXQ: host writes */
 	struct mk_vnet_queue tx;	/* MK_VNET_TXQ: host reads */
 	spinlock_t rx_lock;		/* host transmit into the spawn's RX ring */
@@ -84,7 +85,7 @@ static bool mk_vnet_getrange(struct vringh *vrh, u64 addr,
 {
 	struct mk_vnet_queue *q = container_of(vrh, struct mk_vnet_queue, vrh);
 
-	return mk_virtio_map_range(q->map, addr, range);
+	return mk_grant_range(q->instance, addr, range);
 }
 
 /*
@@ -236,7 +237,7 @@ static netdev_tx_t mk_vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 
 	spin_lock(&vn->rx_lock);
 	/* Stopped, with a frame that was already past the queue's own stop */
-	if (!vn->map) {
+	if (!vn->started) {
 		spin_unlock(&vn->rx_lock);
 		goto drop;
 	}
@@ -932,56 +933,56 @@ static void mk_vnet_unbind(struct mk_virtio_hdev *hdev)
 	hdev->priv = NULL;
 }
 
-static int mk_vnet_queue_init(struct mk_vnet *vn, struct mk_vnet_queue *q,
-			      struct mk_virtio_map *map, unsigned int queue)
-{
-	struct vring vr;
-	int ret;
-
-	ret = mk_virtio_hdev_vring(vn->hdev, map, queue, &vr);
-	if (ret)
-		return ret;
-
-	q->kvec = kcalloc(vr.num, sizeof(*q->kvec), GFP_KERNEL);
-	q->used = kcalloc(vr.num, sizeof(*q->used), GFP_KERNEL);
-	if (!q->kvec || !q->used) {
-		kfree(q->kvec);
-		kfree(q->used);
-		return -ENOMEM;
-	}
-	vringh_init_kern(&q->vrh, mk_vnet_negotiated(vn), vr.num, true,
-			 vr.desc, vr.avail, vr.used);
-	vringh_kiov_init(&q->iov, q->kvec, vr.num);
-	q->map = map;
-	q->nused = 0;
-	q->broken = false;
-	return 0;
-}
-
 static void mk_vnet_queue_cleanup(struct mk_vnet_queue *q)
 {
 	vringh_kiov_cleanup(&q->iov);
 	kfree(q->kvec);
 	kfree(q->used);
+	mk_virtio_vring_put(&q->ring);
 	memset(q, 0, sizeof(*q));
+}
+
+static int mk_vnet_queue_init(struct mk_vnet *vn, struct mk_vnet_queue *q,
+			      unsigned int queue)
+{
+	struct vring *vr = &q->ring.vr;
+	int ret;
+
+	ret = mk_virtio_vring_get(vn->hdev, queue, &q->ring);
+	if (ret)
+		return ret;
+
+	q->kvec = kcalloc(vr->num, sizeof(*q->kvec), GFP_KERNEL);
+	q->used = kcalloc(vr->num, sizeof(*q->used), GFP_KERNEL);
+	if (!q->kvec || !q->used) {
+		mk_vnet_queue_cleanup(q);
+		return -ENOMEM;
+	}
+	vringh_init_kern(&q->vrh, mk_vnet_negotiated(vn), vr->num, true,
+			 vr->desc, vr->avail, vr->used);
+	vringh_kiov_init(&q->iov, q->kvec, vr->num);
+	q->instance = vn->hdev->instance;
+	q->nused = 0;
+	q->broken = false;
+	return 0;
 }
 
 static int mk_vnet_start(struct mk_virtio_hdev *hdev)
 {
 	struct mk_vnet *vn = hdev->priv;
-	struct mk_virtio_map *map;
 	int ret;
 
-	map = mk_virtio_hdev_map(hdev);
-	if (IS_ERR(map))
-		return PTR_ERR(map);
-	ret = mk_vnet_queue_init(vn, &vn->rx, map, MK_VNET_RXQ);
+	ret = mk_vnet_queue_init(vn, &vn->rx, MK_VNET_RXQ);
 	if (ret)
-		goto err_unmap;
-	ret = mk_vnet_queue_init(vn, &vn->tx, map, MK_VNET_TXQ);
-	if (ret)
-		goto err_rx;
-	vn->map = map;
+		return ret;
+	ret = mk_vnet_queue_init(vn, &vn->tx, MK_VNET_TXQ);
+	if (ret) {
+		mk_vnet_queue_cleanup(&vn->rx);
+		return ret;
+	}
+	spin_lock_bh(&vn->rx_lock);
+	vn->started = true;
+	spin_unlock_bh(&vn->rx_lock);
 
 	vn->max_frame = mk_vnet_negotiated(vn) & (BIT_ULL(VIRTIO_NET_F_HOST_TSO4) |
 						  BIT_ULL(VIRTIO_NET_F_HOST_TSO6)) ?
@@ -997,31 +998,22 @@ static int mk_vnet_start(struct mk_virtio_hdev *hdev)
 	/* Level-triggered: the driver may have queued before we started */
 	napi_schedule(&vn->napi);
 	return 0;
-
-err_rx:
-	mk_vnet_queue_cleanup(&vn->rx);
-err_unmap:
-	mk_virtio_unmap(map);
-	return ret;
 }
 
 static void mk_vnet_stop(struct mk_virtio_hdev *hdev)
 {
 	struct mk_vnet *vn = hdev->priv;
-	struct mk_virtio_map *map;
 
 	WRITE_ONCE(vn->live, false);
 	netif_carrier_off(vn->ndev);
 	netif_stop_queue(vn->ndev);
 	napi_disable(&vn->napi);
-	/* Unmapping may sleep, so a transmit is kept off the rings first */
+	/* Letting the rings go may sleep, so a transmit is kept off them first */
 	spin_lock_bh(&vn->rx_lock);
-	map = vn->map;
-	vn->map = NULL;
+	vn->started = false;
 	spin_unlock_bh(&vn->rx_lock);
 	mk_vnet_queue_cleanup(&vn->rx);
 	mk_vnet_queue_cleanup(&vn->tx);
-	mk_virtio_unmap(map);
 }
 
 /* Hardirq */

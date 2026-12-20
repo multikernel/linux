@@ -103,6 +103,7 @@ static void mk_instance_release(struct kref *kref)
 	}
 	mk_virtio_devices_free(instance);
 	mk_instance_free_memory(instance);
+	mk_grant_free(instance);
 	if (borrows)
 		mk_pci_move(&instance->res, &mk_pool, NULL);
 	mk_instance_free_manifest(instance);
@@ -165,6 +166,7 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 	mutex_init(&instance->image_lock);
 	INIT_LIST_HEAD(&instance->children);
 	INIT_LIST_HEAD(&instance->list);
+	INIT_LIST_HEAD(&instance->grant_pins);
 	INIT_LIST_HEAD(&instance->virtio_devices);
 	INIT_WORK(&instance->halted_work, mk_halted_work_fn);
 	init_swait_queue_head(&instance->chan.tx_wait);
