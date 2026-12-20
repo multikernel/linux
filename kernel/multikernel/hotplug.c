@@ -993,6 +993,15 @@ int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 fl
 	return ret;
 }
 
+/* Nothing of this kernel reaches a range the instance no longer uses */
+static void mk_instance_unreach_memory(struct mk_instance *instance,
+				       phys_addr_t start, size_t size)
+{
+	mk_instance_unmap_devices(instance, start, size);
+	mk_grant_remove(instance, start, size);
+	mk_virtio_memory_removing(instance, start, size);
+}
+
 /* The range is already the instance's; on failure it is not any more */
 static int mk_running_mem_add(struct mk_instance *instance,
 			      struct mk_mem_resource_payload *payload)
@@ -1013,8 +1022,7 @@ static int mk_running_mem_add(struct mk_instance *instance,
 	if (!ret || ret == -ETIMEDOUT)
 		return ret;
 
-	mk_instance_unmap_devices(instance, start, size);
-	mk_virtio_memory_removing(instance, start, size);
+	mk_instance_unreach_memory(instance, start, size);
 remove:
 	mk_instance_remove_memory_region(instance, start, size);
 	return ret;
@@ -1086,8 +1094,7 @@ static int mk_running_mem_remove(struct mk_instance *instance, u64 start_pfn,
 		return ret;
 	}
 
-	mk_instance_unmap_devices(instance, start, size);
-	mk_virtio_memory_removing(instance, start, size);
+	mk_instance_unreach_memory(instance, start, size);
 	mk_instance_finish_memory_removal(instance, start, size);
 	return ret;
 }

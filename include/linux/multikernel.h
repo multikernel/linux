@@ -21,6 +21,7 @@
 #include <linux/numa.h>
 #include <linux/sizes.h>
 #include <linux/workqueue.h>
+#include <uapi/linux/virtio_ring.h>
 
 #ifdef CONFIG_MULTIKERNEL
 #include <asm/multikernel.h>
@@ -292,6 +293,10 @@ struct mk_instance {
 	struct mk_resources res;
 	unsigned int next_region;	/* Number the next region is named by */
 
+	/* Host side: its memory mapped here, see grant.c */
+	struct mk_grant __rcu *grant;
+	struct list_head grant_pins;
+
 	struct list_head virtio_devices;	/* struct mk_virtio_dev, served by the host */
 	int virtio_device_count;
 	void *virtio_table;			/* struct mk_virtio_table, pool memory */
@@ -533,8 +538,9 @@ int mk_lease_allow_msi(struct mk_lease *lease, phys_addr_t doorbell);
  * space and before it reads it again. The device model writes @features
  * into the entry before bind; bind fills the config space. For a started
  * device, memory_added runs before the instance uses memory it gained,
- * and memory_removing after the instance gave memory up: when it
- * returns, the device reaches none of it.
+ * and memory_removing after the instance gave memory up and lookups in
+ * its grant stopped finding it: when it returns, the device reaches none
+ * of it. Only a backend whose device keeps mappings of its own needs them.
  */
 struct mk_virtio_hdev;
 
@@ -577,22 +583,31 @@ int mk_virtio_claim_by_name(const char *instance, const char *device,
 void mk_virtio_unclaim(const struct mk_virtio_backend *backend, void *priv);
 
 /*
- * The instance's memory, mapped for a backend that reaches its rings and
- * buffers in place. Mapping and unmapping may sleep.
+ * An instance's memory, mapped once in this kernel for whatever serves
+ * its devices in place (grant.c). Lookups run under RCU; a pin keeps a
+ * range from being taken back.
  */
-struct mk_virtio_map;
+struct mk_grant_pin;
 struct range;
-struct vring;
 struct vringh_range;
-unsigned int mk_virtio_hdev_memory(struct mk_virtio_hdev *hdev,
-				   struct range *ranges, unsigned int max);
-struct mk_virtio_map *mk_virtio_hdev_map(struct mk_virtio_hdev *hdev);
-void mk_virtio_unmap(struct mk_virtio_map *map);
-bool mk_virtio_map_range(const struct mk_virtio_map *map, u64 addr,
-			 struct vringh_range *range);
-int mk_virtio_hdev_vring(struct mk_virtio_hdev *hdev,
-			 const struct mk_virtio_map *map, unsigned int queue,
-			 struct vring *vr);
+void *mk_grant_va(struct mk_instance *instance, phys_addr_t pa, size_t len);
+bool mk_grant_range(struct mk_instance *instance, phys_addr_t pa,
+		    struct vringh_range *range);
+unsigned int mk_grant_ranges(struct mk_instance *instance, struct range *ranges,
+			     unsigned int max);
+struct mk_grant_pin *mk_grant_pin(struct mk_instance *instance, phys_addr_t pa,
+				  size_t len);
+void mk_grant_unpin(struct mk_grant_pin *pin);
+
+/* A split ring of a device, pinned in the instance's memory while held */
+struct mk_virtio_vring {
+	struct vring vr;
+	struct mk_grant_pin *pins[3];
+};
+
+int mk_virtio_vring_get(struct mk_virtio_hdev *hdev, unsigned int queue,
+			struct mk_virtio_vring *ring);
+void mk_virtio_vring_put(struct mk_virtio_vring *ring);
 
 /*
  * Called from code that is built without CONFIG_MULTIKERNEL too

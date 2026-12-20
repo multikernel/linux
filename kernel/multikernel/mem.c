@@ -140,11 +140,17 @@ static int mk_instance_add_region(struct mk_instance *instance,
 	if (ret)
 		goto err_remove;
 
+	ret = mk_grant_add(instance, phys_addr, size);
+	if (ret)
+		goto err_close;
+
 	scoped_guard(mutex, &mk_resources_lock)
 		list_add_tail(&region->list, &instance->res.memory);
 	instance->next_region++;
 	return 0;
 
+err_close:
+	mk_range_close(region);
 err_remove:
 	remove_resource(&region->res);
 err_free_name:
@@ -162,6 +168,7 @@ static void mk_instance_del_region(struct mk_instance *instance,
 		list_del(&region->list);
 		WARN_ON(mk_range_close(region));
 	}
+	mk_grant_remove(instance, region->res.start, resource_size(&region->res));
 	if (region->res.parent)
 		remove_resource(&region->res);
 	mk_pool_mem_free(region->res.start, resource_size(&region->res));
@@ -294,9 +301,17 @@ int mk_instance_begin_memory_removal(struct mk_instance *instance,
 	}
 
 	ret = mk_range_close(region);
-	if (ret)
+	if (ret) {
 		pr_err("%pa-%pa stays with instance %d (%s): its kernel image lives there\n",
 		       &phys_addr, &end, instance->id, instance->name);
+		return ret;
+	}
+	ret = mk_grant_close(instance, phys_addr, size);
+	if (ret) {
+		pr_err("%pa-%pa stays with instance %d (%s): a device's ring lives there\n",
+		       &phys_addr, &end, instance->id, instance->name);
+		WARN_ON(mk_range_open(region, NUMA_NO_NODE));
+	}
 	return ret;
 }
 
@@ -311,6 +326,8 @@ void mk_instance_abort_memory_removal(struct mk_instance *instance,
 {
 	struct mk_range *region;
 	phys_addr_t end = phys_addr + size - 1;
+
+	mk_grant_reopen(instance, phys_addr, size);
 
 	guard(mutex)(&mk_resources_lock);
 	region = mk_instance_find_region(instance, phys_addr, size);

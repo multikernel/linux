@@ -19,22 +19,17 @@
 
 static bool mk_vdpa_mem_allowed(struct mk_vdpa *mdev, u64 start, u64 size)
 {
-	struct range want = { .start = start, .end = start + size - 1 };
-	unsigned int i;
-
 	lockdep_assert_held(&mdev->mem_lock);
-	if (!size || want.end < start)
+	if (!mdev->mem_instance)
 		return false;
-	for (i = 0; i < mdev->nr_ranges; i++)
-		if (range_contains(&mdev->ranges[i], &want))
-			return true;
-	return false;
+	guard(rcu)();
+	return mk_grant_va(mdev->mem_instance, start, size);
 }
 
 /*
- * Pages are inserted at fault time, under the lock that also changes what
- * is allowed: a range taken away and zapped cannot come back through a
- * mapping that was being set up meanwhile.
+ * Pages are inserted at fault time, under the lock a zap takes too: a
+ * range taken away and then zapped cannot come back through a mapping
+ * that was being set up meanwhile.
  */
 static vm_fault_t mk_vdpa_mem_fault(struct vm_fault *vmf)
 {
@@ -95,77 +90,68 @@ int mk_vdpa_mem_create(struct mk_vdpa *mdev)
 	return 0;
 }
 
-void mk_vdpa_mem_allow(struct mk_vdpa *mdev, const struct range *ranges,
-		       unsigned int nr)
+/* What the device may reach: the instance's memory, or with NULL nothing */
+void mk_vdpa_mem_allow(struct mk_vdpa *mdev, struct mk_instance *instance)
 {
 	guard(mutex)(&mdev->mem_lock);
-	memcpy(mdev->ranges, ranges, nr * sizeof(*ranges));
-	mdev->nr_ranges = nr;
-}
-
-void mk_vdpa_mem_allow_instance(struct mk_vdpa *mdev)
-{
-	guard(mutex)(&mdev->mem_lock);
-	mdev->nr_ranges = mk_virtio_hdev_memory(mdev->hdev, mdev->ranges,
-						MK_VDPA_MAX_RANGES);
-}
-
-void mk_vdpa_mem_drop(struct mk_vdpa *mdev, phys_addr_t start, u64 size)
-{
-	struct range cut = { .start = start, .end = start + size - 1 };
-	struct range kept[MK_VDPA_MAX_RANGES];
-	unsigned int i, nr = 0;
-
-	guard(mutex)(&mdev->mem_lock);
-	for (i = 0; i < mdev->nr_ranges; i++) {
-		const struct range *r = &mdev->ranges[i];
-
-		if (!range_overlaps(r, &cut)) {
-			kept[nr++] = *r;
-			continue;
-		}
-		if (r->start < cut.start && nr < MK_VDPA_MAX_RANGES)
-			kept[nr++] = (struct range){ r->start, cut.start - 1 };
-		if (r->end > cut.end && nr < MK_VDPA_MAX_RANGES)
-			kept[nr++] = (struct range){ cut.end + 1, r->end };
-	}
-	memcpy(mdev->ranges, kept, nr * sizeof(*kept));
-	mdev->nr_ranges = nr;
+	mdev->mem_instance = instance;
 }
 
 /* Of what is no longer allowed; @size 0 is everything */
 void mk_vdpa_mem_zap(struct mk_vdpa *mdev, phys_addr_t start, u64 size)
 {
+	guard(mutex)(&mdev->mem_lock);
 	unmap_mapping_range(mdev->mem->f_mapping, start, size, 1);
+}
+
+/* The instance's memory now, which may have grown since it was counted */
+static int mk_vdpa_mem_ranges(struct mk_instance *instance, struct range **ranges,
+			      unsigned int *nr)
+{
+	unsigned int max = 0, got;
+
+	*ranges = NULL;
+	for (;;) {
+		got = mk_grant_ranges(instance, *ranges, max);
+		if (got <= max) {
+			*nr = got;
+			return 0;
+		}
+		kfree(*ranges);
+		max = got;
+		*ranges = kcalloc(max, sizeof(**ranges), GFP_KERNEL);
+		if (!*ranges)
+			return -ENOMEM;
+	}
 }
 
 /* Tell the device what is allowed now, as an IOTLB of IOVA = physical */
 int mk_vdpa_mem_set_map(struct mk_vdpa *mdev)
 {
 	struct vhost_iotlb *iotlb = vhost_iotlb_alloc(0, 0);
-	struct vdpa_map_file *files = kcalloc(MK_VDPA_MAX_RANGES, sizeof(*files),
-					      GFP_KERNEL);
-	unsigned int i;
+	struct vdpa_map_file *files = NULL;
+	struct range *ranges = NULL;
+	unsigned int i, nr = 0;
 	int ret = -ENOMEM;
 
-	if (!iotlb || !files)
+	if (!iotlb || mk_vdpa_mem_ranges(mdev->hdev->instance, &ranges, &nr))
 		goto out;
-	scoped_guard(mutex, &mdev->mem_lock) {
-		for (i = 0; i < mdev->nr_ranges; i++) {
-			const struct range *r = &mdev->ranges[i];
-
-			files[i].file = mdev->mem;
-			files[i].offset = r->start;
-			ret = vhost_iotlb_add_range_ctx(iotlb, r->start, r->end, r->start,
-							VHOST_MAP_RW, &files[i]);
-			if (ret)
-				goto out;
-		}
+	files = kcalloc(nr, sizeof(*files), GFP_KERNEL);
+	if (!files)
+		goto out;
+	for (i = 0; i < nr; i++) {
+		files[i].file = mdev->mem;
+		files[i].offset = ranges[i].start;
+		ret = vhost_iotlb_add_range_ctx(iotlb, ranges[i].start, ranges[i].end,
+						ranges[i].start, VHOST_MAP_RW, &files[i]);
+		if (ret)
+			goto out;
 	}
 	ret = mdev->vdpa->config->set_map(mdev->vdpa, 0, iotlb);
 out:
 	if (iotlb)
 		vhost_iotlb_free(iotlb);
 	kfree(files);
+	kfree(ranges);
 	return ret;
 }

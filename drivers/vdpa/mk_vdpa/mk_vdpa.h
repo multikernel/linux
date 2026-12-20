@@ -12,10 +12,6 @@
 #include <linux/multikernel.h>
 #include <uapi/linux/multikernel_virtio.h>
 
-#include <linux/range.h>
-
-#define MK_VDPA_MAX_RANGES	32
-
 struct file;
 struct vdpa_device;
 struct mk_vdpa;
@@ -45,17 +41,14 @@ struct mk_vdpa {
 	struct file *mem;
 	/* Never held across a request to the device: its process maps meanwhile */
 	struct mutex mem_lock;
-	unsigned int nr_ranges;
-	struct range ranges[MK_VDPA_MAX_RANGES];
+	/* Whose memory the device reaches, NULL while it reaches none */
+	struct mk_instance *mem_instance;
 };
 
 void mk_vdpa_put(struct mk_vdpa *mdev);
 
 int mk_vdpa_mem_create(struct mk_vdpa *mdev);
-void mk_vdpa_mem_allow(struct mk_vdpa *mdev, const struct range *ranges,
-		       unsigned int nr);
-void mk_vdpa_mem_allow_instance(struct mk_vdpa *mdev);
-void mk_vdpa_mem_drop(struct mk_vdpa *mdev, phys_addr_t start, u64 size);
+void mk_vdpa_mem_allow(struct mk_vdpa *mdev, struct mk_instance *instance);
 void mk_vdpa_mem_zap(struct mk_vdpa *mdev, phys_addr_t start, u64 size);
 int mk_vdpa_mem_set_map(struct mk_vdpa *mdev);
 
