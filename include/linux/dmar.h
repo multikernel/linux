@@ -373,6 +373,15 @@ static inline void dmar_copy_shared_irte(struct irte *dst, struct irte *src)
 	dst->svt	= src->svt;
 }
 
+#if defined(CONFIG_INTEL_IOMMU) && defined(CONFIG_IRQ_REMAP)
+int intel_irq_remap_retarget(unsigned int irq, u32 apicid, u8 vector);
+#else
+static inline int intel_irq_remap_retarget(unsigned int irq, u32 apicid, u8 vector)
+{
+	return -ENODEV;
+}
+#endif
+
 #define PDA_LOW_BIT    26
 #define PDA_HIGH_BIT   32
 
