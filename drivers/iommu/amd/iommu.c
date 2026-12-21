@@ -4320,6 +4320,45 @@ static struct irq_chip amd_ir_chip = {
 	.irq_compose_msi_msg	= ir_compose_msi_msg,
 };
 
+/**
+ * amd_iommu_irq_retarget - Point an interrupt at a CPU this kernel does not run
+ * @irq: An interrupt this kernel allocated and does not start
+ * @apicid: Physical APIC ID of the destination
+ * @vector: Vector at the destination
+ *
+ * The destination is physical, whatever mode this kernel's APIC runs in.
+ *
+ * Context: Any. Return: 0, -ENODEV if an AMD IOMMU does not remap @irq, or
+ * -ERANGE if it cannot reach @apicid.
+ */
+int amd_iommu_irq_retarget(unsigned int irq, u32 apicid, u8 vector)
+{
+	struct irq_2_irte *irte_info;
+	struct amd_ir_data *ir_data;
+	struct amd_iommu *iommu;
+	struct irq_data *d;
+
+	for (d = irq_get_irq_data(irq); d; d = d->parent_data) {
+		if (d->chip == &amd_ir_chip)
+			break;
+	}
+	if (!d)
+		return -ENODEV;
+	ir_data = d->chip_data;
+	iommu = ir_data->iommu;
+	if (!iommu)
+		return -ENODEV;
+	if (!x2apic_enabled() && apicid > 0xff)
+		return -ERANGE;
+
+	irte_info = &ir_data->irq_2_irte;
+	iommu->irte_ops->prepare(ir_data->entry, APIC_DELIVERY_MODE_FIXED, false,
+				 vector, apicid, irte_info->devid);
+	iommu->irte_ops->activate(iommu, ir_data->entry, irte_info->devid,
+				  irte_info->index);
+	return 0;
+}
+
 static const struct msi_parent_ops amdvi_msi_parent_ops = {
 	.supported_flags	= X86_VECTOR_MSI_FLAGS_SUPPORTED | MSI_FLAG_MULTI_PCI_MSI,
 	.bus_select_token	= DOMAIN_BUS_AMDVI,
