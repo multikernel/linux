@@ -399,6 +399,7 @@ int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn, u16 vendor,
 			     const struct mk_pci_bus_desc *desc);
 int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn);
 void mk_pcifront_init(void);
+u64 mk_pcifront_bus_ecam(struct pci_bus *bus);
 #else
 static inline void mk_pcifront_init(void)
 {
@@ -413,6 +414,10 @@ static inline int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn,
 static inline int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn)
 {
 	return -ENODEV;
+}
+static inline u64 mk_pcifront_bus_ecam(struct pci_bus *bus)
+{
+	return 0;
 }
 #endif
 

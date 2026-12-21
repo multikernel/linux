@@ -58,6 +58,7 @@ struct mk_pcifront_bus {
 	u16 domain;
 	u8 busnr;
 	void __iomem *ecam;	/* For when the host is fenced, or NULL */
+	phys_addr_t ecam_phys;
 	DECLARE_BITMAP(devfns, 256);	/* The functions of this kernel's tree */
 };
 
@@ -231,12 +232,22 @@ static void mk_pcifront_map_ecam(struct device_node *np,
 	}
 
 	fb->ecam = ioremap(ecam->start, SZ_1M);
+	if (fb->ecam)
+		fb->ecam_phys = ecam->start;
 }
 
 static struct pci_ops mk_pcifront_ops = {
 	.read = mk_pcifront_read,
 	.write = mk_pcifront_write,
 };
+
+/* The ECAM window of a root bus of this kernel's tree, passed on to a spawn */
+u64 mk_pcifront_bus_ecam(struct pci_bus *bus)
+{
+	if (bus->ops != &mk_pcifront_ops)
+		return 0;
+	return mk_pcifront_of(bus)->ecam_phys;
+}
 
 static int mk_pcifront_add_windows(struct device_node *np,
 				   struct pci_host_bridge *bridge)

@@ -11,9 +11,9 @@
 #define pr_fmt(fmt) "mk_pci: " fmt
 
 #include <linux/init.h>
-#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pci.h>
+#include <linux/pci-ecam.h>
 #include <linux/property.h>
 #include <linux/sizes.h>
 
@@ -101,36 +101,40 @@ static void mk_pci_bus_windows(struct pci_bus *bus, struct mk_pci_bus_desc *desc
 	}
 }
 
-/**
- * mk_pci_ecam_window - The window of a bus in an ECAM region
- * @res: The region
- * @first: The bus at the start of @res
- * @busnr: The bus
- *
- * Returns: the physical address of the bus's 1MB window, or 0 if @res
- * does not cover it
- */
-u64 mk_pci_ecam_window(const struct resource *res, u64 first,
-		       unsigned int busnr)
+/* The 1MB window of @busnr in @res, which starts with bus @first, or 0 */
+static u64 mk_pci_ecam_window(const struct resource *res, u64 first,
+			      unsigned int busnr)
 {
 	u64 offset;
 
 	if (busnr < first)
 		return 0;
 
-	offset = (busnr - first) << 20;
+	offset = (busnr - first) << PCIE_ECAM_BUS_SHIFT;
 	if (offset + SZ_1M > resource_size(res))
 		return 0;
 
 	return res->start + offset;
 }
 
-/* Bridges whose reg is an ECAM region, read with the generic accessors */
-static const struct of_device_id mk_pci_ecam_bridges[] = {
-	{ .compatible = "pci-host-ecam-generic" },
-	{ .compatible = MK_PCI_HOST_BRIDGE },
-	{ }
-};
+/*
+ * Whether @root reaches config space as a spawn would after this kernel
+ * is lost: ECAM's layout, reads of whole dwords and writes of any size,
+ * with nothing filtered or emulated on the way.
+ */
+static bool mk_pci_plain_ecam(struct pci_bus *root)
+{
+	struct pci_config_window *cfg = root->sysdata;
+	struct pci_ops *ops = root->ops;
+
+	if (!IS_ENABLED(CONFIG_PCI_ECAM) || ops->map_bus != pci_ecam_map_bus)
+		return false;
+
+	return cfg->bus_shift == PCIE_ECAM_BUS_SHIFT &&
+	       (ops->read == pci_generic_config_read ||
+		ops->read == pci_generic_config_read32) &&
+	       ops->write == pci_generic_config_write;
+}
 
 /*
  * The ECAM window of a bus, for a spawn kernel to reach it directly once
@@ -138,16 +142,14 @@ static const struct of_device_id mk_pci_ecam_bridges[] = {
  */
 static u64 mk_pci_bus_ecam(struct pci_bus *bus)
 {
-	struct device_node *np = pci_bus_to_OF_node(pci_find_host_bridge(bus)->bus);
-	struct resource res;
-	u32 first = 0;
+	struct pci_bus *root = pci_find_host_bridge(bus)->bus;
+	struct pci_config_window *cfg = root->sysdata;
 
-	if (!np || !of_match_node(mk_pci_ecam_bridges, np) ||
-	    of_address_to_resource(np, 0, &res))
-		return mk_arch_pci_bus_ecam(bus);
+	if (mk_pci_plain_ecam(root))
+		return mk_pci_ecam_window(&cfg->res, cfg->busr.start,
+					  bus->number);
 
-	of_property_read_u32_index(np, "bus-range", 0, &first);
-	return mk_pci_ecam_window(&res, first, bus->number);
+	return mk_pcifront_bus_ecam(root) ?: mk_arch_pci_bus_ecam(bus);
 }
 
 /*

@@ -491,10 +491,6 @@ int mk_reply(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
  * PCI
  */
 
-/* The ECAM windows of this kernel's buses, for a spawn's tree */
-u64 mk_pci_ecam_window(const struct resource *res, u64 first,
-		       unsigned int busnr);
-
 /* PCI buses of a spawn kernel, config space reached through its host */
 #if defined(CONFIG_PCI) && defined(CONFIG_OF)
 int mk_pcifront_config(unsigned int domain, unsigned int bus,
@@ -773,8 +769,8 @@ int mk_arch_lease_grant(struct mk_instance *instance, struct pci_dev *pdev);
 phys_addr_t mk_arch_cpu_msi_doorbell(mk_phys_cpu_t phys_cpu);
 
 /*
- * The physical address of the 1MB ECAM window of a bus that firmware
- * other than a device tree describes, or 0 if none
+ * The physical address of the 1MB ECAM window of a bus whose config
+ * accessors are not the generic ECAM ones, or 0 if none
  */
 u64 mk_arch_pci_bus_ecam(struct pci_bus *bus);
 
