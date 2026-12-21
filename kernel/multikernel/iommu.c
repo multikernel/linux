@@ -217,6 +217,28 @@ static int mk_iommu_check_member(struct device *dev, void *data)
 	return mine ? 0 : -EXDEV;
 }
 
+/*
+ * The host allocates a lent function's vectors in this domain. An IOMMU
+ * that translates MSI writes takes them at an address it reserves for
+ * the interrupt controller to map its doorbell at, as for VFIO.
+ */
+static int mk_iommu_msi_cookie(struct iommu_domain *domain, struct pci_dev *pdev)
+{
+	struct iommu_resv_region *region;
+	LIST_HEAD(regions);
+	int ret = 0;
+
+	iommu_get_resv_regions(&pdev->dev, &regions);
+	list_for_each_entry(region, &regions, list) {
+		if (region->type == IOMMU_RESV_SW_MSI) {
+			ret = iommu_get_msi_cookie(domain, region->start);
+			break;
+		}
+	}
+	iommu_put_resv_regions(&pdev->dev, &regions);
+	return ret;
+}
+
 static struct iommu_domain *mk_iommu_domain_alloc(struct mk_instance *instance,
 						  struct pci_dev *pdev)
 {
@@ -227,6 +249,12 @@ static struct iommu_domain *mk_iommu_domain_alloc(struct mk_instance *instance,
 	domain = iommu_paging_domain_alloc(&pdev->dev);
 	if (IS_ERR(domain))
 		return domain;
+
+	ret = mk_iommu_msi_cookie(domain, pdev);
+	if (ret) {
+		iommu_domain_free(domain);
+		return ERR_PTR(ret);
+	}
 
 	list_for_each_entry(region, &instance->res.memory, list) {
 		ret = iommu_map(domain, region->res.start, region->res.start,
@@ -349,27 +377,12 @@ int mk_iommu_confine(struct mk_instance *instance, struct pci_dev *pdev)
  * Return: 0 on success, or a negative error code, -ENODEV if the lease of
  * another function of the IOMMU group ended and took the domain away
  */
-static bool mk_iommu_msi_window(struct pci_dev *pdev, phys_addr_t addr)
-{
-	struct iommu_resv_region *region;
-	bool hw = false;
-	LIST_HEAD(regions);
-
-	iommu_get_resv_regions(&pdev->dev, &regions);
-	list_for_each_entry(region, &regions, list)
-		if (region->type == IOMMU_RESV_MSI && addr >= region->start &&
-		    addr - region->start < region->length)
-			hw = true;
-	iommu_put_resv_regions(&pdev->dev, &regions);
-	return hw;
-}
-
 int mk_iommu_allow_msi(struct pci_dev *pdev, phys_addr_t doorbell)
 {
 	phys_addr_t page = doorbell & PAGE_MASK;
 	struct iommu_domain *domain;
 
-	if (!device_iommu_mapped(&pdev->dev) || mk_iommu_msi_window(pdev, doorbell))
+	if (!device_iommu_mapped(&pdev->dev))
 		return 0;
 
 	guard(mutex)(&mk_iommu_lock);
