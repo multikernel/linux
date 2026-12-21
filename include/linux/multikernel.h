@@ -233,6 +233,7 @@ struct mk_doorbell_rx;
  * struct mk_channel - this kernel's end of what it shares with one peer
  * @tx: the ring this kernel produces on
  * @rx: the ring it consumes
+ * @rx_lock: one CPU drains @rx at a time
  * @db_tx: the doorbell lines it raises
  * @db_rx: the doorbell lines it takes
  * @doorbell: what it keeps for the lines it takes
@@ -263,6 +264,7 @@ struct mk_deferred {
 struct mk_channel {
 	struct mk_ipi_ring *tx;
 	struct mk_ipi_ring *rx;
+	raw_spinlock_t rx_lock;
 	struct mk_doorbell_dir *db_tx;
 	struct mk_doorbell_dir *db_rx;
 	struct mk_doorbell_rx *doorbell;

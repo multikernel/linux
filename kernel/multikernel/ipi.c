@@ -58,9 +58,9 @@ int mk_ipi_rx_add(struct mk_instance *instance)
  */
 void mk_ipi_rx_del(struct mk_instance *instance)
 {
+	/* Drains hold the lock, in the interrupt and in mk_ipi_poll() alike */
+	guard(raw_spinlock_irqsave)(&instance->chan.rx_lock);
 	WRITE_ONCE(instance->chan.rx_on, false);
-	if (instance->chan.irq)
-		synchronize_hardirq(instance->chan.irq);
 }
 
 /**
@@ -357,9 +357,8 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 		mk_doorbell_ring(from, MK_DOORBELL_LINE_MSG);
 }
 
-static irqreturn_t mk_ipi_irq(int irq, void *data)
+static void mk_ipi_drain(struct mk_instance *peer)
 {
-	struct mk_instance *peer = data;
 	struct mk_ipi_ring *ring = READ_ONCE(peer->chan.rx);
 
 	/* The peer rings the same line when it has made room */
@@ -369,6 +368,14 @@ static irqreturn_t mk_ipi_irq(int irq, void *data)
 	if (ring && READ_ONCE(peer->chan.rx_on))
 		mk_ipi_drain_ring(ring, peer);
 	this_cpu_write(mk_draining, false);
+}
+
+static irqreturn_t mk_ipi_irq(int irq, void *data)
+{
+	struct mk_instance *peer = data;
+
+	guard(raw_spinlock)(&peer->chan.rx_lock);
+	mk_ipi_drain(peer);
 	return IRQ_HANDLED;
 }
 
@@ -394,7 +401,7 @@ int mk_ipi_request_irq(struct mk_instance *peer)
 	irq = mk_doorbell_irq(peer, MK_DOORBELL_LINE_MSG, NULL);
 	if (!irq)
 		return -ENOMEM;
-	/* mk_ipi_poll() runs the handler from the caller */
+	/* mk_ipi_poll() drains the ring from the caller, in any context */
 	ret = request_irq(irq, mk_ipi_irq, IRQF_NO_THREAD, "mk-ipi", peer);
 	if (ret) {
 		irq_dispose_mapping(irq);
@@ -419,12 +426,22 @@ bool mk_ipi_in_drain(void)
  * mk_ipi_poll - Take the messages of a peer without waiting for the interrupt
  * @peer: The kernel an answer is expected from
  *
- * See mk_doorbell_poll(). A message whose sender has not rung the line
- * yet is found by the next poll.
+ * For a caller that waits where the interrupt cannot be taken: with
+ * interrupts off on the CPU it is routed to, or under another interrupt's
+ * locks. If another CPU is draining the ring, it takes the messages. Not
+ * from a message handler.
  */
 void mk_ipi_poll(struct mk_instance *peer)
 {
-	mk_doorbell_poll(peer, MK_DOORBELL_LINE_MSG);
+	unsigned long flags;
+
+	/* Until then the messages wait, as mk_ipi_request_irq() says */
+	if (!READ_ONCE(peer->chan.irq))
+		return;
+	if (!raw_spin_trylock_irqsave(&peer->chan.rx_lock, flags))
+		return;
+	mk_ipi_drain(peer);
+	raw_spin_unlock_irqrestore(&peer->chan.rx_lock, flags);
 }
 
 void generic_multikernel_interrupt(void)
