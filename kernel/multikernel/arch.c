@@ -34,10 +34,6 @@ void __weak mk_arch_promote(void)
 {
 }
 
-void __weak mk_arch_instance_destroy(struct mk_instance *instance)
-{
-}
-
 int __weak mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 {
 	return 0;
@@ -48,9 +44,10 @@ int __weak mk_arch_iommu_claim(u64 base)
 	return -EOPNOTSUPP;
 }
 
-int __weak mk_arch_lease_grant(struct mk_instance *instance, struct pci_dev *pdev)
+int __weak mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t cpu, u32 vector,
+				u32 *hwirq)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 phys_addr_t __weak mk_arch_cpu_msi_doorbell(mk_phys_cpu_t phys_cpu)

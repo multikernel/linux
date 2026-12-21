@@ -360,6 +360,13 @@ config HYPERV_IOMMU
 	  Stub IOMMU driver to handle IRQs to support Hyper-V Linux
 	  guest and root partitions.
 
+config MULTIKERNEL_IRQ_REMAP
+	def_bool MULTIKERNEL_MSI && X86
+	select IRQ_MSI_LIB
+	help
+	  Interrupt remapping of a multikernel spawn, whose host remaps the
+	  MSIs of the PCI functions it lends the spawn.
+
 config VIRTIO_IOMMU
 	tristate "Virtio IOMMU driver"
 	depends on VIRTIO

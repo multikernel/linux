@@ -611,7 +611,7 @@ static int mk_dt_emit_pci_devices(const struct list_head *pci_devices,
 	return 0;
 }
 
-/* The reg, ranges and coherence of a bus node, from mk_pci_bus_describe() */
+/* The reg, ranges, coherence and MSI parent of a bus node, from mk_pci_bus_describe() */
 static int mk_dt_emit_bus_desc(void *fdt, const struct mk_pci_bus_desc *desc)
 {
 	int ret = 0;
@@ -630,6 +630,8 @@ static int mk_dt_emit_bus_desc(void *fdt, const struct mk_pci_bus_desc *desc)
 				   desc->nr_ranges * sizeof(fdt32_t));
 	if (!ret && (desc->flags & MK_PCI_BUS_COHERENT))
 		ret = fdt_property(fdt, "dma-coherent", NULL, 0);
+	if (!ret && (desc->flags & MK_PCI_BUS_MSI))
+		ret = fdt_property_u32(fdt, "msi-parent", MK_MSI_PHANDLE);
 	return ret;
 }
 
@@ -930,6 +932,8 @@ int mk_dt_emit_tree(struct mk_instance *instance, void *fdt, size_t size,
 		ret = mk_dt_emit_cpu_kinds(fdt);
 	if (!ret)
 		ret = mk_resources_read(res, mk_dt_emit_bridges, fdt);
+	if (!ret)
+		ret = mk_msi_emit_node(fdt);
 	if (!ret)
 		ret = mk_virtio_emit_nodes(instance, fdt);
 	if (!ret && chosen) {

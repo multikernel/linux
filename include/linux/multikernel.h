@@ -441,11 +441,8 @@ unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 #define MK_MSG_PCI          0x6000
 #define MK_MSG_TTY          0x7000
 
-/*
- * MK_MSG_IO is the architecture's: how an instance has its host route
- * its interrupts depends on the interrupt controller, so the subtypes
- * and their payloads are defined by the architecture that uses them.
- */
+/* MK_MSG_IO: the interrupts of the functions an instance is lent */
+#define MK_IO_MSI_ROUTE     (MK_MSG_IO + 9)
 
 #define MK_NET_VSOCK_PKT    (MK_MSG_NETWORK + 1)
 
@@ -502,6 +499,15 @@ int mk_reply(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
 /*
  * PCI
  */
+
+/* The MSI controller of a spawn's lent functions, where the host remaps them */
+#define MK_MSI_COMPATIBLE	"multikernel,msi"
+#define MK_MSI_PHANDLE		0x6d6b0001
+
+struct msi_msg;
+struct pci_dev;
+int mk_msi_route(struct pci_dev *pdev, u32 index, mk_phys_cpu_t cpu, u32 vector,
+		 struct msi_msg *msg, u32 *hwirq);
 
 /* PCI buses of a spawn kernel, config space reached through its host */
 #if defined(CONFIG_PCI) && defined(CONFIG_OF)
@@ -775,17 +781,17 @@ bool mk_arch_cpu_faulty(mk_phys_cpu_t phys_cpu);
 /* The arch's part in becoming the root of the machine, its host fenced */
 void mk_arch_promote(void);
 
-/* An instance is being destroyed */
-void mk_arch_instance_destroy(struct mk_instance *instance);
-
 /* Arch properties of a spawn's /chosen; returns a libfdt error code */
 int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance);
 
 /* Take over an IOMMU unit of this kernel's fenced host, by its register base */
 int mk_arch_iommu_claim(u64 base);
 
-/* Called as a lease is granted; devres actions on @pdev end with the lease */
-int mk_arch_lease_grant(struct mk_instance *instance, struct pci_dev *pdev);
+/*
+ * Point @irq, a lent function's MSI that this kernel allocated, at another
+ * kernel's CPU; what the CPU takes goes in @hwirq where it is not @vector
+ */
+int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t cpu, u32 vector, u32 *hwirq);
 
 /* Where a device writes MSIs for a CPU, or 0 if they reach it some other way */
 phys_addr_t mk_arch_cpu_msi_doorbell(mk_phys_cpu_t phys_cpu);
