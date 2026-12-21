@@ -1574,10 +1574,25 @@ static const struct msi_parent_ops dmar_msi_parent_ops = {
 /*
  * Support of Interrupt Remapping Unit Hotplug
  */
+static bool ir_any_unit(void)
+{
+	struct dmar_drhd_unit *drhd;
+	struct intel_iommu *iommu;
+
+	for_each_iommu(iommu, drhd)
+		if (iommu->ir_table)
+			return true;
+	return false;
+}
+
 static int dmar_ir_add(struct dmar_drhd_unit *dmaru, struct intel_iommu *iommu)
 {
 	int ret;
 	int eim = x2apic_enabled();
+
+	/* The first unit of a kernel that started remapping without one */
+	if (!ir_any_unit())
+		eim_mode = eim;
 
 	if (eim && !ecap_eim_support(iommu->ecap)) {
 		pr_info("DRHD %Lx: EIM not supported by DRHD, ecap %Lx\n",
