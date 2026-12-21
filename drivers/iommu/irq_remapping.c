@@ -111,6 +111,9 @@ int __init irq_remapping_prepare(void)
 	else if (IS_ENABLED(CONFIG_HYPERV_IOMMU) &&
 		 hyperv_irq_remap_ops.prepare() == 0)
 		remap_ops = &hyperv_irq_remap_ops;
+	else if (IS_ENABLED(CONFIG_MULTIKERNEL_IRQ_REMAP) &&
+		 mk_irq_remap_ops.prepare() == 0)
+		remap_ops = &mk_irq_remap_ops;
 	else
 		return -ENOSYS;
 

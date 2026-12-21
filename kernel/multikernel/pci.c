@@ -11,6 +11,7 @@
 #define pr_fmt(fmt) "mk_pci: " fmt
 
 #include <linux/init.h>
+#include <linux/msi.h>
 #include <linux/of_address.h>
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
@@ -165,10 +166,25 @@ static bool mk_pci_bus_coherent(struct pci_bus *bus)
 	return device_get_dma_attr(dev) == DEV_DMA_COHERENT;
 }
 
+/* Whether this kernel routes the MSIs of the functions it lends from @bus */
+static bool mk_pci_bus_msi(struct pci_bus *bus)
+{
+	struct pci_dev *pdev;
+
+	if (!IS_ENABLED(CONFIG_MULTIKERNEL_MSI))
+		return false;
+	list_for_each_entry(pdev, &bus->devices, bus_list) {
+		if (msi_device_has_isolated_msi(&pdev->dev))
+			return true;
+	}
+	return false;
+}
+
 /**
  * mk_pci_bus_describe - What a kernel needs to make @bus a root bus of its own
  * @bus: A bus of this kernel
- * @desc: Filled with the windows of @bus, its ECAM window and coherence
+ * @desc: Filled with the windows of @bus, its ECAM window, coherence and
+ *	  MSI routing
  *
  * The same description goes into an instance's boot tree and into the
  * message that hands it a device on a bus it did not boot with.
@@ -179,6 +195,8 @@ void mk_pci_bus_describe(struct pci_bus *bus, struct mk_pci_bus_desc *desc)
 	desc->ecam = mk_pci_bus_ecam(bus);
 	if (mk_pci_bus_coherent(bus))
 		desc->flags |= MK_PCI_BUS_COHERENT;
+	if (mk_pci_bus_msi(bus))
+		desc->flags |= MK_PCI_BUS_MSI;
 	mk_pci_bus_windows(bus, desc);
 }
 

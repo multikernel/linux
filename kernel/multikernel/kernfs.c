@@ -320,7 +320,6 @@ int mk_instance_destroy(struct mk_instance *instance)
 
 	list_del(&instance->list);
 	idr_remove(&mk_instance_idr, instance->id);
-	mk_arch_instance_destroy(instance);
 	mk_instance_del_dir(instance);
 	mk_instance_put(instance);
 

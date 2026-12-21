@@ -64,6 +64,7 @@ struct mk_mem_resource_payload {
  */
 #define MK_PCI_BUS_MAX_WINDOWS	16
 #define MK_PCI_BUS_COHERENT	BIT(0)
+#define MK_PCI_BUS_MSI		BIT(1)	/* the host remaps its MSIs */
 struct mk_pci_bus_desc {
 	u64 ecam;		/* 0 if none */
 	u32 flags;		/* MK_PCI_BUS_* */
@@ -132,6 +133,7 @@ struct mk_lease {
 	/* Under mk_resources_lock; the list holds a reference */
 	struct mk_resources *owner;	/* the holder that has it, or NULL */
 	struct list_head list;		/* in @owner->pci_devices */
+	unsigned int msi_vectors;	/* allocated for the holder */
 };
 
 /* A virtio device the host serves to an instance over shared memory */
@@ -434,6 +436,21 @@ static inline void mk_pci_bus_describe(struct pci_bus *bus,
 {
 }
 static inline int mk_dt_emit_pci_buses(void *fdt)
+{
+	return 0;
+}
+#endif
+
+/* msi.c */
+#ifdef CONFIG_MULTIKERNEL_MSI
+int mk_msi_lease_grant(struct mk_lease *lease);
+int mk_msi_emit_node(void *fdt);
+#else
+static inline int mk_msi_lease_grant(struct mk_lease *lease)
+{
+	return 0;
+}
+static inline int mk_msi_emit_node(void *fdt)
 {
 	return 0;
 }

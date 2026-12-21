@@ -7,21 +7,11 @@
  *       iommu@fed90000 { ... };
  *   };
  *
- * A spawn registers the units with the vendor's driver as driven by another
- * kernel, and that driver remaps the interrupts of the spawn's functions in
- * tables of its own, which no unit loads. The host owns the tables that are
- * loaded, so the driver has each entry written there as well, with
- * MK_IO_IRTE_WRITE: the host checks that the function is leased to the
- * spawn and that the interrupt goes to one of its CPUs. Writes may come
- * from irqchip callbacks with interrupts off, so the spawn polls for the
- * reply, while the host answers from a work item, because the lease is a
- * mutex.
+ * A spawn that takes over from its host takes the units over. What a
+ * unit's node says is the vendor's: VT-d in dmar.c.
  *
- * A spawn that takes over from its host claims the units, which then load
- * its tables.
- *
- * What a unit's node says and what an entry holds is the vendor's: VT-d in
- * dmar.c, AMD-Vi in amd_vi.c.
+ * The MSIs of the functions lent to a spawn stay in the host's remapping
+ * units, which point them at the spawn's CPUs (kernel/multikernel/msi.c).
  */
 
 #include <linux/amd-iommu.h>
@@ -31,6 +21,7 @@
 #include <linux/multikernel.h>
 #include <linux/of.h>
 #include <linux/pci.h>
+#include <asm/irq_vectors.h>
 #include <asm/multikernel.h>
 
 #include "iommu.h"
@@ -80,7 +71,7 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 		if (ret)
 			return ret;
 	}
-	if (!mk_iommu_vtd() && !mk_amd_vi_units())
+	if (!mk_iommu_vtd())
 		return 0;
 	ret = fdt_begin_node(fdt, "multikernel,iommus");
 	if (!ret)
@@ -88,78 +79,25 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 	if (!ret)
 		ret = fdt_property_u32(fdt, "#size-cells", 2);
 	if (!ret)
-		ret = mk_dmar_emit_units(fdt, instance);
-	if (!ret)
-		ret = mk_amd_vi_emit_units(fdt);
+		ret = mk_dmar_emit_units(fdt);
 	return ret ? ret : fdt_end_node(fdt);
-}
-
-int mk_arch_lease_grant(struct mk_instance *instance, struct pci_dev *pdev)
-{
-	return mk_iommu_vtd() ? mk_dmar_lease_grant(instance, pdev) :
-				mk_amd_vi_lease_grant(pdev);
-}
-
-void mk_arch_instance_destroy(struct mk_instance *instance)
-{
-	mk_dmar_instance_destroy(instance);
 }
 
 int mk_arch_iommu_claim(u64 base)
 {
-	int ret = intel_iommu_claim(base);
-
-	return ret == -ENODEV ? amd_iommu_claim(base) : ret;
+	return intel_iommu_claim(base);
 }
 
-/**
- * mk_irte_write - Have the host write an interrupt remapping entry
- * @unit: register base of the unit
- * @index: the entry
- * @mask: with a zero entry, clear 1 << @mask entries from @index on
- * @low: the entry, as the vendor of the unit lays it out
- * @high: likewise
- *
- * Any context. Return: 0 or a negative errno.
- */
-int mk_irte_write(u64 unit, u32 index, u32 mask, u64 low, u64 high)
+int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t cpu, u32 vector, u32 *hwirq)
 {
-	struct mk_irte_payload req = {
-		.unit = unit,
-		.low = low,
-		.high = high,
-		.index = index,
-		.mask = mask,
-	};
-	struct mk_instance *host;
-	int result, ret;
+	int ret;
 
-	/* The entry is in this kernel's table, loaded once it claims the unit */
-	if (mk_host_fenced())
-		return 0;
-	host = mk_parent();
-	if (!host)
-		return -ENODEV;
-	ret = mk_request_poll(host, MK_MSG_IO, MK_IO_IRTE_WRITE, &req,
-			      sizeof(req), &result, sizeof(result));
-	return ret ? ret : result;
+	/* Or parked, as an interrupt is between activation and startup */
+	if ((vector < FIRST_EXTERNAL_VECTOR || vector >= FIRST_SYSTEM_VECTOR) &&
+	    vector != MANAGED_IRQ_SHUTDOWN_VECTOR)
+		return -EINVAL;
+	ret = intel_irq_remap_retarget(irq, cpu, vector);
+	if (ret == -ENODEV)
+		ret = amd_iommu_irq_retarget(irq, cpu, vector);
+	return ret;
 }
-
-static void mk_iommu_msg_worker(struct mk_instance *from, u32 msg_type, u32 subtype,
-				u64 seq, void *payload, u32 payload_len, void *ctx)
-{
-	int result;
-
-	if (subtype != MK_IO_IRTE_WRITE || payload_len < sizeof(struct mk_irte_payload))
-		return;
-
-	result = mk_iommu_vtd() ? mk_dmar_irte_apply(from, payload) :
-				  mk_amd_vi_irte_apply(from, payload);
-	mk_reply(from, MK_MSG_IO, MK_IO_IRTE_WRITE, seq, &result, sizeof(result));
-}
-
-static int __init mk_iommu_init(void)
-{
-	return mk_register_msg_worker(MK_MSG_IO, NULL, mk_iommu_msg_worker, NULL);
-}
-fs_initcall(mk_iommu_init);

@@ -11,6 +11,7 @@ ifdef CONFIG_PCI
 obj-$(CONFIG_OF) += pcifront.o
 endif
 obj-$(CONFIG_MULTIKERNEL_IOMMU) += iommu.o
+obj-$(CONFIG_MULTIKERNEL_MSI) += msi.o
 
 # DMA-BUF heap for multikernel memory allocation
 obj-$(CONFIG_DMABUF_HEAPS) += dma_heap.o
@@ -19,3 +20,4 @@ obj-$(CONFIG_DMABUF_HEAPS) += dma_heap.o
 CFLAGS_dts.o = -I $(srctree)/scripts/dtc/libfdt
 CFLAGS_overlay.o = -I $(srctree)/scripts/dtc/libfdt
 CFLAGS_baseline.o = -I $(srctree)/scripts/dtc/libfdt
+CFLAGS_msi.o = -I $(srctree)/scripts/dtc/libfdt

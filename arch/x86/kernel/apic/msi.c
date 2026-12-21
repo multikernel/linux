@@ -218,6 +218,7 @@ static bool x86_init_dev_msi_info(struct device *dev, struct irq_domain *domain,
 		break;
 	case DOMAIN_BUS_DMAR:
 	case DOMAIN_BUS_AMDVI:
+	case DOMAIN_BUS_MK_MSI:
 		break;
 	default:
 		WARN_ON_ONCE(1);

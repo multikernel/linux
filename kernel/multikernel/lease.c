@@ -319,7 +319,7 @@ static int mk_lease_start(struct mk_instance *instance, struct mk_lease *lease)
 	if (!ret)
 		ret = mk_iommu_confine(instance, pdev);
 	if (!ret)
-		ret = mk_arch_lease_grant(instance, pdev);
+		ret = mk_msi_lease_grant(lease);
 	if (ret) {
 		devres_release_group(&pdev->dev, lease);
 		return ret;

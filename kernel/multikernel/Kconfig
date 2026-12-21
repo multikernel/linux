@@ -48,3 +48,6 @@ config MULTIKERNEL
 # Confine the DMA of an instance's PCI devices to its memory.
 config MULTIKERNEL_IOMMU
 	def_bool MULTIKERNEL && IOMMU_API && PCI
+
+config MULTIKERNEL_MSI
+	def_bool MULTIKERNEL && PCI_MSI && X86 && IRQ_REMAP

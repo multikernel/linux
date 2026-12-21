@@ -44,6 +44,7 @@
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_irq.h>
 #include <linux/of_pci.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
@@ -305,6 +306,10 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "no bus-range\n");
 		return -EINVAL;
 	}
+	/* A bus takes its MSI domain once, as it is registered */
+	if (of_property_present(np, "msi-parent") &&
+	    !of_msi_get_domain(&pdev->dev, np, DOMAIN_BUS_PCI_MSI))
+		return -EPROBE_DEFER;
 
 	bridge = pci_alloc_host_bridge(sizeof(*fb));
 	bus_res = kzalloc_obj(*bus_res, GFP_KERNEL);
@@ -404,6 +409,16 @@ static struct device_node *mk_pcifront_bus_node(u16 domain, u8 busnr)
 	return NULL;
 }
 
+static int mk_pcifront_bus_msi(struct of_changeset *cs, struct device_node *np)
+{
+	struct device_node *msi __free(device_node) =
+		of_find_node_by_phandle(MK_MSI_PHANDLE);
+
+	if (!msi)
+		return -ENODEV;
+	return of_changeset_add_prop_u32(cs, np, "msi-parent", MK_MSI_PHANDLE);
+}
+
 /* A bus node as the host writes them into a boot tree */
 static struct device_node *
 mk_pcifront_new_bus_node(struct of_changeset *cs, u16 domain, u8 busnr,
@@ -448,6 +463,8 @@ mk_pcifront_new_bus_node(struct of_changeset *cs, u16 domain, u8 busnr,
 		ret = of_changeset_add_prop_u32_array(cs, np, "ranges", ranges, nr);
 	if (!ret && (desc->flags & MK_PCI_BUS_COHERENT))
 		ret = of_changeset_add_prop_bool(cs, np, "dma-coherent");
+	if (!ret && (desc->flags & MK_PCI_BUS_MSI))
+		ret = mk_pcifront_bus_msi(cs, np);
 	return ret ? ERR_PTR(ret) : np;
 }
 
