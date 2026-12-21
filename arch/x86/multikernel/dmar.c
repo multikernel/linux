@@ -26,6 +26,7 @@
 #include <linux/pci.h>
 #include <linux/slab.h>
 
+#include <asm/irqdomain.h>
 #include <asm/multikernel.h>
 
 #include "iommu.h"
@@ -175,5 +176,123 @@ int mk_dmar_emit_units(void *fdt)
 		if (ret)
 			break;
 	}
+	return ret;
+}
+
+/* Spawn side: taking a unit over from a host that is gone */
+
+struct mk_dmar_scope {
+	struct acpi_dmar_device_scope scope;
+	struct acpi_dmar_pci_path path;
+} __packed;
+
+static bool mk_dmar_behind(struct pci_dev *pdev, void *data)
+{
+	struct device_node *np = data;
+	u32 segment, rid = pci_dev_id(pdev);
+	const __be32 *cells;
+	int len, i;
+
+	if (of_property_read_u32(np, "linux,pci-domain", &segment) ||
+	    segment != pci_domain_nr(pdev->bus))
+		return false;
+	cells = of_get_property(np, MK_DMAR_FUNCTIONS, &len);
+	for (i = 0; cells && i + 2 <= len / sizeof(*cells); i += 2) {
+		u32 first = be32_to_cpup(cells + i);
+
+		if (rid >= first && rid - first < be32_to_cpup(cells + i + 1))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The unit as a DRHD with an endpoint scope for each of its functions,
+ * which match where a spawn has them, alone on a root bus of their number.
+ */
+static struct acpi_dmar_hardware_unit *mk_dmar_drhd(struct device_node *np)
+{
+	struct acpi_dmar_hardware_unit *drhd;
+	struct mk_dmar_scope *scope;
+	const __be32 *cells;
+	u32 segment, n = 0;
+	u64 reg[2];
+	size_t size;
+	int len, i;
+
+	if (of_property_read_u64_array(np, "reg", reg, 2) ||
+	    of_property_read_u32(np, "linux,pci-domain", &segment) ||
+	    reg[1] < SZ_4K || !is_power_of_2(reg[1]))
+		return ERR_PTR(-EINVAL);
+
+	cells = of_get_property(np, MK_DMAR_FUNCTIONS, &len);
+	for (i = 0; cells && i + 2 <= len / sizeof(*cells); i += 2)
+		n += be32_to_cpup(cells + i + 1);
+	size = sizeof(*drhd) + n * sizeof(*scope);
+	if (size > U16_MAX)
+		return ERR_PTR(-E2BIG);
+
+	drhd = kzalloc(size, GFP_KERNEL);
+	if (!drhd)
+		return ERR_PTR(-ENOMEM);
+	drhd->header.type = ACPI_DMAR_TYPE_HARDWARE_UNIT;
+	drhd->header.length = size;
+	drhd->size = ilog2(reg[1]) - ilog2(SZ_4K);
+	drhd->segment = segment;
+	drhd->address = reg[0];
+
+	scope = (void *)(drhd + 1);
+	for (i = 0; cells && i + 2 <= len / sizeof(*cells); i += 2) {
+		u32 rid = be32_to_cpup(cells + i), end = rid + be32_to_cpup(cells + i + 1);
+
+		for (; rid < end; rid++, scope++) {
+			scope->scope.entry_type = ACPI_DMAR_SCOPE_TYPE_ENDPOINT;
+			scope->scope.length = sizeof(*scope);
+			scope->scope.bus = PCI_BUS_NUM(rid);
+			scope->path.device = PCI_SLOT(rid);
+			scope->path.function = PCI_FUNC(rid);
+		}
+	}
+	return drhd;
+}
+
+/**
+ * mk_dmar_claim - Take over a unit of the fenced host
+ * @base: Its register base
+ *
+ * The functions behind it lose their drivers while it is hot added, and
+ * their MSIs, routed through the host so far, go through its remapping.
+ *
+ * Return: 0, -ENODEV if this kernel was not told of the unit, or another
+ * negative errno
+ */
+int mk_dmar_claim(u64 base)
+{
+	struct device_node *np __free(device_node) = mk_iommu_told_at(MK_DMAR_COMPATIBLE, base);
+	struct acpi_dmar_hardware_unit *drhd;
+	struct pci_dev *pdev = NULL;
+	struct mk_pci_held *held;
+	int ret;
+
+	if (!np)
+		return -ENODEV;
+	drhd = mk_dmar_drhd(np);
+	if (IS_ERR(drhd))
+		return PTR_ERR(drhd);
+
+	held = mk_pci_hold(mk_dmar_behind, np);
+	if (IS_ERR(held)) {
+		ret = PTR_ERR(held);
+		goto free;
+	}
+	/* The unit's remapping takes over from the default as it comes */
+	for_each_pci_dev(pdev)
+		if (mk_dmar_behind(pdev, np))
+			dev_set_msi_domain(&pdev->dev, x86_pci_msi_default_domain);
+
+	ret = dmar_hotplug_add_units(drhd, drhd->header.length);
+	mk_pci_unhold(held);
+free:
+	kfree(drhd);
 	return ret;
 }

@@ -511,6 +511,15 @@ struct pci_dev;
 int mk_msi_route(struct pci_dev *pdev, u32 index, mk_phys_cpu_t cpu, u32 vector,
 		 struct msi_msg *msg, u32 *hwirq);
 
+/* The functions behind an IOMMU this kernel takes over, without their drivers meanwhile */
+struct mk_pci_held {
+	unsigned int nr;
+	struct pci_dev *pdevs[];
+};
+
+struct mk_pci_held *mk_pci_hold(bool (*behind)(struct pci_dev *pdev, void *arg), void *arg);
+void mk_pci_unhold(struct mk_pci_held *held);
+
 /* PCI buses of a spawn kernel, config space reached through its host */
 #if defined(CONFIG_PCI) && defined(CONFIG_OF)
 int mk_pcifront_config(unsigned int domain, unsigned int bus,

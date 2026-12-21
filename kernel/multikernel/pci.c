@@ -17,6 +17,7 @@
 #include <linux/pci-ecam.h>
 #include <linux/property.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 
 #include "internal.h"
 
@@ -198,6 +199,57 @@ void mk_pci_bus_describe(struct pci_bus *bus, struct mk_pci_bus_desc *desc)
 	if (mk_pci_bus_msi(bus))
 		desc->flags |= MK_PCI_BUS_MSI;
 	mk_pci_bus_windows(bus, desc);
+}
+
+/**
+ * mk_pci_hold - Stop the functions behind an IOMMU this kernel takes over
+ * @behind: Whether a function is behind it
+ * @arg: For @behind
+ *
+ * Each loses its driver, with its DMA and interrupts, and stops mastering
+ * the bus, so that the IOMMU can change hands as at boot.
+ *
+ * Return: The functions that had a driver, for mk_pci_unhold(), or an
+ * ERR_PTR()
+ */
+struct mk_pci_held *mk_pci_hold(bool (*behind)(struct pci_dev *pdev, void *arg), void *arg)
+{
+	struct pci_dev *pdev = NULL;
+	struct mk_pci_held *held;
+	unsigned int n = 0;
+
+	for_each_pci_dev(pdev)
+		n += behind(pdev, arg);
+	held = kzalloc_flex(*held, pdevs, n);
+	if (!held)
+		return ERR_PTR(-ENOMEM);
+
+	for_each_pci_dev(pdev) {
+		if (!behind(pdev, arg))
+			continue;
+		if (pdev->dev.driver && held->nr < n) {
+			device_release_driver(&pdev->dev);
+			held->pdevs[held->nr++] = pci_dev_get(pdev);
+		}
+		pci_clear_master(pdev);
+	}
+	return held;
+}
+
+/**
+ * mk_pci_unhold - Give the functions mk_pci_hold() stopped their drivers again
+ * @held: As mk_pci_hold() returned it
+ */
+void mk_pci_unhold(struct mk_pci_held *held)
+{
+	unsigned int i;
+
+	for (i = 0; i < held->nr; i++) {
+		if (device_attach(&held->pdevs[i]->dev) <= 0)
+			pci_warn(held->pdevs[i], "no driver after its IOMMU changed hands\n");
+		pci_dev_put(held->pdevs[i]);
+	}
+	kfree(held);
 }
 
 /*
