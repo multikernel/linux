@@ -7,6 +7,7 @@
  *       iommu@8080000 {
  *           compatible = "multikernel,its";
  *           reg = <base size>;
+ *           phandle = <MK_ITS_PHANDLE(index)>;
  *           numa-node-id = <0>;				if known
  *           multikernel,msi-map = <domain rid devid count>, ...;
  *       };
@@ -14,7 +15,8 @@
  *
  * A spawn that takes over from the host claims them. The DeviceID of a PCI
  * function is what the firmware maps its RID to, and nothing in a spawn's
- * own tree says so, so the map goes with the unit.
+ * own tree says so, so the map goes with the unit. On a claim, the buses
+ * of the functions behind the unit get it as their msi-map.
  *
  * The host describes the units from its ITS driver. Any other kernel passes
  * on what it was told unchanged, so a kernel that took over describes them
@@ -82,7 +84,7 @@ static int mk_its_build_map(const struct its_unit_desc *its,
 	return 0;
 }
 
-static int mk_its_emit(void *fdt, const struct its_unit_desc *its)
+static int mk_its_emit(void *fdt, const struct its_unit_desc *its, int index)
 {
 	fdt64_t reg[2] = { cpu_to_fdt64(its->base), cpu_to_fdt64(its->size) };
 	struct mk_its_map *map = NULL;
@@ -100,6 +102,8 @@ static int mk_its_emit(void *fdt, const struct its_unit_desc *its)
 		ret = fdt_property_string(fdt, "compatible", MK_ITS_COMPATIBLE);
 	if (!ret)
 		ret = fdt_property(fdt, "reg", reg, sizeof(reg));
+	if (!ret)
+		ret = fdt_property_u32(fdt, "phandle", MK_ITS_PHANDLE(index));
 	if (!ret && its->node != NUMA_NO_NODE)
 		ret = fdt_property_u32(fdt, "numa-node-id", its->node);
 	if (!ret && n)
@@ -162,7 +166,7 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 		of_node_put(told);
 	} else {
 		for (i = 0; !ret && !its_unit_get(i, &its); i++)
-			ret = mk_its_emit(fdt, &its);
+			ret = mk_its_emit(fdt, &its, i);
 	}
 	return ret ? ret : fdt_end_node(fdt);
 }
@@ -183,57 +187,149 @@ static struct device_node *mk_its_unit(u64 base)
 	return np;
 }
 
-struct mk_its_claimed {
-	struct list_head list;
-	struct device_node *np;
-};
+/* The DeviceID the unit at @np has for a function, if it is behind it */
+static bool mk_its_devid(struct device_node *np, struct pci_dev *pdev, u32 *devid)
+{
+	u32 domain = pci_domain_nr(pdev->bus), rid = pci_dev_id(pdev);
+	const __be32 *map;
+	int len, i;
 
-static LIST_HEAD(mk_its_claimed_list);
-static DEFINE_MUTEX(mk_its_claimed_lock);
+	map = of_get_property(np, "multikernel,msi-map", &len);
+	for (i = 0; map && i + 4 <= len / sizeof(*map); i += 4) {
+		u32 first = be32_to_cpup(map + i + 1);
 
+		if (be32_to_cpup(map + i) == domain && rid >= first &&
+		    rid - first < be32_to_cpup(map + i + 3)) {
+			*devid = be32_to_cpup(map + i + 2) + rid - first;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool mk_its_behind(struct pci_dev *pdev, void *data)
+{
+	u32 devid;
+
+	return mk_its_devid(data, pdev, &devid);
+}
+
+static struct device_node *mk_its_bus_node(struct pci_dev *pdev)
+{
+	return pci_find_host_bridge(pdev->bus)->dev.of_node;
+}
+
+/* @bus maps the RIDs of the functions behind the unit on it to the unit */
+static int mk_its_map_bus(struct of_changeset *cs, struct device_node *its,
+			  struct device_node *bus, unsigned int nr)
+{
+	struct property *old = of_find_property(bus, "msi-map", NULL);
+	int had = max(of_property_count_u32_elems(bus, "msi-map"), 0);
+	struct pci_dev *pdev = NULL;
+	int n = had, ret;
+	u32 devid, *map;
+
+	map = kmalloc_array(had + 4 * nr, sizeof(*map), GFP_KERNEL);
+	if (!map)
+		return -ENOMEM;
+	if (had)
+		of_property_read_u32_array(bus, "msi-map", map, had);
+	for_each_pci_dev(pdev) {
+		if (mk_its_bus_node(pdev) != bus || !mk_its_devid(its, pdev, &devid))
+			continue;
+		map[n++] = pci_dev_id(pdev);
+		map[n++] = its->phandle;
+		map[n++] = devid;
+		map[n++] = 1;
+	}
+	ret = old ? of_changeset_remove_property(cs, bus, old) : 0;
+	if (!ret)
+		ret = of_changeset_add_prop_u32_array(cs, bus, "msi-map", map, n);
+	kfree(map);
+	return ret;
+}
+
+/*
+ * The buses of the functions behind the unit map their RIDs to it, as the
+ * firmware's tree maps a host bridge's RIDs to an ITS, so that the PCI MSI
+ * code finds the domain and the DeviceID the way it does at boot.
+ */
+static int mk_its_map_buses(struct device_node *its)
+{
+	struct pci_dev *pdev = NULL;
+	struct device_node **buses;
+	struct of_changeset cs;
+	unsigned int nr = 0, nbus = 0, i;
+	int ret = 0;
+
+	for_each_pci_dev(pdev)
+		nr += mk_its_behind(pdev, its);
+	buses = kcalloc(nr, sizeof(*buses), GFP_KERNEL);
+	if (nr && !buses)
+		return -ENOMEM;
+	for_each_pci_dev(pdev) {
+		struct device_node *bus = mk_its_bus_node(pdev);
+
+		if (!mk_its_behind(pdev, its) || nbus == nr)
+			continue;
+		for (i = 0; i < nbus && buses[i] != bus; i++)
+			;
+		if (i == nbus)
+			buses[nbus++] = bus;
+	}
+
+	of_changeset_init(&cs);
+	for (i = 0; !ret && i < nbus; i++)
+		ret = mk_its_map_bus(&cs, its, buses[i], nr);
+	if (!ret)
+		ret = of_changeset_apply(&cs);
+	of_changeset_destroy(&cs);
+	kfree(buses);
+	return ret;
+}
+
+/**
+ * mk_arch_iommu_claim - Take over an ITS of the fenced host
+ * @base: Its register base
+ *
+ * The functions behind it lose their drivers while it is reset, which
+ * drops whatever the host mapped, and get them back with their MSIs
+ * through it.
+ *
+ * Return: 0, -ENODEV if this kernel was not told of the ITS, or another
+ * negative errno
+ */
 int mk_arch_iommu_claim(u64 base)
 {
-	struct device_node *np = mk_its_unit(base);
-	struct mk_its_claimed *c;
-	u64 size;
+	struct device_node *np __free(device_node) = mk_its_unit(base);
+	struct mk_pci_held *held;
 	int node, ret;
+	u64 size;
 
 	if (!np)
 		return -ENODEV;
-	c = kzalloc_obj(*c);
-	if (!c) {
-		ret = -ENOMEM;
-		goto put;
-	}
-	if (of_property_read_u64_index(np, "reg", 1, &size)) {
-		ret = -EINVAL;
-		goto free;
-	}
+	if (irq_find_matching_fwnode(of_fwnode_handle(np), DOMAIN_BUS_ANY))
+		return 0;
+	if (!np->phandle || of_property_read_u64_index(np, "reg", 1, &size))
+		return -EINVAL;
 	/* The host's node of the ITS need not be online here */
 	node = numa_map_to_online_node(of_node_to_nid(np));
 
-	scoped_guard(mutex, &mk_its_claimed_lock) {
-		struct mk_its_claimed *done;
-
-		list_for_each_entry(done, &mk_its_claimed_list, list)
-			if (done->np == np) {
-				ret = 0;
-				goto free;
-			}
-	}
-
+	held = mk_pci_hold(mk_its_behind, np);
+	if (IS_ERR(held))
+		return PTR_ERR(held);
+	ret = mk_its_map_buses(np);
 	/* The unit node is the fwnode of the ITS domain from now on */
-	ret = its_claim(of_fwnode_handle(np), base, size, node);
-	if (ret)
-		goto free;
-	c->np = np;
-	scoped_guard(mutex, &mk_its_claimed_lock)
-		list_add_tail(&c->list, &mk_its_claimed_list);
-	return 0;
-free:
-	kfree(c);
-put:
-	of_node_put(np);
+	if (!ret)
+		ret = its_claim(of_fwnode_handle(np), base, size, node);
+	if (!ret) {
+		struct pci_dev *pdev = NULL;
+
+		for_each_pci_dev(pdev)
+			if (mk_its_behind(pdev, np))
+				dev_set_msi_domain(&pdev->dev, pci_msi_get_device_domain(pdev));
+	}
+	mk_pci_unhold(held);
 	return ret;
 }
 
