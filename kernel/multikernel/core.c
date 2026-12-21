@@ -164,6 +164,7 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 	instance->state = MK_STATE_READY;
 	mk_resources_init(&instance->res);
 	mutex_init(&instance->image_lock);
+	raw_spin_lock_init(&instance->chan.rx_lock);
 	INIT_LIST_HEAD(&instance->children);
 	INIT_LIST_HEAD(&instance->list);
 	INIT_LIST_HEAD(&instance->grant_pins);

@@ -102,42 +102,6 @@ void mk_doorbell_handle(void)
 	}
 }
 
-/**
- * mk_doorbell_poll() - Take a line without waiting for its interrupt
- * @peer: The kernel at the other end of the channel
- * @line: A line whose interrupt is requested
- *
- * For a caller that waits for the line where its interrupt cannot be
- * taken: with interrupts off on the CPU it is routed to, or while
- * stop_machine() holds every CPU. If the line is pending, its handler
- * runs here as it would in the interrupt, or is left to the CPU that is
- * running it already. Not for a threaded handler, and not from the
- * line's own handler.
- */
-void mk_doorbell_poll(struct mk_instance *peer, unsigned int line)
-{
-	struct mk_doorbell_rx *rx;
-	unsigned int irq;
-
-	if (line >= MK_DOORBELL_LINES)
-		return;
-	guard(rcu)();
-	rx = READ_ONCE(peer->chan.doorbell);
-	if (!rx)
-		return;
-	irq = irq_find_mapping(rx->domain, line);
-	if (irq && test_and_clear_bit(line % MK_DOORBELL_BLOCK,
-				      mk_doorbell_word(rx->dir, line)))
-		generic_handle_irq_safe(irq);
-}
-EXPORT_SYMBOL_GPL(mk_doorbell_poll);
-
-/* Leave a line pending, without an interrupt, for the next mk_doorbell_poll() */
-void mk_doorbell_rearm(struct mk_instance *peer, unsigned int line)
-{
-	set_bit(line % MK_DOORBELL_BLOCK, mk_doorbell_word(peer->chan.db_rx, line));
-}
-
 static void mk_doorbell_kick_self(struct mk_doorbell_rx *rx, unsigned int line, int cpu)
 {
 	/* A sender that read the old state set the bit before that */

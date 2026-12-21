@@ -52,8 +52,7 @@ static bool mk_message_defer(struct mk_instance *from, struct mk_message *msg,
 	struct mk_message *copy;
 
 	if (head - READ_ONCE(d->tail) >= MK_IPI_RING_SIZE) {
-		/* The work polls the line once it is done, which has to be pending */
-		mk_doorbell_rearm(from, MK_DOORBELL_LINE_MSG);
+		/* The work comes back for it, but may have made its last poll */
 		queue_work(system_unbound_wq, &d->work);
 		return false;
 	}
