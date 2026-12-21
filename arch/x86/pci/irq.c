@@ -1733,6 +1733,12 @@ static int pirq_enable_irq(struct pci_dev *dev)
 	if (pin && !pcibios_lookup_irq(dev, 1)) {
 		char *msg = "";
 
+		/* Nothing raises INTx, and the line may name another's IRQ */
+		if (!io_apic_assign_pci_irqs && !nr_legacy_irqs()) {
+			dev->irq = 0;
+			return 0;
+		}
+
 		if (!io_apic_assign_pci_irqs && dev->irq)
 			return 0;
 
