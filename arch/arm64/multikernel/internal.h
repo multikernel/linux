@@ -11,6 +11,8 @@ struct mk_instance;
 /* GIC interrupt specifier cells, as in dt-bindings/interrupt-controller/arm-gic.h */
 #define MK_GIC_PPI		1
 #define MK_GIC_PHANDLE		1
+/* An ITS unit, for the msi-map of the buses it takes over */
+#define MK_ITS_PHANDLE(i)	(0x6d6b0100 + (i))
 
 int mk_dtb_add_arch_nodes(void *fdt, struct mk_instance *instance);
 
