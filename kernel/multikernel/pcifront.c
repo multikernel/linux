@@ -107,36 +107,23 @@ static int mk_pcifront_ask(struct mk_pcifront_bus *fb, unsigned int devfn,
 	return 0;
 }
 
+/*
+ * Some ECAMs take only whole dword reads, and the host hands those over
+ * too, so read the way pci_generic_config_read32() does on any of them.
+ */
 static int mk_pcifront_direct(struct mk_pcifront_bus *fb, unsigned int devfn,
 			      int where, int size, u32 *val, u32 subtype)
 {
-	void __iomem *addr;
+	struct pci_bus *bus = pci_host_bridge_from_priv(fb)->bus;
+	int ret;
 
-	if (!fb->ecam) {
-		if (subtype == MK_PCI_CFG_READ)
-			*val = ~0U;
-		return PCIBIOS_DEVICE_NOT_FOUND;
-	}
+	if (subtype == MK_PCI_CFG_WRITE)
+		return pci_generic_config_write(bus, devfn, where, size, *val);
 
-	addr = fb->ecam + (devfn << 12);
-	if (subtype == MK_PCI_CFG_READ) {
-		/*
-		 * Reading config space has no side effect, so the whole
-		 * dword is right on any ECAM, and the only read some take:
-		 * the host hands over windows that need 32-bit reads too.
-		 */
-		*val = readl(addr + (where & ~3));
-		if (size < 4)
-			*val = (*val >> (8 * (where & 3))) &
-			       GENMASK(size * 8 - 1, 0);
-	} else if (size == 1) {
-		writeb(*val, addr + where);
-	} else if (size == 2) {
-		writew(*val, addr + where);
-	} else {
-		writel(*val, addr + where);
-	}
-	return PCIBIOS_SUCCESSFUL;
+	ret = pci_generic_config_read32(bus, devfn, where, size, val);
+	if (ret)
+		*val = ~0U;
+	return ret;
 }
 
 static int mk_pcifront_access(struct mk_pcifront_bus *fb, unsigned int devfn,
@@ -236,7 +223,17 @@ static void mk_pcifront_map_ecam(struct device_node *np,
 		fb->ecam_phys = ecam->start;
 }
 
+/* Reached only through mk_pcifront_direct(), once the host is fenced */
+static void __iomem *mk_pcifront_map_bus(struct pci_bus *bus,
+					 unsigned int devfn, int where)
+{
+	struct mk_pcifront_bus *fb = mk_pcifront_of(bus);
+
+	return fb->ecam ? fb->ecam + (devfn << 12) + where : NULL;
+}
+
 static struct pci_ops mk_pcifront_ops = {
+	.map_bus = mk_pcifront_map_bus,
 	.read = mk_pcifront_read,
 	.write = mk_pcifront_write,
 };
