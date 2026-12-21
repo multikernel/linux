@@ -64,20 +64,4 @@ static inline void mk_sdei_unreachable(void)
 }
 #endif
 
-/*
- * Ask the host to route a device's MSI to one of this kernel's CPUs, and to
- * move it to another later, for the instance's MSI domain
- * (irq-gic-v3-its-mk.c). Mapping sleeps; moving works in any context and
- * is done when it returns.
- */
-#ifdef CONFIG_MULTIKERNEL_ITS_PROXY
-int mk_msi_proxy_map(u32 domain, u32 rid, u32 event, u64 phys_cpu,
-		     phys_addr_t *doorbell);
-int mk_msi_proxy_move(u32 domain, u32 rid, u32 event, u64 phys_cpu);
-void mk_msi_proxy_unmap(u32 domain, u32 rid);
-#endif
-
-/* The node an instance reaches its host's ITSs through, for its MSIs */
-#define MK_ITS_PROXY_COMPATIBLE	"multikernel,gic-v3-its"
-
 #endif /* _ASM_ARM64_MULTIKERNEL_H */
