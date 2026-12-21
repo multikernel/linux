@@ -7,8 +7,8 @@
  *       iommu@fed90000 { ... };
  *   };
  *
- * A spawn that takes over from its host takes the units over. What a
- * unit's node says is the vendor's: VT-d in dmar.c.
+ * for a spawn that takes over from its host. What a unit's node says is
+ * the vendor's: VT-d in dmar.c.
  *
  * The MSIs of the functions lent to a spawn stay in the host's remapping
  * units, which point them at the spawn's CPUs (kernel/multikernel/msi.c).
@@ -54,14 +54,6 @@ struct device_node *mk_iommu_told_at(const char *compatible, u64 base)
 	return np;
 }
 
-/* A machine has units of one vendor */
-static bool mk_iommu_vtd(void)
-{
-	struct dmar_unit_desc vtd;
-
-	return !dmar_unit_get(0, &vtd);
-}
-
 int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 {
 	int ret;
@@ -71,7 +63,7 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 		if (ret)
 			return ret;
 	}
-	if (!mk_iommu_vtd())
+	if (!mk_dmar_units())
 		return 0;
 	ret = fdt_begin_node(fdt, "multikernel,iommus");
 	if (!ret)
@@ -81,11 +73,6 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 	if (!ret)
 		ret = mk_dmar_emit_units(fdt);
 	return ret ? ret : fdt_end_node(fdt);
-}
-
-int mk_arch_iommu_claim(u64 base)
-{
-	return intel_iommu_claim(base);
 }
 
 int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t cpu, u32 vector, u32 *hwirq)

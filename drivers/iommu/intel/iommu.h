@@ -506,9 +506,6 @@ struct irq_domain;
 struct ir_table {
 	struct irte *base;
 	unsigned long *bitmap;
-	/* The entries the owner of a foreign unit lent this kernel */
-	u32 foreign_first;
-	u32 foreign_count;
 };
 
 void intel_irq_remap_add_device(struct dmar_pci_notify_info *info);
@@ -1210,23 +1207,6 @@ int __domain_setup_first_level(struct intel_iommu *iommu, struct device *dev,
 			       int flags, struct iommu_domain *old);
 
 int dmar_ir_support(void);
-
-extern const struct dmar_foreign_ops *dmar_foreign;
-struct dmar_drhd_unit *dmar_find_drhd_by_base(u64 base);
-struct dmar_drhd_unit *dmar_foreign_drhd_unit(struct pci_dev *dev);
-
-static inline bool dmar_unit_foreign(struct intel_iommu *iommu)
-{
-	return iommu->drhd->foreign;
-}
-
-#ifdef CONFIG_IRQ_REMAP
-void intel_irq_remap_claim(struct intel_iommu *iommu);
-#else
-static inline void intel_irq_remap_claim(struct intel_iommu *iommu)
-{
-}
-#endif
 
 void iommu_flush_write_buffer(struct intel_iommu *iommu);
 struct iommu_domain *

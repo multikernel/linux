@@ -18,8 +18,13 @@ struct device_node *mk_iommu_told_at(const char *compatible, u64 base);
 	     np = mk_iommu_next_told(np, compatible))
 
 #ifdef CONFIG_DMAR_TABLE
+bool mk_dmar_units(void);
 int mk_dmar_emit_units(void *fdt);
 #else
+static inline bool mk_dmar_units(void)
+{
+	return false;
+}
 static inline int mk_dmar_emit_units(void *fdt)
 {
 	return 0;
