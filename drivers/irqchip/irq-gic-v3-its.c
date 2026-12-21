@@ -177,7 +177,6 @@ struct its_device {
 	u32			nr_ites;
 	u32			device_id;
 	bool			shared;
-	void			*foreign;	/* owner, when mapped for another kernel */
 };
 
 static struct {
@@ -255,7 +254,7 @@ static void its_free_pages(void *addr, unsigned int order)
 static struct gen_pool *itt_pool;
 
 /* A multikernel successor probes the ITSes of the kernel it took over from */
-#ifdef CONFIG_MULTIKERNEL_ITS_PROXY
+#ifdef CONFIG_MULTIKERNEL_ITS
 #define __its_init
 #else
 #define __its_init __init
@@ -2167,35 +2166,6 @@ static void merge_lpi_ranges(struct lpi_range *a, struct lpi_range *b)
 	kfree(a);
 }
 
-/* Take [@base, @base + @nr_lpis) out of the free LPIs, all of it or nothing */
-static int __maybe_unused take_lpi_range(u32 base, u32 nr_lpis)
-{
-	struct lpi_range *range, *tail;
-	u32 end = base + nr_lpis;
-
-	guard(mutex)(&lpi_range_lock);
-
-	list_for_each_entry(range, &lpi_range_list, entry) {
-		u32 range_end = range->base_id + range->span;
-
-		if (base < range->base_id || end > range_end)
-			continue;
-		if (end < range_end) {
-			tail = mk_lpi_range(end, range_end - end);
-			if (!tail)
-				return -ENOMEM;
-			list_add(&tail->entry, &range->entry);
-		}
-		range->span = base - range->base_id;
-		if (!range->span) {
-			list_del(&range->entry);
-			kfree(range);
-		}
-		return 0;
-	}
-	return -EBUSY;
-}
-
 static int free_lpi_range(u32 base, u32 nr_lpis)
 {
 	struct lpi_range *new, *old;
@@ -3647,12 +3617,6 @@ static int its_msi_prepare(struct irq_domain *domain, struct device *dev,
 
 	mutex_lock(&its->dev_alloc_lock);
 	its_dev = its_find_device(its, dev_id);
-	if (its_dev && its_dev->foreign) {
-		/* Mapped for another kernel, which is not an alias to share with */
-		its_dev = NULL;
-		err = -EBUSY;
-		goto out;
-	}
 	if (its_dev) {
 		/*
 		 * We already have seen this ID, probably through
@@ -3831,61 +3795,13 @@ static const struct irq_domain_ops its_domain_ops = {
 	.deactivate		= its_irq_domain_deactivate,
 };
 
-#ifdef CONFIG_MULTIKERNEL_ITS_PROXY
-/*
- * LPIs on behalf of another kernel.
- *
- * An ITS has one command queue, so a kernel that multikernel spawned on
- * some of the machine's CPUs cannot map the MSIs of its devices itself.
- * This kernel does it for it: the events of such a device are mapped to
- * LPIs from this kernel's allocator and routed to the collection of a
- * CPU the other kernel runs on. That collection is the one this kernel
- * mapped for the CPU before it gave it away, and its redistributor still
- * uses this kernel's LPI tables, which is why the configuration byte is
- * written here as well. No Linux interrupt exists for these LPIs on this
- * side: they never reach one of this kernel's CPU interfaces.
- *
- * Mapping sleeps. Moving a mapped event must not, because the other kernel
- * waits for it with interrupts off, like this kernel's own its_set_affinity()
- * waits for its MOVI; it may run in this kernel's interrupt handlers.
- * its_foreign_lock is what such a move holds against the device going away
- * under it.
- *
- * @owner is what the caller holds a device under for the other kernel,
- * and keeps the devices of different kernels apart. The ITS is the one
- * behind the device, named by the device's MSI domain: a machine has one
- * per socket or more, each with DeviceIDs, collections and a doorbell of
- * its own.
- */
-static DEFINE_RAW_SPINLOCK(its_foreign_lock);
-
-static struct its_node *its_foreign_its(struct irq_domain *domain)
-{
-	if (!domain || domain->ops != &its_domain_ops)
-		return NULL;
-	return msi_get_domain_info(domain)->data;
-}
-
-static void its_foreign_config(struct its_device *dev, u32 event, bool enable)
-{
-	u8 *cfg = gic_rdists->prop_table_va +
-		  dev->event_map.lpi_base + event - 8192;
-
-	*cfg = lpi_prop_prio | LPI_PROP_GROUP1 | (enable ? LPI_PROP_ENABLED : 0);
-
-	if (gic_rdists->flags & RDIST_FLAGS_PROPBASE_NEEDS_FLUSHING)
-		gic_flush_dcache_to_poc(cfg, sizeof(*cfg));
-	else
-		dsb(ishst);
-	its_send_inv(dev, event);
-}
-
+#ifdef CONFIG_MULTIKERNEL_ITS
 /*
  * A collection is only mapped for a CPU that has been online here, and an
  * ITS with erratum 23144 only reaches the CPUs of its own node.
  */
-static struct its_collection *its_foreign_collection(struct its_node *its,
-						     unsigned int cpu)
+static struct its_collection *its_remote_collection(struct its_node *its,
+						    unsigned int cpu)
 {
 	if (cpu >= nr_cpu_ids || !cpu_possible(cpu) ||
 	    its->collections[cpu].target_address == ~0ULL)
@@ -3898,236 +3814,64 @@ static struct its_collection *its_foreign_collection(struct its_node *its,
 	return &its->collections[cpu];
 }
 
-static void its_foreign_free(struct its_device *dev)
-{
-	its_lpi_free(dev->event_map.lpi_map, dev->event_map.lpi_base,
-		     dev->event_map.nr_lpis);
-	its_send_mapd(dev, 0);
-	its_free_device(dev);
-}
-
 /**
- * its_foreign_move - Move a mapped event to another CPU of the other kernel
- * @owner: as given to its_foreign_map()
- * @domain: MSI domain of the device
- * @dev_id: DeviceID as that ITS sees it
- * @event: event to move, which its_foreign_map() has mapped
- * @cpu: this kernel's number of the CPU to deliver to
+ * its_irq_retarget - Point an interrupt at a CPU this kernel gave away
+ * @irq: An MSI this kernel allocated and does not start
+ * @cpu: This kernel's number of the CPU, which another kernel now runs
  *
- * Returns once the ITS has moved the event, pending state included, so the
- * CPU it came from may go away. Safe in any context.
+ * The CPU's redistributor still runs on this kernel's LPI tables, so the
+ * LPI is enabled here, and stays enabled: the device masks it. Done when
+ * this returns, pending state included.
  *
- * Returns 0 or a negative error code.
+ * Return: the LPI the CPU takes, or a negative errno.
  */
-int its_foreign_move(void *owner, struct irq_domain *domain, u32 dev_id,
-		     u32 event, unsigned int cpu)
+int its_irq_retarget(unsigned int irq, unsigned int cpu)
 {
-	struct its_node *its = its_foreign_its(domain);
 	struct its_collection *col;
-	struct its_device *dev;
+	struct its_device *its_dev;
+	struct irq_data *d;
+	u32 event;
+	u8 *cfg;
 
-	if (!its)
+	for (d = irq_get_irq_data(irq); d; d = d->parent_data) {
+		if (d->chip == &its_irq_chip)
+			break;
+	}
+	if (!d)
 		return -ENODEV;
-	col = its_foreign_collection(its, cpu);
+	its_dev = irq_data_get_irq_chip_data(d);
+	col = its_remote_collection(its_dev->its, cpu);
 	if (!col)
 		return -EINVAL;
+	event = its_get_event_id(d);
 
-	guard(raw_spinlock_irqsave)(&its_foreign_lock);
+	its_dec_lpi_count(d, its_dev->event_map.col_map[event]);
+	its_inc_lpi_count(d, cpu);
+	its_dev->event_map.col_map[event] = cpu;
+	its_send_movi(its_dev, col, event);
 
-	dev = its_find_device(its, dev_id);
-	if (!dev || dev->foreign != owner || event >= dev->event_map.nr_lpis ||
-	    !test_bit(event, dev->event_map.lpi_map))
-		return -ENOENT;
-
-	dev->event_map.col_map[event] = cpu;
-	its_send_movi(dev, col, event);
-	return 0;
-}
-
-/* With @lpi_base, the device's events get the LPIs another owner gave them */
-static struct its_device *its_foreign_create(struct its_node *its, u32 dev_id,
-					     u32 nvecs, int lpi_base)
-{
-	struct its_device *dev;
-	unsigned long *lpi_map;
-	u32 nr_lpis;
-
-	nvecs = roundup_pow_of_two(max(nvecs, 1U));
-	if (lpi_base < 0)
-		return its_create_device(its, dev_id, nvecs, true);
-
-	dev = its_create_device(its, dev_id, nvecs, false);
-	if (!dev)
-		return NULL;
-	nr_lpis = min_t(u32, nvecs, dev->nr_ites);
-	lpi_map = bitmap_zalloc(nr_lpis, GFP_KERNEL);
-	if (!lpi_map || take_lpi_range(lpi_base, nr_lpis)) {
-		bitmap_free(lpi_map);
-		its_send_mapd(dev, 0);
-		its_free_device(dev);
-		return NULL;
-	}
-	dev->event_map.lpi_map = lpi_map;
-	dev->event_map.lpi_base = lpi_base;
-	dev->event_map.nr_lpis = nr_lpis;
-	return dev;
-}
-
-static int __its_foreign_map(void *owner, struct irq_domain *domain,
-			     u32 dev_id, u32 event, u32 nvecs, unsigned int cpu,
-			     int lpi, phys_addr_t *doorbell)
-{
-	struct its_node *its = its_foreign_its(domain);
-	int lpi_base = lpi < 0 ? -1 : lpi - event;
-	struct its_collection *col;
-	struct its_device *dev;
-
-	if (!its)
-		return -ENODEV;
-	col = its_foreign_collection(its, cpu);
-	if (!col)
-		return -EINVAL;
-
-	guard(mutex)(&its->dev_alloc_lock);
-
-	dev = its_find_device(its, dev_id);
-	if (dev && dev->foreign != owner)
-		return -EBUSY;
-	if (dev && lpi_base >= 0 && dev->event_map.lpi_base != lpi_base)
-		return -EINVAL;
-	if (!dev) {
-		dev = its_foreign_create(its, dev_id, nvecs, lpi_base);
-		if (!dev)
-			return -ENOMEM;
-		/* The ITS may give fewer than asked for */
-		if (event >= dev->event_map.nr_lpis) {
-			its_foreign_free(dev);
-			return -ERANGE;
-		}
-		dev->foreign = owner;
-	}
-	if (event >= dev->event_map.nr_lpis)
-		return -ERANGE;
-
-	scoped_guard(raw_spinlock_irqsave, &its_foreign_lock) {
-		dev->event_map.col_map[event] = cpu;
-		if (test_and_set_bit(event, dev->event_map.lpi_map)) {
-			its_send_movi(dev, col, event);
-		} else {
-			its_send_mapti(dev, dev->event_map.lpi_base + event,
-				       event);
-			its_foreign_config(dev, event, true);
-		}
-	}
-	if (doorbell)
-		*doorbell = its->get_msi_base(dev);
-	return dev->event_map.lpi_base + event;
-}
-
-/**
- * its_foreign_map - Route a device's event to a CPU of another kernel
- * @owner: what the caller holds the device under for the other kernel
- * @domain: MSI domain of the device, which names the ITS behind it
- * @dev_id: DeviceID as that ITS sees it
- * @event: event (MSI data) to map
- * @nvecs: events the device will use at most, fixed by the first call
- * @cpu: this kernel's number of the CPU to deliver to
- * @doorbell: set to the address the device has to write the event to
- *
- * Mapping an event that is mapped already moves it to @cpu.
- *
- * Returns the LPI, which is the INTID the other kernel takes on @cpu,
- * or a negative error code.
- */
-int its_foreign_map(void *owner, struct irq_domain *domain, u32 dev_id,
-		    u32 event, u32 nvecs, unsigned int cpu,
-		    phys_addr_t *doorbell)
-{
-	return __its_foreign_map(owner, domain, dev_id, event, nvecs, cpu, -1,
-				 doorbell);
-}
-
-/**
- * its_foreign_keep - Map an event again, at the LPI it had
- * @owner: as for its_foreign_map()
- * @domain: MSI domain that names the ITS
- * @dev_id: DeviceID as that ITS sees it
- * @event: event to map
- * @nvecs: as for its_foreign_map()
- * @cpu: this kernel's number of the CPU to deliver to
- * @lpi: the LPI the event had
- *
- * For a kernel that took the ITS over from the one that mapped the event:
- * the device and the CPU know the event by that LPI, so it stays. The event
- * is raised once, as the device may have written it while it was unmapped.
- *
- * Returns 0 or a negative error code.
- */
-int its_foreign_keep(void *owner, struct irq_domain *domain, u32 dev_id,
-		     u32 event, u32 nvecs, unsigned int cpu, u32 lpi)
-{
-	struct its_node *its = its_foreign_its(domain);
-	struct its_device *dev;
-	int ret;
-
-	ret = __its_foreign_map(owner, domain, dev_id, event, nvecs, cpu, lpi,
-				NULL);
-	if (ret < 0)
-		return ret;
-
-	guard(raw_spinlock_irqsave)(&its_foreign_lock);
-	dev = its_find_device(its, dev_id);
-	if (dev)
-		its_send_int(dev, event);
-	return 0;
-}
-
-/**
- * its_foreign_unmap - Drop everything mapped for a device of another kernel
- * @owner: as given to its_foreign_map()
- * @domain: MSI domain of the device
- * @dev_id: DeviceID as that ITS sees it
- *
- * For when that kernel no longer has the device, or is gone, whether it
- * let go in order or not: the device must not raise its LPIs any more.
- * Nothing happens unless @owner mapped the device.
- */
-void its_foreign_unmap(void *owner, struct irq_domain *domain, u32 dev_id)
-{
-	struct its_node *its = its_foreign_its(domain);
-	struct its_device *dev;
-	unsigned int event;
-
-	if (!its)
-		return;
-
-	guard(mutex)(&its->dev_alloc_lock);
-
-	dev = its_find_device(its, dev_id);
-	if (!dev || dev->foreign != owner)
-		return;
-
-	/* No move finds the device from here on, and none is under way */
-	scoped_guard(raw_spinlock_irqsave, &its_foreign_lock)
-		dev->foreign = NULL;
-
-	for_each_set_bit(event, dev->event_map.lpi_map, dev->event_map.nr_lpis) {
-		its_foreign_config(dev, event, false);
-		its_send_discard(dev, event);
-	}
-
-	its_foreign_free(dev);
+	cfg = gic_rdists->prop_table_va + d->hwirq - 8192;
+	*cfg = lpi_prop_prio | LPI_PROP_GROUP1 | LPI_PROP_ENABLED;
+	if (gic_rdists->flags & RDIST_FLAGS_PROPBASE_NEEDS_FLUSHING)
+		gic_flush_dcache_to_poc(cfg, sizeof(*cfg));
+	else
+		dsb(ishst);
+	its_send_inv(its_dev, event);
+	return d->hwirq;
 }
 
 /*
- * The doorbell of the ITS behind a device with MSI domain @domain, which
- * an IOMMU in front of the device has to let through. 0 if there is none.
+ * The doorbell of the ITS behind a device with MSI domain @domain, or 0 if
+ * no ITS is behind it
  */
-phys_addr_t its_foreign_doorbell(struct irq_domain *domain)
+phys_addr_t its_msi_doorbell(struct irq_domain *domain)
 {
-	struct its_node *its = its_foreign_its(domain);
+	struct its_node *its;
 
-	return its ? its->phys_base + GITS_TRANSLATER : 0;
+	if (!domain || domain->ops != &its_domain_ops)
+		return 0;
+	its = msi_get_domain_info(domain)->data;
+	return its->phys_base + GITS_TRANSLATER;
 }
 
 /* The @i-th ITS, or -ENOENT past the last */
@@ -6253,7 +5997,7 @@ int __init its_init(struct fwnode_handle *handle, struct rdists *rdists,
 	return 0;
 }
 
-#ifdef CONFIG_MULTIKERNEL_ITS_PROXY
+#ifdef CONFIG_MULTIKERNEL_ITS
 /*
  * A multikernel tenant leaves the ITSes to the kernel that spawned it,
  * but knows the GIC they belong to, in case it takes them over.

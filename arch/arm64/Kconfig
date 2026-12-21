@@ -1628,8 +1628,8 @@ config ARCH_SUPPORTS_MULTIKERNEL
 config MULTIKERNEL_FW_PARK
 	def_bool MULTIKERNEL
 
-# An ITS has one command queue, so the host maps MSIs for its instances
-config MULTIKERNEL_ITS_PROXY
+# An ITS has one command queue, which the host keeps for its instances
+config MULTIKERNEL_ITS
 	def_bool MULTIKERNEL && ARM_GIC_V3_ITS && PCI_MSI
 
 config ARCH_SUPPORTS_CRASH_DUMP

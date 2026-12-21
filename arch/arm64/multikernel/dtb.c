@@ -111,7 +111,5 @@ int mk_dtb_add_arch_nodes(void *fdt, struct mk_instance *instance)
 		ret = mk_dtb_add_sdei(fdt);
 	if (!ret)
 		ret = mk_dtb_add_tenancy(fdt);
-	if (!ret)
-		ret = mk_dtb_add_pci(fdt);
 	return ret;
 }

@@ -69,7 +69,7 @@ static int mk_its_build_map(const struct its_unit_desc *its,
 	for_each_pci_dev(pdev) {
 		struct irq_domain *d = dev_get_msi_domain(&pdev->dev);
 
-		if (its_foreign_doorbell(d) != its->base + GITS_TRANSLATER)
+		if (its_msi_doorbell(d) != its->base + GITS_TRANSLATER)
 			continue;
 		ret = mk_its_map_add(map, n, pci_domain_nr(pdev->bus),
 				     pci_dev_id(pdev),
@@ -186,43 +186,10 @@ static struct device_node *mk_its_unit(u64 base)
 struct mk_its_claimed {
 	struct list_head list;
 	struct device_node *np;
-	struct irq_domain *domain;
 };
 
 static LIST_HEAD(mk_its_claimed_list);
 static DEFINE_MUTEX(mk_its_claimed_lock);
-
-/**
- * mk_its_lookup - The claimed ITS behind a PCI function
- * @domain: PCI domain of the function
- * @rid: bus << 8 | devfn
- * @its: set to the MSI domain of the ITS
- * @dev_id: set to the DeviceID of the function there
- *
- * Sleeps. Returns 0, or -ENOENT unless this kernel claimed the ITS.
- */
-int mk_its_lookup(u32 domain, u32 rid, struct irq_domain **its, u32 *dev_id)
-{
-	struct mk_its_claimed *c;
-	const __be32 *map;
-	int i, len;
-
-	guard(mutex)(&mk_its_claimed_lock);
-	list_for_each_entry(c, &mk_its_claimed_list, list) {
-		map = of_get_property(c->np, "multikernel,msi-map", &len);
-		for (i = 0; map && i + 4 <= len / sizeof(*map); i += 4) {
-			u32 first = be32_to_cpup(map + i + 1);
-
-			if (be32_to_cpup(map + i) == domain && rid >= first &&
-			    rid - first < be32_to_cpup(map + i + 3)) {
-				*its = c->domain;
-				*dev_id = be32_to_cpup(map + i + 2) + rid - first;
-				return 0;
-			}
-		}
-	}
-	return -ENOENT;
-}
 
 int mk_arch_iommu_claim(u64 base)
 {
@@ -260,16 +227,26 @@ int mk_arch_iommu_claim(u64 base)
 	if (ret)
 		goto free;
 	c->np = np;
-	c->domain = irq_find_matching_fwnode(of_fwnode_handle(np),
-					     DOMAIN_BUS_NEXUS);
 	scoped_guard(mutex, &mk_its_claimed_lock)
 		list_add_tail(&c->list, &mk_its_claimed_list);
-
-	mk_msi_proxy_rebind();
 	return 0;
 free:
 	kfree(c);
 put:
 	of_node_put(np);
 	return ret;
+}
+
+int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t phys_cpu, u32 vector, u32 *hwirq)
+{
+	int cpu = arch_cpu_from_physical_id(phys_cpu);
+	int lpi;
+
+	if (cpu < 0)
+		return -EINVAL;
+	lpi = its_irq_retarget(irq, cpu);
+	if (lpi < 0)
+		return lpi;
+	*hwirq = lpi;
+	return 0;
 }

@@ -134,13 +134,13 @@ PCI devices
     The root buses above an instance's devices appear as
     ``pci-host-ecam-generic`` bridges with the devices as their only
     children. INTx is not available. MSIs go through the host's ITSs: the
-    boot tree has a ``multikernel,gic-v3-its`` node, the spawn asks the
-    host over the message ring to map each vector, and the host answers
-    with the LPI that will arrive and the doorbell address to program into
-    the device. The host picks the ITS behind each device, so nothing about
-    the machine's ITSs appears in the tree. It drops the mappings when the
-    instance halts. A root bus with no ITS behind it gets no ``msi-map``,
-    and its devices no interrupts.
+    host maps every event of a device as it lends it, and the boot tree
+    has a ``multikernel,msi`` node that is the ``msi-parent`` of each bus.
+    The spawn asks the host over the message ring to move each vector to
+    one of its CPUs, and the host answers with the LPI that will arrive
+    and the message to program into the device. The mappings go with the
+    lease. A root bus with no ITS behind it gets no ``msi-parent``, and
+    its devices no interrupts.
     Unbind the host's driver before the instance is started, and bind it
     again once the instance is stopped if the host should use the device.
 
