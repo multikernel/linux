@@ -86,6 +86,7 @@ extern int amd_iommu_register_ga_log_notifier(int (*notifier)(u32));
 extern int amd_iommu_update_ga(void *data, int cpu, bool ga_log_intr);
 extern int amd_iommu_activate_guest_mode(void *data, int cpu, bool ga_log_intr);
 extern int amd_iommu_deactivate_guest_mode(void *data);
+int amd_iommu_irq_retarget(unsigned int irq, u32 apicid, u8 vector);
 
 /* Remapping entries of a function lent to another kernel */
 int amd_iommu_irte_write(struct pci_dev *pdev, unsigned int index, u8 vector,
@@ -113,6 +114,11 @@ static inline int amd_iommu_activate_guest_mode(void *data, int cpu, bool ga_log
 static inline int amd_iommu_deactivate_guest_mode(void *data)
 {
 	return 0;
+}
+
+static inline int amd_iommu_irq_retarget(unsigned int irq, u32 apicid, u8 vector)
+{
+	return -ENODEV;
 }
 
 static inline int amd_iommu_irte_write(struct pci_dev *pdev, unsigned int index,
