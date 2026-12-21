@@ -65,7 +65,8 @@ int mk_msi_lease_grant(struct mk_lease *lease)
 {
 	struct pci_dev *pdev = lease->pdev;
 	unsigned int flags = PCI_IRQ_MSIX;
-	int n;
+	struct msi_msg msg;
+	int n, ret;
 
 	lockdep_assert_held(&lease->lock);
 
@@ -87,7 +88,13 @@ int mk_msi_lease_grant(struct mk_lease *lease)
 	if (n < 0)
 		return n;
 	lease->msi_vectors = n;
-	return devm_add_action_or_reset(&pdev->dev, mk_msi_lease_end, lease);
+	ret = devm_add_action_or_reset(&pdev->dev, mk_msi_lease_end, lease);
+	if (ret)
+		return ret;
+
+	/* The lease domain has no MSI cookie, so the message names the doorbell itself */
+	get_cached_msi_msg(pci_irq_vector(pdev, 0), &msg);
+	return mk_lease_allow_msi(lease, (u64)msg.address_hi << 32 | msg.address_lo);
 }
 
 static int mk_msi_route_apply(struct mk_instance *from, const struct mk_msi_route_req *req,
