@@ -7,7 +7,6 @@
  *       compatible = "multikernel,vtd";
  *       reg = <base size>;
  *       linux,pci-domain = <0>;
- *       numa-node-id = <0>;			if known
  *       multikernel,functions = <rid count>, ...;
  *   };
  *
@@ -23,7 +22,6 @@
 #include <linux/init.h>
 #include <linux/libfdt.h>
 #include <linux/multikernel.h>
-#include <linux/numa.h>
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
@@ -59,17 +57,45 @@ static int mk_dmar_range_add(struct mk_dmar_range **map, int *n, u32 rid)
 	return 0;
 }
 
+/* As the VT-d driver finds it: a scope that holds the function or a bridge above it */
+static bool mk_dmar_unit_has(struct dmar_drhd_unit *drhd, struct pci_dev *pdev)
+{
+	struct device *dev;
+	int i;
+
+	if (drhd->segment != pci_domain_nr(pdev->bus))
+		return false;
+	for (; pdev; pdev = pdev->bus->self) {
+		for_each_active_dev_scope(drhd->devices, drhd->devices_cnt, i, dev) {
+			if (dev == &pdev->dev)
+				return true;
+		}
+	}
+	return false;
+}
+
+/* The firmware lists the unit that takes the rest of a segment last */
+static struct dmar_drhd_unit *mk_dmar_unit_of(struct pci_dev *pdev)
+{
+	struct dmar_drhd_unit *drhd;
+
+	for_each_drhd_unit(drhd) {
+		if (drhd->ignored || drhd->segment != pci_domain_nr(pdev->bus))
+			continue;
+		if (drhd->include_all || mk_dmar_unit_has(drhd, pdev))
+			return drhd;
+	}
+	return NULL;
+}
+
 /* A virtual function sits behind its physical function's unit, enabled or not yet */
-static int mk_dmar_ranges(const struct dmar_unit_desc *unit,
-			  struct mk_dmar_range **map, int *n)
+static int mk_dmar_ranges(struct dmar_drhd_unit *drhd, struct mk_dmar_range **map, int *n)
 {
 	struct pci_dev *pdev = NULL;
 	int i, ret = 0;
-	u64 base;
 
 	for_each_pci_dev(pdev) {
-		if (pdev->is_virtfn || pci_domain_nr(pdev->bus) != unit->segment ||
-		    dmar_device_unit(pdev, &base) || base != unit->base)
+		if (pdev->is_virtfn || mk_dmar_unit_of(pdev) != drhd)
 			continue;
 		ret = mk_dmar_range_add(map, n, pci_dev_id(pdev));
 		for (i = 0; !ret && i < pci_sriov_get_totalvfs(pdev); i++)
@@ -85,10 +111,10 @@ static int mk_dmar_ranges(const struct dmar_unit_desc *unit,
 }
 
 /* What this kernel was told itself it passes on; only the first kernel looks */
-static int mk_dmar_emit_functions(void *fdt, const struct dmar_unit_desc *unit)
+static int mk_dmar_emit_functions(void *fdt, struct dmar_drhd_unit *drhd)
 {
 	struct device_node *told __free(device_node) =
-		mk_iommu_told_at(MK_DMAR_COMPATIBLE, unit->base);
+		mk_iommu_told_at(MK_DMAR_COMPATIBLE, drhd->reg_base_addr);
 	struct mk_dmar_range *map = NULL;
 	const void *cells;
 	fdt32_t *out;
@@ -98,7 +124,7 @@ static int mk_dmar_emit_functions(void *fdt, const struct dmar_unit_desc *unit)
 	if (cells)
 		return fdt_property(fdt, MK_DMAR_FUNCTIONS, cells, len);
 
-	ret = mk_dmar_ranges(unit, &map, &n);
+	ret = mk_dmar_ranges(drhd, &map, &n);
 	if (!ret && n)
 		ret = fdt_property_placeholder(fdt, MK_DMAR_FUNCTIONS,
 					       2 * n * sizeof(*out), (void **)&out);
@@ -110,34 +136,44 @@ static int mk_dmar_emit_functions(void *fdt, const struct dmar_unit_desc *unit)
 	return ret;
 }
 
-static int mk_dmar_emit_unit(void *fdt, const struct dmar_unit_desc *unit)
+static int mk_dmar_emit_unit(void *fdt, struct dmar_drhd_unit *drhd)
 {
-	fdt64_t reg[2] = { cpu_to_fdt64(unit->base), cpu_to_fdt64(unit->size) };
+	fdt64_t reg[2] = { cpu_to_fdt64(drhd->reg_base_addr), cpu_to_fdt64(drhd->reg_size) };
 	char name[32];
 	int ret;
 
-	snprintf(name, sizeof(name), "iommu@%llx", unit->base);
+	snprintf(name, sizeof(name), "iommu@%llx", drhd->reg_base_addr);
 	ret = fdt_begin_node(fdt, name);
 	if (!ret)
 		ret = fdt_property_string(fdt, "compatible", MK_DMAR_COMPATIBLE);
 	if (!ret)
 		ret = fdt_property(fdt, "reg", reg, sizeof(reg));
 	if (!ret)
-		ret = fdt_property_u32(fdt, "linux,pci-domain", unit->segment);
-	if (!ret && unit->node != NUMA_NO_NODE)
-		ret = fdt_property_u32(fdt, "numa-node-id", unit->node);
+		ret = fdt_property_u32(fdt, "linux,pci-domain", drhd->segment);
 	if (!ret)
-		ret = mk_dmar_emit_functions(fdt, unit);
+		ret = mk_dmar_emit_functions(fdt, drhd);
 	return ret ? ret : fdt_end_node(fdt);
+}
+
+bool mk_dmar_units(void)
+{
+	guard(rwsem_read)(&dmar_global_lock);
+	return !list_empty(&dmar_drhd_units);
 }
 
 /* Describe the units inside the node of the units; a libfdt error code */
 int mk_dmar_emit_units(void *fdt)
 {
-	struct dmar_unit_desc unit;
-	int i, ret = 0;
+	struct dmar_drhd_unit *drhd;
+	int ret = 0;
 
-	for (i = 0; !ret && !dmar_unit_get(i, &unit); i++)
-		ret = mk_dmar_emit_unit(fdt, &unit);
+	guard(rwsem_read)(&dmar_global_lock);
+	for_each_drhd_unit(drhd) {
+		if (drhd->ignored)
+			continue;
+		ret = mk_dmar_emit_unit(fdt, drhd);
+		if (ret)
+			break;
+	}
 	return ret;
 }

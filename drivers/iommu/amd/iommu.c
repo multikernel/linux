@@ -150,10 +150,6 @@ static void update_dte256(struct amd_iommu *iommu, struct iommu_dev_data *dev_da
 	struct dev_table_entry *dev_table = get_dev_table(iommu);
 	struct dev_table_entry *ptr = &dev_table[dev_data->devid];
 
-	/* The table is its owner's; amd_iommu_claim() writes this entry */
-	if (iommu->foreign)
-		return;
-
 	spin_lock_irqsave(&dev_data->dte_lock, flags);
 
 	if (!(ptr->data[0] & DTE_FLAG_V)) {
@@ -369,59 +365,6 @@ static struct amd_iommu *rlookup_amd_iommu(struct device *dev)
 	if (devid < 0)
 		return NULL;
 	return __rlookup_amd_iommu(seg, PCI_SBDF_TO_DEVID(devid));
-}
-
-/* The device table @iommu has loaded, as its register tells */
-phys_addr_t amd_iommu_loaded_dev_table(struct amd_iommu *iommu, size_t *size)
-{
-	u64 entry = readq(iommu->mmio_base + MMIO_DEV_TABLE_OFFSET);
-
-	*size = ((entry & ~PAGE_MASK) + 1) << 12;
-	return __sme_clr(entry) & PAGE_MASK;
-}
-
-/**
- * amd_iommu_unit_get - Describe the @i-th IOMMU this kernel drives
- * @i: index of the IOMMU
- * @desc: filled with its description
- *
- * Return: 0, or -ENOENT past the last IOMMU.
- */
-int amd_iommu_unit_get(int i, struct amd_iommu_unit_desc *desc)
-{
-	struct amd_iommu *iommu = get_amd_iommu(i);
-	size_t size;
-
-	if (!iommu)
-		return -ENOENT;
-	desc->base = iommu->mmio_phys;
-	desc->size = iommu->mmio_phys_end;
-	desc->segment = iommu->pci_seg->id;
-	desc->irq_remap = amd_iommu_irq_remap;
-	desc->cap = iommu->cap;
-	desc->dev_table = amd_iommu_loaded_dev_table(iommu, &size);
-	desc->dev_table_size = size;
-	return 0;
-}
-
-/**
- * amd_iommu_device_unit - The IOMMU @pdev sits behind
- * @pdev: the device
- * @base: filled with the register base of the IOMMU
- * @devid: filled with the device ID the interrupts of @pdev are remapped
- *	   under, which the firmware may have aliased to another device's
- *
- * Return: 0, or -ENODEV when no IOMMU covers @pdev.
- */
-int amd_iommu_device_unit(struct pci_dev *pdev, u64 *base, u16 *devid)
-{
-	struct amd_iommu *iommu = rlookup_amd_iommu(&pdev->dev);
-
-	if (!iommu)
-		return -ENODEV;
-	*base = iommu->mmio_phys;
-	*devid = iommu->pci_seg->alias_table[pci_dev_id(pdev)];
-	return 0;
 }
 
 static struct iommu_dev_data *alloc_dev_data(struct amd_iommu *iommu, u16 devid)
@@ -802,8 +745,7 @@ static void iommu_ignore_device(struct amd_iommu *iommu, struct device *dev)
 
 	devid = PCI_SBDF_TO_DEVID(sbdf);
 	pci_seg->rlookup_table[devid] = NULL;
-	if (!iommu->foreign)
-		memset(&dev_table[devid], 0, sizeof(struct dev_table_entry));
+	memset(&dev_table[devid], 0, sizeof(struct dev_table_entry));
 
 	setup_aliases(iommu, dev);
 }
@@ -1442,10 +1384,6 @@ static int __iommu_queue_command_sync(struct amd_iommu *iommu,
 {
 	unsigned int count = 0;
 	u32 left, next_tail;
-
-	/* The command buffer is its owner's; amd_iommu_claim() flushes it all */
-	if (iommu->foreign)
-		return 0;
 
 	next_tail = (iommu->cmd_buf_tail + sizeof(*cmd)) % CMD_BUFFER_SIZE;
 again:
@@ -3090,8 +3028,7 @@ static int amd_iommu_set_dirty_tracking(struct iommu_domain *domain,
 		dte = &get_dev_table(iommu)[dev_data->devid];
 		new = dte->data[0];
 		new = (enable ? new | DTE_FLAG_HAD : new & ~DTE_FLAG_HAD);
-		if (!iommu->foreign)
-			dte->data[0] = new;
+		dte->data[0] = new;
 		spin_unlock(&dev_data->dte_lock);
 
 		/* Flush device DTE */
@@ -3186,10 +3123,6 @@ static int amd_iommu_def_domain_type(struct device *dev)
 	if (!dev_data)
 		return 0;
 
-	/* Its owner lends a device with its memory mapped 1:1 */
-	if (get_amd_iommu_from_dev(dev)->foreign)
-		return IOMMU_DOMAIN_IDENTITY;
-
 	/* Always use DMA domain for untrusted device */
 	if (dev_is_pci(dev) && to_pci_dev(dev)->untrusted)
 		return IOMMU_DOMAIN_DMA;
@@ -3253,7 +3186,7 @@ static void iommu_flush_irt_and_complete(struct amd_iommu *iommu, u16 devid)
 	unsigned long flags;
 	struct iommu_cmd cmd, cmd2;
 
-	if (iommu->irtcachedis_enabled || iommu->foreign)
+	if (iommu->irtcachedis_enabled)
 		return;
 
 	build_inv_irt(&cmd, devid);
@@ -3291,9 +3224,6 @@ static void set_dte_irq_entry(struct amd_iommu *iommu, u16 devid,
 	struct dev_table_entry *dte = &get_dev_table(iommu)[devid];
 	struct iommu_dev_data *dev_data = search_dev_data(iommu, devid);
 
-	if (iommu->foreign)
-		return;
-
 	if (dev_data)
 		spin_lock(&dev_data->dte_lock);
 
@@ -3307,69 +3237,6 @@ static void set_dte_irq_entry(struct amd_iommu *iommu, u16 devid,
 
 	if (dev_data)
 		spin_unlock(&dev_data->dte_lock);
-}
-
-static void fill_dte_irq(struct amd_iommu_pci_seg *pci_seg, u16 devid,
-			 struct iommu_dev_data *dev_data)
-{
-	struct dev_table_entry *dte = &pci_seg->dev_table[devid];
-	struct irq_remap_table *table;
-	u64 new = DTE_IRQ_REMAP_ENABLE;
-
-	guard(spinlock_irqsave)(&iommu_table_lock);
-	table = pci_seg->irq_lookup_table[devid];
-	if (table)
-		new |= iommu_virt_to_phys(table->table) | DTE_IRQ_REMAP_INTCTL |
-		       iommu_get_int_tablen(dev_data);
-	if (!amd_iommu_irq_remap)
-		new = 0;
-	if (dev_data)
-		spin_lock(&dev_data->dte_lock);
-	WRITE_ONCE(dte->data[2], new);
-	WRITE_ONCE(dte->data[3], 0);
-	if (dev_data)
-		spin_unlock(&dev_data->dte_lock);
-}
-
-/*
- * Write the entries of the functions behind @iommu, and of those behind no
- * IOMMU, into a device table that held another kernel's until now. An
- * entry is written from the state it is derived from and under the locks
- * that state changes under, as that state may have changed while writes
- * were left out. The entry of an attached function changes in place, each
- * half at once, as its DMA and its interrupts go on. Any other function
- * gets neither.
- */
-void amd_iommu_fill_dev_table(struct amd_iommu *iommu)
-{
-	struct amd_iommu_pci_seg *pci_seg = iommu->pci_seg;
-	struct dev_table_entry *dte = pci_seg->dev_table;
-	struct iommu_dev_data *dev_data;
-	struct amd_iommu *behind;
-	u32 devid;
-
-	for (devid = 0; devid <= pci_seg->last_bdf; devid++) {
-		behind = pci_seg->rlookup_table[devid];
-		if (behind && behind != iommu)
-			continue;
-		dev_data = behind ? search_dev_data(iommu, devid) : NULL;
-		if (!dev_data) {
-			fill_dte_irq(pci_seg, devid, NULL);
-			WRITE_ONCE(dte[devid].data[0], DTE_FLAG_V | DTE_FLAG_TV);
-			WRITE_ONCE(dte[devid].data[1], 0);
-			continue;
-		}
-		guard(mutex)(&dev_data->mutex);
-		fill_dte_irq(pci_seg, devid, dev_data);
-		if (dev_data->domain) {
-			dev_update_dte(dev_data, true);
-			continue;
-		}
-		scoped_guard(spinlock_irqsave, &dev_data->dte_lock) {
-			WRITE_ONCE(dte[devid].data[0], DTE_FLAG_V | DTE_FLAG_TV);
-			WRITE_ONCE(dte[devid].data[1], 0);
-		}
-	}
 }
 
 static struct irq_remap_table *get_irq_table(struct amd_iommu *iommu, u16 devid)
@@ -3591,39 +3458,10 @@ static int __modify_irte_ga(struct amd_iommu *iommu, u16 devid, int index,
 	return 0;
 }
 
-/*
- * The owner's table first, which is the one the IOMMU has loaded: an entry
- * it refuses is not delivered. This kernel's table holds the same, for
- * amd_iommu_claim().
- */
-static int foreign_irte_write(struct amd_iommu *iommu, u16 devid, int index,
-			      u8 vector, u32 apicid)
-{
-	int ret;
-
-	if (!iommu->foreign)
-		return 0;
-	ret = amd_iommu_foreign->irte_write(iommu->mmio_phys, devid, index,
-					    vector, apicid);
-	if (ret)
-		pr_warn_ratelimited("%04x:%02x:%02x.%x: owner refused entry %d: %d\n",
-				    iommu->pci_seg->id, PCI_BUS_NUM(devid),
-				    PCI_SLOT(devid), PCI_FUNC(devid), index, ret);
-	return ret;
-}
-
 static int modify_irte_ga(struct amd_iommu *iommu, u16 devid, int index,
 			  struct irte_ga *irte)
 {
-	u32 apicid = irte->lo.fields_remap.destination |
-		     (u32)irte->hi.fields.destination << 24;
 	int ret;
-
-	ret = foreign_irte_write(iommu, devid, index,
-				 irte->lo.fields_remap.valid ?
-				 irte->hi.fields.vector : 0, apicid);
-	if (ret)
-		return ret;
 
 	ret = __modify_irte_ga(iommu, devid, index, irte);
 	if (ret)
@@ -3639,13 +3477,6 @@ static int modify_irte(struct amd_iommu *iommu,
 {
 	struct irq_remap_table *table;
 	unsigned long flags;
-	int ret;
-
-	ret = foreign_irte_write(iommu, devid, index,
-				 irte->fields.valid ? irte->fields.vector : 0,
-				 irte->fields.destination);
-	if (ret)
-		return ret;
 
 	table = get_irq_table(iommu, devid);
 	if (!table)
@@ -3668,8 +3499,6 @@ static void free_irte(struct amd_iommu *iommu, u16 devid, int index)
 	table = get_irq_table(iommu, devid);
 	if (!table)
 		return;
-
-	foreign_irte_write(iommu, devid, index, 0, 0);
 
 	raw_spin_lock_irqsave(&table->lock, flags);
 	iommu->irte_ops->clear_allocated(table, index);
@@ -4386,100 +4215,6 @@ int amd_iommu_create_irq_domain(struct amd_iommu *iommu)
 		return -ENOMEM;
 	}
 	return 0;
-}
-
-/*
- * Remapping entries of a function lent to another kernel. That kernel
- * picks the entries, as the table of a lent function has no other user,
- * and says where each is delivered. The table stays this kernel's to
- * write. The caller checks that the function is lent to whoever asks.
- */
-static struct amd_iommu *irte_unit(struct pci_dev *pdev, u16 *devid,
-				   unsigned int *max_irqs)
-{
-	struct iommu_dev_data *dev_data;
-	struct amd_iommu *iommu;
-
-	if (!amd_iommu_irq_remap)
-		return NULL;
-	iommu = rlookup_amd_iommu(&pdev->dev);
-	if (!iommu || iommu->foreign)
-		return NULL;
-	*devid = PCI_SBDF_TO_DEVID(get_device_sbdf_id(&pdev->dev));
-	dev_data = search_dev_data(iommu, *devid);
-	*max_irqs = dev_data ? dev_data->max_irqs : MAX_IRQS_PER_TABLE_512;
-	return iommu;
-}
-
-/**
- * amd_iommu_irte_write - Deliver a remapping entry to a vector of a CPU
- * @pdev: the function
- * @index: the entry
- * @vector: the vector, or 0 to clear the entry
- * @apicid: APIC ID of the CPU
- *
- * Return: 0, -ENODEV if this kernel does not remap the interrupts of
- * @pdev, or -EINVAL for an entry or a destination the table cannot name.
- */
-int amd_iommu_irte_write(struct pci_dev *pdev, unsigned int index, u8 vector,
-			 u32 apicid)
-{
-	union {
-		union irte legacy;
-		struct irte_ga ga;
-	} entry;
-	struct irq_remap_table *table;
-	struct amd_iommu *iommu;
-	unsigned int max_irqs;
-	u16 devid;
-
-	iommu = irte_unit(pdev, &devid, &max_irqs);
-	if (!iommu)
-		return -ENODEV;
-	if (index >= max_irqs)
-		return -EINVAL;
-	if (!vector) {
-		free_irte(iommu, devid, index);
-		return 0;
-	}
-	/* An entry of vector 0 counts as free */
-	if (vector < FIRST_EXTERNAL_VECTOR)
-		return -EINVAL;
-	/* Truncated, the interrupt would reach a CPU nobody checked */
-	if (apicid > 0xff && (!AMD_IOMMU_GUEST_IR_GA(amd_iommu_guest_ir) ||
-			      amd_iommu_xt_mode != IRQ_REMAP_X2APIC_MODE))
-		return -EINVAL;
-
-	table = alloc_irq_table(iommu, devid, pdev, max_irqs);
-	if (!table)
-		return -ENOMEM;
-	scoped_guard(raw_spinlock_irqsave, &table->lock)
-		iommu->irte_ops->set_allocated(table, index);
-	iommu->irte_ops->prepare(&entry, APIC_DELIVERY_MODE_FIXED, false,
-				 vector, apicid, devid);
-	iommu->irte_ops->activate(iommu, &entry, devid, index);
-	return 0;
-}
-
-/**
- * amd_iommu_irte_release - Clear every remapping entry of a function
- * @pdev: the function, which is no longer lent
- */
-void amd_iommu_irte_release(struct pci_dev *pdev)
-{
-	struct irq_remap_table *table;
-	struct amd_iommu *iommu;
-	unsigned int max_irqs, i;
-	u16 devid;
-
-	iommu = irte_unit(pdev, &devid, &max_irqs);
-	table = iommu ? get_irq_table(iommu, devid) : NULL;
-	if (!table)
-		return;
-	scoped_guard(raw_spinlock_irqsave, &table->lock)
-		for (i = 0; i < max_irqs; i++)
-			iommu->irte_ops->clear_allocated(table, i);
-	iommu_flush_irt_and_complete(iommu, devid);
 }
 #endif
 
