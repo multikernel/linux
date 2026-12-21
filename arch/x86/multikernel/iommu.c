@@ -75,6 +75,12 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 	return ret ? ret : fdt_end_node(fdt);
 }
 
+/* AMD-Vi units are not described, so not taken over */
+int mk_arch_iommu_claim(u64 base)
+{
+	return mk_dmar_claim(base);
+}
+
 int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t cpu, u32 vector, u32 *hwirq)
 {
 	int ret;
