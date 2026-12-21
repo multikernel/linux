@@ -1688,6 +1688,43 @@ static struct irq_chip intel_ir_chip_post_msi = {
 	.irq_set_vcpu_affinity	= intel_ir_set_vcpu_affinity,
 };
 
+/**
+ * intel_irq_remap_retarget - Point an interrupt at a CPU this kernel does not run
+ * @irq: An interrupt this kernel allocated and does not start
+ * @apicid: Physical APIC ID of the destination
+ * @vector: Vector at the destination
+ *
+ * The entry keeps its source verification; the destination is physical,
+ * whatever mode this kernel's APIC runs in.
+ *
+ * Context: Any. Return: 0, -ENODEV if a VT-d unit does not remap @irq, or
+ * -ERANGE if the unit cannot reach @apicid.
+ */
+int intel_irq_remap_retarget(unsigned int irq, u32 apicid, u8 vector)
+{
+	struct intel_ir_data *ir_data;
+	struct irq_data *d;
+	struct irte irte;
+
+	for (d = irq_get_irq_data(irq); d; d = d->parent_data) {
+		if (d->chip == &intel_ir_chip || d->chip == &intel_ir_chip_post_msi)
+			break;
+	}
+	if (!d)
+		return -ENODEV;
+	if (!eim_mode && apicid > 0xff)
+		return -ERANGE;
+
+	ir_data = d->chip_data;
+	prepare_irte(&irte, vector, apicid);
+	irte.dst_mode = 0;
+	irte.redir_hint = 0;
+	irte.sid = ir_data->irte_entry.sid;
+	irte.sq = ir_data->irte_entry.sq;
+	irte.svt = ir_data->irte_entry.svt;
+	return modify_irte(&ir_data->irq_2_iommu, &irte);
+}
+
 static void fill_msi_msg(struct msi_msg *msg, u32 index, u32 subhandle)
 {
 	memset(msg, 0, sizeof(*msg));
