@@ -1889,7 +1889,7 @@ static struct syscore iommu_syscore = {
 	.ops = &iommu_syscore_ops,
 };
 
-static void __init init_iommu_pm_ops(void)
+static void init_iommu_pm_ops(void)
 {
 	register_syscore(&iommu_syscore);
 }
@@ -2684,6 +2684,30 @@ out_free_dmar:
 	intel_iommu_free_dmars();
 	up_write(&dmar_global_lock);
 	return ret;
+}
+
+/**
+ * intel_iommu_hotplug_start - Start the driver for units added after boot
+ *
+ * In a kernel that found none at boot, what intel_iommu_init() sets up
+ * for all units, before the first is added.
+ *
+ * Return: 0, or -ENODEV if the driver is turned off
+ */
+int intel_iommu_hotplug_start(void)
+{
+	static DEFINE_MUTEX(start_lock);
+
+	guard(mutex)(&start_lock);
+	if (intel_iommu_enabled)
+		return 0;
+	if (no_iommu || dmar_disabled)
+		return -ENODEV;
+
+	dmar_register_bus_notifier();
+	init_iommu_pm_ops();
+	intel_iommu_enabled = 1;
+	return 0;
 }
 
 static int domain_context_clear_one_cb(struct pci_dev *pdev, u16 alias, void *opaque)

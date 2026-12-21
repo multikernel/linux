@@ -835,7 +835,7 @@ int __init dmar_dev_scope_init(void)
 	return dmar_dev_scope_status;
 }
 
-void __init dmar_register_bus_notifier(void)
+void dmar_register_bus_notifier(void)
 {
 	bus_register_notifier(&pci_bus_type, &dmar_pci_bus_nb);
 }
@@ -2292,6 +2292,98 @@ release_drhd:
 	dmar_walk_dsm_resource(handle, DMAR_DSM_FUNC_DRHD,
 			       &dmar_hp_release_drhd, NULL);
 out:
+	return ret;
+}
+
+/* Each DRHD of a list of remapping structures, the others ignored */
+static int dmar_walk_drhds(void *start, size_t len, dmar_res_handler_t handler, void *arg)
+{
+	struct dmar_res_callback callback = {
+		.cb[ACPI_DMAR_TYPE_HARDWARE_UNIT] = handler,
+		.arg[ACPI_DMAR_TYPE_HARDWARE_UNIT] = arg,
+		.ignore_unhandled = true,
+	};
+
+	return dmar_walk_remapping_entries(start, len, &callback);
+}
+
+/* What a device added after its unit gets from the bus notifier */
+static int dmar_hp_bind_present(struct acpi_dmar_header *header, void *arg)
+{
+	struct acpi_dmar_hardware_unit *drhd = (void *)header;
+	struct dmar_drhd_unit *dmaru = dmar_find_dmaru(drhd);
+	struct dmar_pci_notify_info *info;
+	struct pci_dev *dev = NULL;
+	int ret;
+
+	for_each_pci_dev(dev) {
+		if (dev->is_virtfn)
+			continue;
+		info = dmar_alloc_pci_notify_info(dev, BUS_NOTIFY_ADD_DEVICE);
+		if (!info) {
+			pci_dev_put(dev);
+			return -ENOMEM;
+		}
+		ret = dmar_insert_dev_scope(info, drhd + 1, (void *)drhd + drhd->header.length,
+					    dmaru->segment, dmaru->devices, dmaru->devices_cnt);
+		if (ret > 0)
+			intel_irq_remap_add_device(info);
+		dmar_free_pci_notify_info(info);
+		if (ret < 0) {
+			pci_dev_put(dev);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+/**
+ * dmar_hotplug_add_units - Hot add the units of a list of remapping structures
+ * @start: DRHD structures, as a DMAR table holds them
+ * @len: Their length
+ *
+ * For units no _DSM describes, also in a kernel that found none at boot,
+ * and with devices behind them that are present already. Those must not
+ * be doing DMA or raising interrupts: a unit is taken as at boot, its
+ * translation and remapping turned off if they were on, and the devices
+ * get domains of this kernel only once it runs.
+ *
+ * Return: 0 or a negative errno
+ */
+int dmar_hotplug_add_units(void *start, size_t len)
+{
+	struct pci_dev *dev = NULL;
+	int count = 0, ret;
+
+	ret = intel_iommu_hotplug_start();
+	if (ret)
+		return ret;
+
+	down_write(&dmar_global_lock);
+	ret = dmar_walk_drhds(start, len, dmar_validate_one_drhd, (void *)1);
+	if (!ret)
+		ret = dmar_walk_drhds(start, len, dmar_parse_one_drhd, &count);
+	if (!ret && !count)
+		ret = -ENODEV;
+	if (ret)
+		goto release;
+	ret = dmar_walk_drhds(start, len, dmar_hp_add_drhd, NULL);
+	if (ret) {
+		dmar_walk_drhds(start, len, dmar_hp_remove_drhd, NULL);
+		goto release;
+	}
+	ret = dmar_walk_drhds(start, len, dmar_hp_bind_present, NULL);
+	up_write(&dmar_global_lock);
+
+	/* Outside the lock, as intel_iommu_init() registers the units */
+	for_each_pci_dev(dev)
+		if (intel_iommu_enabled)
+			iommu_probe_device(&dev->dev);
+	return ret;
+
+release:
+	dmar_walk_drhds(start, len, dmar_hp_release_drhd, NULL);
+	up_write(&dmar_global_lock);
 	return ret;
 }
 
