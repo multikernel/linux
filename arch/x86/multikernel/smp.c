@@ -100,9 +100,11 @@ void __noreturn mk_arch_enter_pool_state(void *info)
  */
 static void __noreturn mk_force_stop(struct pt_regs *regs)
 {
-	pr_emerg("CPU %d: Forcible shutdown via NMI (instance %d)\n",
-		 smp_processor_id(), mk_self ? mk_self->id : -1);
-
+	/*
+	 * The caller logs the forced halt. printk from this NMI can
+	 * queue local IRQ work which cannot run before the CPU parks
+	 * and would be delivered to its next owner.
+	 */
 	mk_save_stop_regs(regs);
 	cpu_emergency_disable_virtualization();
 	mk_arch_enter_pool_state(NULL);
