@@ -33,7 +33,7 @@ int mk_unregister_stop_notifier(struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(mk_unregister_stop_notifier);
 
-static void mk_instance_notify_stopped(struct mk_instance *instance)
+void mk_instance_notify_stopped(struct mk_instance *instance)
 {
 	blocking_notifier_call_chain(&mk_stop_notifiers, 0, instance);
 }
@@ -695,7 +695,6 @@ static void mk_instance_cut_off(struct mk_instance *instance)
 	/* Not at the next boot: a backend may set its device up again before then */
 	mk_virtio_table_reset(instance);
 	mk_instance_fence_devices(instance);
-	mk_instance_notify_stopped(instance);
 }
 
 /*
@@ -915,8 +914,6 @@ static void mk_promote(struct mk_instance *host)
 	/* With an armed successor of its own, a panic here is its cue, not a reset */
 	if (mk_panic_parks && panic_timeout == -1)
 		panic_timeout = 0;
-	/* While the host still has the ID its connections were made to */
-	mk_instance_notify_stopped(host);
 
 	mutex_lock(&mk_instance_mutex);
 	old_id = mk_self->id;

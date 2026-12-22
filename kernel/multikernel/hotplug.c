@@ -500,19 +500,6 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
  * Requests from another kernel
  */
 
-/* A request, carried from the interrupt it arrived in to a worker */
-struct mk_hotplug_work {
-	struct work_struct work;
-	struct mk_instance *from;
-	u64 seq;
-	u32 operation;
-	union {
-		struct mk_cpu_resource_payload cpu;
-		struct mk_mem_resource_payload mem;
-		struct mk_device_resource_payload dev;
-	} req;
-};
-
 static int mk_hotplug_device_add(struct mk_device_resource_payload *dev)
 {
 	int ret;
@@ -533,13 +520,33 @@ static int mk_hotplug_device_add(struct mk_device_resource_payload *dev)
 				dev->driver_override, dev->flags);
 }
 
-static int mk_hotplug_run(struct mk_hotplug_work *hp)
+static int mk_hotplug_run(u32 operation, void *payload, u32 payload_len)
 {
-	struct mk_cpu_resource_payload *cpu = &hp->req.cpu;
-	struct mk_mem_resource_payload *mem = &hp->req.mem;
-	struct mk_device_resource_payload *dev = &hp->req.dev;
+	struct mk_cpu_resource_payload *cpu = payload;
+	struct mk_mem_resource_payload *mem = payload;
+	struct mk_device_resource_payload *dev = payload;
+	size_t size;
 
-	switch (hp->operation) {
+	switch (operation) {
+	case MK_RES_CPU_ADD:
+	case MK_RES_CPU_REMOVE:
+		size = sizeof(*cpu);
+		break;
+	case MK_RES_MEM_ADD:
+	case MK_RES_MEM_REMOVE:
+		size = sizeof(*mem);
+		break;
+	case MK_RES_DEVICE_ADD:
+	case MK_RES_DEVICE_REMOVE:
+		size = sizeof(*dev);
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (payload_len < size)
+		return -EINVAL;
+
+	switch (operation) {
 	case MK_RES_CPU_ADD:
 		return mk_do_cpu_add(cpu->cpu_id, cpu->numa_node, cpu->flags,
 				     NULL);
@@ -552,81 +559,20 @@ static int mk_hotplug_run(struct mk_hotplug_work *hp)
 		return mk_do_mem_remove(mem->start_pfn, mem->nr_pages);
 	case MK_RES_DEVICE_ADD:
 		return mk_hotplug_device_add(dev);
-	case MK_RES_DEVICE_REMOVE:
+	default:
 		return mk_do_device_remove(dev->domain, dev->bus, dev->devfn);
-	default:
-		return -EINVAL;
 	}
-}
-
-static void mk_hotplug_work_fn(struct work_struct *work)
-{
-	struct mk_hotplug_work *hp = container_of(work, struct mk_hotplug_work, work);
-	int result = mk_hotplug_run(hp);
-
-	mk_reply(hp->from, MK_MSG_RESOURCE, hp->operation, hp->seq, &result,
-		 sizeof(result));
-	mk_instance_put(hp->from);
-	kfree(hp);
-}
-
-/*
- * A request may wait for the kernel it came from, which the worker of its
- * messages must not: hand it to a work of its own, which answers it.
- */
-static int mk_hotplug_queue(struct mk_instance *from, u32 operation, u64 seq,
-			    void *payload, u32 payload_len)
-{
-	struct mk_hotplug_work *hp;
-	size_t size;
-
-	switch (operation) {
-	case MK_RES_CPU_ADD:
-	case MK_RES_CPU_REMOVE:
-		size = sizeof(hp->req.cpu);
-		break;
-	case MK_RES_MEM_ADD:
-	case MK_RES_MEM_REMOVE:
-		size = sizeof(hp->req.mem);
-		break;
-	case MK_RES_DEVICE_ADD:
-	case MK_RES_DEVICE_REMOVE:
-		size = sizeof(hp->req.dev);
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	if (payload_len < size)
-		return -EINVAL;
-
-	/* Only the kernel that spawned this one says what it runs on */
-	if (from != mk_parent())
-		return -EPERM;
-
-	hp = kmalloc_obj(*hp, GFP_KERNEL);
-	if (!hp)
-		return -ENOMEM;
-
-	INIT_WORK(&hp->work, mk_hotplug_work_fn);
-	hp->from = mk_instance_get(from);
-	hp->seq = seq;
-	hp->operation = operation;
-	memcpy(&hp->req, payload, size);
-	schedule_work(&hp->work);
-
-	return 0;
 }
 
 static void mk_resource_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
 				    u64 seq, void *payload, u32 payload_len, void *ctx)
 {
-	int ret;
+	int result = -EPERM;
 
-	ret = mk_hotplug_queue(from, subtype, seq, payload, payload_len);
-	if (ret < 0)
-		pr_err("Request 0x%x of instance %d not taken: %d\n",
-		       subtype, from->id, ret);
+	/* Only the kernel that spawned this one says what it runs on */
+	if (from == mk_parent())
+		result = mk_hotplug_run(subtype, payload, payload_len);
+	mk_reply(from, MK_MSG_RESOURCE, subtype, seq, &result, sizeof(result));
 }
 
 /*
@@ -646,8 +592,7 @@ int __init mk_hotplug_init(void)
 	int ret;
 
 	/* Register handler for resource management messages */
-	ret = mk_register_msg_worker(MK_MSG_RESOURCE, NULL,
-				     mk_resource_msg_handler, NULL);
+	ret = mk_register_msg_handler(MK_MSG_RESOURCE, mk_resource_msg_handler, NULL);
 	if (ret < 0) {
 		pr_err("Failed to register the message handler: %d\n", ret);
 		return ret;

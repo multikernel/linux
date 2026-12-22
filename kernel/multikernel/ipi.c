@@ -16,6 +16,8 @@
 #include <linux/kexec.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
 #include "internal.h"
 
 static_assert(sizeof(struct mk_message) == MK_MSG_SIZE);
@@ -34,10 +36,10 @@ static inline unsigned int mk_ring_idx(unsigned int i)
 }
 
 /**
- * mk_ipi_rx_add - Start draining the ring a child produces on
+ * mk_ipi_rx_add - Start draining the rings a child produces on
  * @instance: Child about to run, with its rings freshly cleared
  *
- * Return: 0, or a negative error code if the message line of the channel
+ * Return: 0, or a negative error code if the message lines of the channel
  * cannot be had.
  */
 int mk_ipi_rx_add(struct mk_instance *instance)
@@ -51,16 +53,53 @@ int mk_ipi_rx_add(struct mk_instance *instance)
 }
 
 /**
- * mk_ipi_rx_del - Stop draining the ring a child produces on
- * @instance: Child that is no longer running
+ * mk_ipi_rx_del - Stop draining the rings a peer produces on
+ * @instance: Peer that is no longer running
  *
- * Once this returns, no drain is looking at the instance's ring.
+ * Once this returns, what the peer sent has been handled, except on
+ * MK_RING_VSOCK: user space can block that work for as long as it likes, so
+ * only mk_ipi_rx_flush() waits for it. The work tells the stop notifiers once
+ * it is done.
  */
 void mk_ipi_rx_del(struct mk_instance *instance)
 {
-	/* Drains hold the lock, in the interrupt and in mk_ipi_poll() alike */
-	guard(raw_spinlock_irqsave)(&instance->chan.rx_lock);
-	WRITE_ONCE(instance->chan.rx_on, false);
+	struct mk_channel *chan = &instance->chan;
+	enum mk_ring i;
+
+	/* What drains MK_RING_IRQ holds the lock, mk_ipi_poll() too */
+	scoped_guard(raw_spinlock_irqsave, &chan->rx_lock) {
+		/* Handle nothing the peer sent after the first time */
+		if (!chan->rx_on)
+			return;
+		WRITE_ONCE(chan->rx_on, false);
+	}
+
+	for (i = 0; i < MK_NR_RINGS; i++) {
+		struct mk_ring_rx *rx = &chan->ring_rx[i];
+
+		if (i == MK_RING_IRQ || !rx->irq)
+			continue;
+		synchronize_hardirq(rx->irq);
+		/* An interrupt that came too late has queued nothing */
+		queue_work(system_dfl_wq, &rx->work);
+		if (i != MK_RING_VSOCK)
+			flush_work(&rx->work);
+	}
+}
+
+/**
+ * mk_ipi_rx_flush - Wait until all that a stopped child sent has been handled
+ * @instance: The child
+ *
+ * Before its ring is cleared for another run, or its ID can go to another
+ * instance. Not under mk_instance_mutex, which the work may take.
+ */
+void mk_ipi_rx_flush(struct mk_instance *instance)
+{
+	struct mk_ring_rx *rx = &instance->chan.ring_rx[MK_RING_VSOCK];
+
+	if (rx->irq)
+		flush_work(&rx->work);
 }
 
 /**
@@ -77,8 +116,6 @@ static void mk_channel_to_child(struct mk_channel *chan, phys_addr_t phys)
 	chan->phys = phys;
 	WRITE_ONCE(chan->tx, &shared->to_child);
 	WRITE_ONCE(chan->rx, &shared->to_parent);
-	WRITE_ONCE(chan->db_tx, &shared->db_to_child);
-	WRITE_ONCE(chan->db_rx, &shared->db_to_parent);
 }
 
 /**
@@ -95,8 +132,6 @@ void mk_channel_to_parent(struct mk_channel *chan,
 	chan->phys = phys;
 	WRITE_ONCE(chan->tx, &shared->to_parent);
 	WRITE_ONCE(chan->rx, &shared->to_child);
-	WRITE_ONCE(chan->db_tx, &shared->db_to_parent);
-	WRITE_ONCE(chan->db_rx, &shared->db_to_child);
 	WRITE_ONCE(chan->rx_on, true);
 }
 
@@ -104,8 +139,6 @@ static void mk_channel_close(struct mk_channel *chan)
 {
 	WRITE_ONCE(chan->tx, NULL);
 	WRITE_ONCE(chan->rx, NULL);
-	WRITE_ONCE(chan->db_tx, NULL);
-	WRITE_ONCE(chan->db_rx, NULL);
 	chan->phys = 0;
 }
 
@@ -148,6 +181,7 @@ int mk_instance_alloc_ring(struct mk_instance *instance)
  */
 void mk_instance_clear_ring(struct mk_instance *instance)
 {
+	mk_ipi_rx_flush(instance);
 	memset(instance->force_halt, 0, PAGE_SIZE);
 	memset(phys_to_virt(instance->chan.phys), 0,
 	       sizeof(struct mk_shared_data));
@@ -160,15 +194,24 @@ void mk_instance_clear_ring(struct mk_instance *instance)
  */
 void mk_instance_free_ring(struct mk_instance *instance)
 {
+	enum mk_ring i;
+
 	if (!instance->force_halt)
 		return;
 
-	if (instance->chan.irq) {
-		free_irq(instance->chan.irq, instance);
-		irq_dispose_mapping(instance->chan.irq);
-		instance->chan.irq = 0;
+	for (i = 0; i < MK_NR_RINGS; i++) {
+		struct mk_ring_rx *rx = &instance->chan.ring_rx[i];
+
+		if (!rx->irq)
+			continue;
+		free_irq(rx->irq, rx);
+		irq_dispose_mapping(rx->irq);
+		rx->irq = 0;
+		if (i == MK_RING_IRQ)
+			continue;
+		cancel_work_sync(&rx->work);
+		kfree(rx->msg);
 	}
-	mk_message_defer_free(instance);
 	mk_doorbell_destroy(instance);
 	mk_pool_mem_zfree(instance->chan.phys, sizeof(struct mk_shared_data));
 	mk_channel_close(&instance->chan);
@@ -202,8 +245,8 @@ void mk_arm_force_halt(struct mk_instance *instance)
 	smp_wmb();
 }
 
-/* Bulk data leaves the other slots to control messages and replies */
-#define MK_IPI_RING_BULK	(MK_IPI_RING_SIZE - 16)
+/* One slot stays empty, to tell a full ring from an empty one */
+#define MK_IPI_RING_FULL	(MK_IPI_RING_SIZE - 1)
 
 static unsigned int mk_ring_used(struct mk_ipi_ring *ring)
 {
@@ -219,23 +262,24 @@ int mk_ipi_check_peer(struct mk_instance *instance)
 	return READ_ONCE(instance->chan.tx) ? 0 : -ENODEV;
 }
 
-static bool mk_ipi_has_room(struct mk_instance *instance)
+static bool mk_ipi_has_room(struct mk_instance *instance, enum mk_ring ring_id)
 {
-	return mk_ring_used(instance->chan.tx) < MK_IPI_RING_BULK;
+	return mk_ring_used(&instance->chan.tx->rings[ring_id]) < MK_IPI_RING_FULL;
 }
 
-/* Sleep until the ring to @instance has room for bulk data, or it is down */
-int mk_ipi_wait_room(struct mk_instance *instance)
+/* Sleep until a ring to @instance has room, or it is down */
+int mk_ipi_wait_room(struct mk_instance *instance, enum mk_ring ring_id)
 {
 	swait_event_idle_exclusive(instance->chan.tx_wait,
 				   mk_ipi_check_peer(instance) ||
-				   mk_ipi_has_room(instance));
+				   mk_ipi_has_room(instance, ring_id));
 	return mk_ipi_check_peer(instance);
 }
 
 /**
- * mk_ipi_send - Write a message into the ring to an instance and ring its doorbell
+ * mk_ipi_send - Write a message into a ring to an instance and ring its doorbell
  * @instance: Target instance, a reference held by the caller
+ * @ring_id: The ring
  * @msg_type: Message type
  * @subtype: Message subtype
  * @seq: Sequence number, see struct mk_message
@@ -248,10 +292,12 @@ int mk_ipi_wait_room(struct mk_instance *instance)
  * Return: 0 on success, -EHOSTDOWN if @instance is not running, -ENOSPC
  * if its ring is full, or another negative error code.
  */
-int mk_ipi_send(struct mk_instance *instance, u32 msg_type, u32 subtype,
-		u64 seq, u32 flags, const void *payload, u32 payload_len)
+int mk_ipi_send(struct mk_instance *instance, enum mk_ring ring_id,
+		u32 msg_type, u32 subtype, u64 seq, u32 flags,
+		const void *payload, u32 payload_len)
 {
 	u32 data_size = offsetof(struct mk_message, payload) + payload_len;
+	struct mk_shared_dir *tx;
 	struct mk_ipi_ring *ring;
 	struct mk_message *slot;
 	unsigned int head, next_head, tail;
@@ -263,7 +309,8 @@ int mk_ipi_send(struct mk_instance *instance, u32 msg_type, u32 subtype,
 	if (payload_len > MK_MSG_MAX_PAYLOAD)
 		return -EMSGSIZE;
 
-	ring = READ_ONCE(instance->chan.tx);
+	tx = READ_ONCE(instance->chan.tx);
+	ring = &tx->rings[ring_id];
 
 	do {
 		head = mk_ring_idx(atomic_read(&ring->head));
@@ -281,8 +328,8 @@ int mk_ipi_send(struct mk_instance *instance, u32 msg_type, u32 subtype,
 			if (!__ratelimit(&mk_ipi_full_rs))
 				return -ENOSPC;
 			printk_deferred(KERN_WARNING
-					"multikernel: IPI ring full for instance %d (head=%u, tail=%u)\n",
-					instance->id, head, tail);
+					"multikernel: IPI ring %d full for instance %d (head=%u, tail=%u)\n",
+					ring_id, instance->id, head, tail);
 			return -ENOSPC;
 		}
 	} while (atomic_cmpxchg(&ring->head, head, next_head) != head);
@@ -303,19 +350,35 @@ int mk_ipi_send(struct mk_instance *instance, u32 msg_type, u32 subtype,
 	 */
 	smp_store_release(&slot->data_size, data_size);
 
-	mk_doorbell_ring(instance, MK_DOORBELL_LINE_MSG);
+	mk_doorbell_ring(instance, ring_id);
 	return 0;
 }
 
-static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from)
+static void mk_ipi_take(struct mk_ring_rx *rx, struct mk_message *slot, u32 size)
 {
+	if (size < offsetof(struct mk_message, payload) || size > sizeof(*slot)) {
+		pr_warn_ratelimited("message of %u bytes dropped\n", size);
+		return;
+	}
+	if (rx->msg)
+		slot = memcpy(rx->msg, slot, size);
+	mk_message_receive(slot, size, rx->id, rx->peer);
+}
+
+/*
+ * Bounded, so that a peer that keeps sending cannot hold this CPU, or a
+ * flush. A ring holds less than that, and what is sent meanwhile has its
+ * doorbell rung again, so nothing is left behind.
+ */
+static void mk_ipi_drain_ring(struct mk_ring_rx *rx)
+{
+	struct mk_ipi_ring *ring = &rx->peer->chan.rx->rings[rx->id];
 	struct mk_message *slot;
-	unsigned int head, tail;
+	unsigned int head, tail, used;
 	bool was_full = false;
 	u32 data_size;
 	int i;
 
-	/* Bounded, so that a peer that keeps sending cannot hold this CPU */
 	for (i = 0; i < MK_IPI_RING_SIZE; i++) {
 		tail = mk_ring_idx(atomic_read(&ring->tail));
 		head = mk_ring_idx(atomic_read(&ring->head));
@@ -340,75 +403,127 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 		if (data_size == 0)
 			break;
 
-		/* No room for it yet: the worker comes back for it */
-		if (!mk_message_receive(slot, data_size, from))
-			break;
+		mk_ipi_take(rx, slot, data_size);
 
 		/* Mark consumed so the slot reads as unpublished again */
 		slot->data_size = 0;
 		atomic_set(&ring->tail, mk_ring_idx(tail + 1));
 		/* A sender that missed the new tail has its head seen here */
 		smp_mb();
-		was_full |= mk_ring_used(ring) + 1 >= MK_IPI_RING_BULK;
+		used = mk_ring_used(ring);
+		was_full |= used + 1 >= MK_IPI_RING_FULL;
+
+		/* The peer may have a sender waiting: let it refill meanwhile */
+		if (was_full && used <= MK_IPI_RING_SIZE / 2) {
+			mk_doorbell_ring(rx->peer, rx->id);
+			was_full = false;
+		}
 	}
 
-	/* The peer may have a sender waiting for room */
 	if (was_full)
-		mk_doorbell_ring(from, MK_DOORBELL_LINE_MSG);
+		mk_doorbell_ring(rx->peer, rx->id);
 }
 
-static void mk_ipi_drain(struct mk_instance *peer)
+/* MK_RING_IRQ, under the channel's rx_lock */
+static void mk_ipi_drain(struct mk_ring_rx *rx)
 {
-	struct mk_ipi_ring *ring = READ_ONCE(peer->chan.rx);
-
-	/* The peer rings the same line when it has made room */
-	swake_up_one(&peer->chan.tx_wait);
-
 	this_cpu_write(mk_draining, true);
-	if (ring && READ_ONCE(peer->chan.rx_on))
-		mk_ipi_drain_ring(ring, peer);
+	if (READ_ONCE(rx->peer->chan.rx_on))
+		mk_ipi_drain_ring(rx);
 	this_cpu_write(mk_draining, false);
 }
 
 static irqreturn_t mk_ipi_irq(int irq, void *data)
 {
-	struct mk_instance *peer = data;
+	struct mk_ring_rx *rx = data;
+	struct mk_channel *chan = &rx->peer->chan;
 
-	guard(raw_spinlock)(&peer->chan.rx_lock);
-	mk_ipi_drain(peer);
+	/* The peer rings the line of a ring it made room in, too */
+	swake_up_one(&chan->tx_wait);
+
+	guard(raw_spinlock)(&chan->rx_lock);
+	mk_ipi_drain(rx);
 	return IRQ_HANDLED;
+}
+
+static irqreturn_t mk_ipi_work_irq(int irq, void *data)
+{
+	struct mk_ring_rx *rx = data;
+
+	/* Not in the work, which user space can block */
+	swake_up_one(&rx->peer->chan.tx_wait);
+
+	if (READ_ONCE(rx->peer->chan.rx_on))
+		queue_work(system_dfl_wq, &rx->work);
+	return IRQ_HANDLED;
+}
+
+static void mk_ipi_work(struct work_struct *work)
+{
+	struct mk_ring_rx *rx = container_of(work, struct mk_ring_rx, work);
+
+	mk_ipi_drain_ring(rx);
+	/* Not before: a packet handled later could connect a socket again */
+	if (rx->id == MK_RING_VSOCK && !READ_ONCE(rx->peer->chan.rx_on))
+		mk_instance_notify_stopped(rx->peer);
+}
+
+static int mk_ipi_request_ring(struct mk_instance *peer, enum mk_ring ring_id)
+{
+	struct mk_ring_rx *rx = &peer->chan.ring_rx[ring_id];
+	irq_handler_t handler = mk_ipi_irq;
+	unsigned int irq;
+	int ret;
+
+	if (rx->irq)
+		return 0;
+
+	rx->peer = peer;
+	rx->id = ring_id;
+	if (ring_id != MK_RING_IRQ) {
+		rx->msg = kmalloc_obj(*rx->msg, GFP_KERNEL);
+		if (!rx->msg)
+			return -ENOMEM;
+		INIT_WORK(&rx->work, mk_ipi_work);
+		handler = mk_ipi_work_irq;
+	}
+
+	ret = -ENOMEM;
+	irq = mk_doorbell_irq(peer, ring_id, NULL);
+	if (!irq)
+		goto free;
+	/* mk_ipi_poll() drains MK_RING_IRQ from the caller, in any context */
+	ret = request_irq(irq, handler, IRQF_NO_THREAD, "mk-ipi", rx);
+	if (ret)
+		goto dispose;
+	rx->irq = irq;
+	return 0;
+
+dispose:
+	irq_dispose_mapping(irq);
+free:
+	kfree(rx->msg);
+	rx->msg = NULL;
+	return ret;
 }
 
 /**
  * mk_ipi_request_irq - Take the messages of a peer
- * @peer: The parent, or a child with a ring
+ * @peer: The parent, or a child with a channel
  *
- * Messages are announced on line MK_DOORBELL_LINE_MSG of the channel. Until
- * this is called they wait in the ring with the line pending.
+ * Messages are announced on the doorbell line of their ring. Until this is
+ * called they wait in the ring with the line pending.
  *
- * Return: 0 or a negative error code.
+ * Return: 0 or a negative error code, after which it may be called again.
  */
 int mk_ipi_request_irq(struct mk_instance *peer)
 {
-	unsigned int irq;
-	int ret;
+	enum mk_ring i;
+	int ret = 0;
 
-	if (peer->chan.irq)
-		return 0;
-	ret = mk_message_defer_init(peer);
-	if (ret)
-		return ret;
-	irq = mk_doorbell_irq(peer, MK_DOORBELL_LINE_MSG, NULL);
-	if (!irq)
-		return -ENOMEM;
-	/* mk_ipi_poll() drains the ring from the caller, in any context */
-	ret = request_irq(irq, mk_ipi_irq, IRQF_NO_THREAD, "mk-ipi", peer);
-	if (ret) {
-		irq_dispose_mapping(irq);
-		return ret;
-	}
-	peer->chan.irq = irq;
-	return 0;
+	for (i = 0; i < MK_NR_RINGS && !ret; i++)
+		ret = mk_ipi_request_ring(peer, i);
+	return ret;
 }
 
 /**
@@ -426,21 +541,22 @@ bool mk_ipi_in_drain(void)
  * mk_ipi_poll - Take the messages of a peer without waiting for the interrupt
  * @peer: The kernel an answer is expected from
  *
- * For a caller that waits where the interrupt cannot be taken: with
- * interrupts off on the CPU it is routed to, or under another interrupt's
- * locks. If another CPU is draining the ring, it takes the messages. Not
- * from a message handler.
+ * Those of MK_RING_IRQ, where answers come. For a caller that waits where
+ * the interrupt cannot be taken: with interrupts off on the CPU it is
+ * routed to, or under another interrupt's locks. If another CPU is draining
+ * the ring, it takes the messages. Not from a message handler.
  */
 void mk_ipi_poll(struct mk_instance *peer)
 {
+	struct mk_ring_rx *rx = &peer->chan.ring_rx[MK_RING_IRQ];
 	unsigned long flags;
 
 	/* Until then the messages wait, as mk_ipi_request_irq() says */
-	if (!READ_ONCE(peer->chan.irq))
+	if (!READ_ONCE(rx->irq))
 		return;
 	if (!raw_spin_trylock_irqsave(&peer->chan.rx_lock, flags))
 		return;
-	mk_ipi_drain(peer);
+	mk_ipi_drain(rx);
 	raw_spin_unlock_irqrestore(&peer->chan.rx_lock, flags);
 }
 

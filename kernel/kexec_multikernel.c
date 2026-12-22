@@ -515,6 +515,9 @@ int kimage_unload_multikernel(struct mk_instance *instance,
 		return -EBUSY;
 	}
 
+	/* Once unloaded, the instance can be destroyed and its ID reused */
+	mk_ipi_rx_flush(instance);
+
 	/* Under the image lock, so that no start or ioctl finds it once freed */
 	kimage_unpublish_multikernel(image);
 	*rimage = image;
