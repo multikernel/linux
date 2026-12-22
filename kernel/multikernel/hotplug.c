@@ -704,6 +704,26 @@ int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
 	return mk_do_cpu_remove(cpu_id, &mk_pool);
 }
 
+static bool mk_instance_holds_cpu(mk_phys_cpu_t cpu_id)
+{
+	struct mk_instance *instance;
+	int id;
+	bool held = false;
+
+	mutex_lock(&mk_instance_mutex);
+	idr_for_each_entry(&mk_instance_idr, instance, id) {
+		if (instance == mk_self)
+			continue;
+		if (mk_cpus_held(&instance->res, cpu_id)) {
+			held = true;
+			break;
+		}
+	}
+	mutex_unlock(&mk_instance_mutex);
+
+	return held;
+}
+
 /**
  * mk_pool_cpu_remove - Take a free pool CPU back into this kernel
  * @cpu_id: Physical CPU ID
@@ -716,7 +736,9 @@ int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 {
 
 	if (!mk_cpus_held(&mk_pool, cpu_id)) {
-		pr_err("CPU %llu is not free in the pool\n",
+		if (!mk_instance_holds_cpu(cpu_id))
+			return -ENOENT;
+		pr_err("CPU %llu is lent to an instance\n",
 		       cpu_id);
 		return -EBUSY;
 	}
@@ -781,6 +803,26 @@ out:
 	return ret;
 }
 
+static bool mk_instance_holds_device(u16 domain, u8 bus, u8 devfn)
+{
+	struct mk_instance *instance;
+	int id;
+	bool held = false;
+
+	mutex_lock(&mk_instance_mutex);
+	idr_for_each_entry(&mk_instance_idr, instance, id) {
+		if (instance == mk_self)
+			continue;
+		if (mk_pci_held(&instance->res, domain, bus, devfn)) {
+			held = true;
+			break;
+		}
+	}
+	mutex_unlock(&mk_instance_mutex);
+
+	return held;
+}
+
 /**
  * mk_pool_device_remove - Take a free pool PCI device back into this kernel
  * @domain: PCI domain
@@ -795,7 +837,9 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 			  const char *driver_override, u32 flags)
 {
 	if (!mk_pci_held(&mk_pool, domain, bus, devfn)) {
-		pr_err("device %04x:%02x:%02x.%x is not free in the pool\n",
+		if (!mk_instance_holds_device(domain, bus, devfn))
+			return -ENOENT;
+		pr_err("device %04x:%02x:%02x.%x is lent to an instance\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return -EBUSY;
 	}
