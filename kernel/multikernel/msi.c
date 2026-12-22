@@ -188,7 +188,7 @@ int mk_msi_emit_node(void *fdt)
 int mk_msi_route(struct pci_dev *pdev, u32 index, mk_phys_cpu_t cpu, u32 vector,
 		 struct msi_msg *msg, u32 *hwirq)
 {
-	struct mk_msi_route_req req = {
+	struct mk_msi_route_req route = {
 		.cpu = cpu,
 		.segment = pci_domain_nr(pdev->bus),
 		.rid = pci_dev_id(pdev),
@@ -196,13 +196,20 @@ int mk_msi_route(struct pci_dev *pdev, u32 index, mk_phys_cpu_t cpu, u32 vector,
 		.vector = vector,
 	};
 	struct mk_msi_route_reply reply;
+	struct mk_request req = {
+		.msg_type = MK_MSG_IO,
+		.subtype = MK_IO_MSI_ROUTE,
+		.payload = &route,
+		.payload_len = sizeof(route),
+		.reply = &reply,
+		.reply_len = sizeof(reply),
+	};
 	struct mk_instance *host = mk_parent();
 	int ret;
 
 	if (!host || mk_host_fenced())
 		return -ENODEV;
-	ret = mk_request_poll(host, MK_MSG_IO, MK_IO_MSI_ROUTE, &req, sizeof(req),
-			      &reply, sizeof(reply));
+	ret = mk_request_poll(host, &req);
 	if (ret)
 		return ret;
 	if (reply.status)
