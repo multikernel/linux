@@ -85,6 +85,7 @@ config HYPERV_VSOCKETS
 config MULTIKERNEL_VSOCKETS
 	tristate "Multikernel transport for Virtual Sockets"
 	depends on VSOCKETS && MULTIKERNEL
+	select VIRTIO_VSOCKETS_COMMON
 	help
 	  This module implements a multikernel transport for Virtual Sockets,
 	  enabling AF_VSOCK sockets to work between different kernel instances
