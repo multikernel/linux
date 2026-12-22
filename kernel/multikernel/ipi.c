@@ -316,6 +316,7 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 		/* Mark consumed so the slot reads as unpublished again */
 		slot->data_size = 0;
 		atomic_set(&ring->tail, mk_ring_idx(tail + 1));
+		mk_ring_space_available(from);
 	}
 }
 

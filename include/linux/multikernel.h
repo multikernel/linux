@@ -462,6 +462,9 @@ typedef bool (*mk_msg_fast_t)(struct mk_instance *from, u32 msg_type, u32 subtyp
 int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx);
 int mk_register_msg_worker(u32 msg_type, mk_msg_fast_t fast,
 			   mk_msg_handler_t worker, void *ctx);
+int mk_register_ring_space_notifier(struct notifier_block *nb);
+int mk_unregister_ring_space_notifier(struct notifier_block *nb);
+void mk_ring_space_available(struct mk_instance *from);
 void mk_message_flush(struct mk_instance *from);
 void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler);
 

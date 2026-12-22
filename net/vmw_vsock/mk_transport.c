@@ -167,6 +167,15 @@ static ssize_t mk_transport_stream_enqueue(struct vsock_sock *vsk,
 	else
 		ret = -EFAULT;
 	kfree(hdr);
+	/*
+	 * A competing stream may have taken the last slot after the space
+	 * check. Rewind the iterator and let af_vsock check space again; its
+	 * existing wait loop handles blocking, signals and timeouts.
+	 */
+	if (ret == -ENOSPC) {
+		iov_iter_revert(&msg->msg_iter, len);
+		return 0;
+	}
 	return ret ? ret : len;
 }
 
@@ -216,7 +225,27 @@ static s64 mk_transport_stream_has_data(struct vsock_sock *vsk)
 
 static s64 mk_transport_stream_has_space(struct vsock_sock *vsk)
 {
-	return MK_VSOCK_BUF_SIZE;
+	struct mk_instance *peer;
+	struct mk_ipi_ring *ring;
+	unsigned int head, tail, used, free_slots;
+	s64 space = 0;
+
+	peer = mk_instance_find(vsk->remote_addr.svm_cid);
+	if (!peer)
+		return 0;
+
+	ring = READ_ONCE(peer->chan.tx);
+	if (ring) {
+		head = atomic_read(&ring->head);
+		tail = atomic_read(&ring->tail);
+		used = (head - tail) & (MK_IPI_RING_SIZE - 1);
+		free_slots = MK_IPI_RING_SIZE - 1 - used;
+		space = free_slots *
+			(MK_VSOCK_MAX_PKT_SIZE - sizeof(struct virtio_vsock_hdr));
+	}
+
+	mk_instance_put(peer);
+	return space;
 }
 
 static u64 mk_transport_stream_rcvhiwat(struct vsock_sock *vsk)
@@ -244,9 +273,33 @@ static int mk_transport_notify_poll_in(struct vsock_sock *vsk, size_t target,
 static int mk_transport_notify_poll_out(struct vsock_sock *vsk, size_t target,
 					bool *space_avail_now)
 {
-	*space_avail_now = true;
+	*space_avail_now = mk_transport_stream_has_space(vsk) > 0;
 	return 0;
 }
+
+static void mk_transport_wake_writer(struct sock *sk)
+{
+	sk->sk_write_space(sk);
+}
+
+static void mk_transport_write_space_work(struct work_struct *work)
+{
+	vsock_for_each_connected_socket(&mk_transport, mk_transport_wake_writer);
+}
+
+static DECLARE_WORK(mk_vsock_write_space_work,
+		    mk_transport_write_space_work);
+
+static int mk_vsock_ring_space_available(struct notifier_block *nb,
+					 unsigned long action, void *data)
+{
+	schedule_work(&mk_vsock_write_space_work);
+	return NOTIFY_OK;
+}
+
+static struct notifier_block mk_vsock_ring_space_nb = {
+	.notifier_call = mk_vsock_ring_space_available,
+};
 
 static int mk_transport_notify_recv(struct vsock_sock *vsk, size_t target,
 				    struct vsock_transport_recv_notify_data *data)
@@ -345,6 +398,7 @@ static int mk_vsock_rx_request(struct sock *sk, const struct virtio_vsock_hdr *h
 		return ret;
 	}
 	vchild->transport = &mk_transport;
+	vchild->transport_type = VSOCK_TRANSPORT_MULTIKERNEL;
 
 	vsock_insert_connected(vchild);
 	vsock_enqueue_accept(sk, child);
@@ -513,9 +567,15 @@ static int __init mk_vsock_transport_init(void)
 	if (ret < 0)
 		goto err_handler;
 
+	ret = mk_register_ring_space_notifier(&mk_vsock_ring_space_nb);
+	if (ret < 0)
+		goto err_transport;
+
 	mk_register_stop_notifier(&mk_vsock_stop_nb);
 	return 0;
 
+err_transport:
+	vsock_core_unregister(&mk_transport);
 err_handler:
 	mk_unregister_msg_handler(MK_MSG_NETWORK, mk_vsock_msg_handler);
 	return ret;
@@ -524,6 +584,8 @@ err_handler:
 static void __exit mk_vsock_transport_exit(void)
 {
 	mk_unregister_stop_notifier(&mk_vsock_stop_nb);
+	mk_unregister_ring_space_notifier(&mk_vsock_ring_space_nb);
+	cancel_work_sync(&mk_vsock_write_space_work);
 	vsock_core_unregister(&mk_transport);
 	mk_unregister_msg_handler(MK_MSG_NETWORK, mk_vsock_msg_handler);
 }

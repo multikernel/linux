@@ -19,6 +19,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
+#include <linux/notifier.h>
 #include <linux/multikernel.h>
 
 #include "internal.h"
@@ -39,6 +40,7 @@ struct mk_msg_type_handler {
 static LIST_HEAD(mk_msg_type_handlers);
 DEFINE_STATIC_SRCU(mk_msg_workers_srcu);
 static DEFINE_MUTEX(mk_msg_type_handlers_lock);
+static ATOMIC_NOTIFIER_HEAD(mk_ring_space_chain);
 
 static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
 				const void *reply, u32 reply_len);
@@ -261,6 +263,24 @@ int mk_register_msg_worker(u32 msg_type, mk_msg_fast_t fast,
 	return mk_msg_type_register(msg_type, NULL, fast, worker, ctx);
 }
 EXPORT_SYMBOL_GPL(mk_register_msg_worker);
+
+int mk_register_ring_space_notifier(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_register(&mk_ring_space_chain, nb);
+}
+EXPORT_SYMBOL_GPL(mk_register_ring_space_notifier);
+
+int mk_unregister_ring_space_notifier(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_unregister(&mk_ring_space_chain, nb);
+}
+EXPORT_SYMBOL_GPL(mk_unregister_ring_space_notifier);
+
+void mk_ring_space_available(struct mk_instance *from)
+{
+	atomic_notifier_call_chain(&mk_ring_space_chain, 0, from);
+}
+EXPORT_SYMBOL_GPL(mk_ring_space_available);
 
 /**
  * mk_unregister_msg_handler - Unregister the handler of a message type
