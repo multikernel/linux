@@ -16,8 +16,7 @@
 #include <linux/spinlock.h>
 #include <linux/srcu.h>
 #include <linux/completion.h>
-#include <linux/delay.h>
-#include <linux/ktime.h>
+#include <linux/iopoll.h>
 #include <linux/multikernel.h>
 
 #include "internal.h"
@@ -287,9 +286,7 @@ struct mk_request {
 	u64 seq;
 	void *reply;
 	u32 reply_len;
-	/* Under mk_requests_lock */
-	bool replied;
-	int status;
+	int status;		/* -ETIMEDOUT until the reply is in */
 	struct completion done;
 };
 
@@ -318,15 +315,14 @@ static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
 	list_for_each_entry(r, &mk_requests, list) {
 		if (r->to != from || r->seq != seq || r->msg_type != msg_type)
 			continue;
-		if (r->replied)
-			return;
-
 		/* A short reply would leave the requester reading what it never got */
-		if (reply_len < r->reply_len)
+		if (reply_len < r->reply_len) {
 			r->status = -EBADMSG;
-		else
+		} else {
 			memcpy(r->reply, reply, r->reply_len);
-		r->replied = true;
+			r->status = 0;
+		}
+		list_del_init(&r->list);
 		complete(&r->done);
 		return;
 	}
@@ -335,34 +331,42 @@ static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
 			    from->id, seq, msg_type);
 }
 
+/*
+ * Off the list before the stack frame goes: a late reply finds nothing, and
+ * one that beat this counts, even past the timeout.
+ */
+static int mk_request_end(struct mk_request *r)
+{
+	guard(raw_spinlock_irqsave)(&mk_requests_lock);
+
+	list_del(&r->list);
+	return r->status;
+}
+
 static int mk_request_begin(struct mk_request *r, struct mk_instance *to,
 			    u32 msg_type, u32 subtype, void *payload,
 			    u32 payload_len, void *reply, u32 reply_len)
 {
+	int ret;
+
 	*r = (struct mk_request) {
 		.to = to,
 		.msg_type = msg_type,
 		.seq = atomic64_inc_return(&mk_request_seq),
 		.reply = reply,
 		.reply_len = reply_len,
+		.status = -ETIMEDOUT,
 	};
 	init_completion(&r->done);
 
 	scoped_guard(raw_spinlock_irqsave, &mk_requests_lock)
 		list_add(&r->list, &mk_requests);
 
-	return mk_message_send(to, msg_type, subtype, r->seq, 0, payload,
-			       payload_len);
-}
-
-/* Off the list before the stack frame goes: a late reply finds nothing */
-static int mk_request_end(struct mk_request *r, int ret)
-{
-	guard(raw_spinlock_irqsave)(&mk_requests_lock);
-
-	list_del(&r->list);
-	/* A reply that beat the removal counts, even past the timeout */
-	return r->replied ? r->status : ret;
+	ret = mk_message_send(to, msg_type, subtype, r->seq, 0, payload,
+			      payload_len);
+	if (ret)
+		mk_request_end(r);
+	return ret;
 }
 
 /**
@@ -389,11 +393,11 @@ int mk_request(struct mk_instance *to, u32 msg_type, u32 subtype,
 
 	ret = mk_request_begin(&r, to, msg_type, subtype, payload, payload_len,
 			       reply, reply_len);
-	if (!ret && !wait_for_completion_timeout(&r.done,
-						 msecs_to_jiffies(timeout_ms)))
-		ret = -ETIMEDOUT;
+	if (ret)
+		return ret;
 
-	ret = mk_request_end(&r, ret);
+	wait_for_completion_timeout(&r.done, msecs_to_jiffies(timeout_ms));
+	ret = mk_request_end(&r);
 	if (ret == -ETIMEDOUT)
 		pr_err("instance %d did not answer request 0x%x/0x%x\n",
 		       to->id, msg_type, subtype);
@@ -424,7 +428,6 @@ int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
 		    void *payload, u32 payload_len, void *reply, u32 reply_len)
 {
 	struct mk_request r;
-	ktime_t deadline;
 	int ret;
 
 	if (WARN_ON_ONCE(mk_ipi_in_drain()))
@@ -432,16 +435,12 @@ int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
 
 	ret = mk_request_begin(&r, to, msg_type, subtype, payload, payload_len,
 			       reply, reply_len);
-	deadline = ktime_add_us(ktime_get(), MK_REQUEST_POLL_US);
-	while (!ret && !completion_done(&r.done)) {
-		mk_ipi_poll(to);
-		if (ktime_after(ktime_get(), deadline))
-			ret = -ETIMEDOUT;
-		else
-			udelay(1);
-	}
+	if (ret)
+		return ret;
 
-	ret = mk_request_end(&r, ret);
+	poll_timeout_us_atomic(mk_ipi_poll(to), completion_done(&r.done), 1,
+			       MK_REQUEST_POLL_US, false);
+	ret = mk_request_end(&r);
 	if (ret == -ETIMEDOUT) {
 		if (!xchg(&to->chan.silent, true)) {
 			pr_err("instance %d did not answer; nothing more is sent to it\n",
