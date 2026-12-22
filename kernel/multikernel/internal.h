@@ -585,6 +585,7 @@ static inline void mk_iommu_unmap(struct pci_dev *pdev, phys_addr_t start,
 /* doorbell.c */
 void mk_doorbell_handle(void);
 void mk_doorbell_poll(struct mk_instance *peer, unsigned int line);
+void mk_doorbell_rearm(struct mk_instance *peer, unsigned int line);
 int mk_doorbell_block_alloc(struct mk_instance *child);
 void mk_doorbell_reset(struct mk_instance *child);
 void mk_doorbell_destroy(struct mk_instance *peer);

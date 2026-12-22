@@ -132,6 +132,12 @@ void mk_doorbell_poll(struct mk_instance *peer, unsigned int line)
 }
 EXPORT_SYMBOL_GPL(mk_doorbell_poll);
 
+/* Leave a line pending, without an interrupt, for the next mk_doorbell_poll() */
+void mk_doorbell_rearm(struct mk_instance *peer, unsigned int line)
+{
+	set_bit(line % MK_DOORBELL_BLOCK, mk_doorbell_word(peer->chan.db_rx, line));
+}
+
 static void mk_doorbell_kick_self(struct mk_doorbell_rx *rx, unsigned int line, int cpu)
 {
 	/* A sender that read the old state set the bit before that */

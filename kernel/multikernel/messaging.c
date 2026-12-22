@@ -51,8 +51,12 @@ static bool mk_message_defer(struct mk_instance *from, struct mk_message *msg,
 	unsigned int head = d->head;
 	struct mk_message *copy;
 
-	if (head - READ_ONCE(d->tail) >= MK_IPI_RING_SIZE)
+	if (head - READ_ONCE(d->tail) >= MK_IPI_RING_SIZE) {
+		/* The work polls the line once it is done, which has to be pending */
+		mk_doorbell_rearm(from, MK_DOORBELL_LINE_MSG);
+		queue_work(system_unbound_wq, &d->work);
 		return false;
+	}
 
 	copy = &d->msgs[head % MK_IPI_RING_SIZE];
 	memcpy(copy, msg, size);
