@@ -58,6 +58,7 @@ struct mk_pcifront_bus {
 	struct list_head list;
 	u16 domain;
 	u8 busnr;
+	raw_spinlock_t lock;	/* One request at a time, see mk_pciback_defer() */
 	void __iomem *ecam;	/* For when the host is fenced, or NULL */
 	phys_addr_t ecam_phys;
 	DECLARE_BITMAP(devfns, 256);	/* The functions of this kernel's tree */
@@ -97,8 +98,9 @@ static int mk_pcifront_ask(struct mk_pcifront_bus *fb, unsigned int devfn,
 
 	if (!host)
 		return -ENODEV;
-	ret = mk_request_poll(host, MK_MSG_PCI, subtype, &req, sizeof(req),
-			      &ack, sizeof(ack));
+	scoped_guard(raw_spinlock_irqsave, &fb->lock)
+		ret = mk_request_poll(host, MK_MSG_PCI, subtype, &req,
+				      sizeof(req), &ack, sizeof(ack));
 	if (ret)
 		return ret;
 
@@ -132,7 +134,7 @@ static int mk_pcifront_access(struct mk_pcifront_bus *fb, unsigned int devfn,
 {
 	int result, ret;
 
-	/* The host would refuse it too, but only after a trip through a worker */
+	/* The host would refuse it too, but only after a trip over the ring */
 	if (!test_bit(devfn, fb->devfns)) {
 		if (subtype == MK_PCI_CFG_READ)
 			*val = ~0U;
@@ -321,6 +323,7 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 	fb = pci_host_bridge_priv(bridge);
 	fb->domain = domain;
 	fb->busnr = range[0];
+	raw_spin_lock_init(&fb->lock);
 	mk_pcifront_map_ecam(np, fb, &ecam);
 	for_each_child_of_node(np, child) {
 		devfn = of_pci_get_devfn(child);

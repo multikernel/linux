@@ -237,16 +237,14 @@ static void mk_vsock_reset_stopped(struct sock *sk)
 
 /*
  * A kernel that stopped sends no RST or SHUTDOWN for its connections, so
- * a reader here would wait on them for good.
+ * a reader here would wait on them for good. What it did send has been
+ * handled by now, so no late RESPONSE connects a socket after the reset.
  */
 static int mk_vsock_instance_stopped(struct notifier_block *nb,
 				     unsigned long action, void *data)
 {
 	struct mk_instance *instance = data;
 	struct mk_vsock_peer *peer = xa_load(&mk_vsock_peers, instance->id);
-
-	/* A late RESPONSE must not connect a socket after the reset */
-	mk_message_flush(instance);
 
 	mutex_lock(&mk_vsock_stop_lock);
 	mk_vsock_stopped_cid = instance->id;
@@ -285,8 +283,7 @@ static int __init mk_vsock_transport_init(void)
 	if (!mk_vsock_wq)
 		return -ENOMEM;
 
-	ret = mk_register_msg_worker(MK_MSG_NETWORK, NULL, mk_vsock_msg_handler,
-				     NULL);
+	ret = mk_register_msg_handler(MK_MSG_NETWORK, mk_vsock_msg_handler, NULL);
 	if (ret < 0)
 		goto err_peers;
 

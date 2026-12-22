@@ -59,15 +59,17 @@ static bool mk_doorbell_pending(struct mk_doorbell_dir *dir, unsigned int line)
  */
 void mk_doorbell_ring(struct mk_instance *peer, unsigned int line)
 {
+	struct mk_shared_dir *tx;
 	struct mk_doorbell_dir *dir;
 	mk_phys_cpu_t cpu;
 
 	if (line >= MK_DOORBELL_LINES || READ_ONCE(peer->state) != MK_STATE_ACTIVE ||
 	    READ_ONCE(peer->chan.silent))
 		return;
-	dir = READ_ONCE(peer->chan.db_tx);
-	if (!dir)
+	tx = READ_ONCE(peer->chan.tx);
+	if (!tx)
 		return;
+	dir = &tx->db;
 
 	if (test_and_set_bit(line % MK_DOORBELL_BLOCK, mk_doorbell_word(dir, line)))
 		return;
@@ -234,8 +236,8 @@ static void mk_doorbell_publish(struct mk_doorbell_rx *rx)
 		WRITE_ONCE(rx->dir->route[line],
 			   cpu >= 0 ? arch_cpu_physical_id(cpu) : MK_PHYS_CPU_INVALID);
 	}
-	WRITE_ONCE(chan->db_rx->nblocks, nblocks);
-	WRITE_ONCE(chan->db_tx->nblocks, nblocks);
+	WRITE_ONCE(chan->rx->db.nblocks, nblocks);
+	WRITE_ONCE(chan->tx->db.nblocks, nblocks);
 }
 
 static struct mk_doorbell_rx *mk_doorbell_rx_get(struct mk_instance *peer)
@@ -245,14 +247,14 @@ static struct mk_doorbell_rx *mk_doorbell_rx_get(struct mk_instance *peer)
 	unsigned int line;
 
 	lockdep_assert_held(&mk_doorbell_mutex);
-	if (rx || !chan->db_rx)
+	if (rx || !chan->rx)
 		return rx;
 
 	rx = kvzalloc_obj(*rx, GFP_KERNEL);
 	if (!rx)
 		return NULL;
 	rx->peer = peer;
-	rx->dir = chan->db_rx;
+	rx->dir = &chan->rx->db;
 	raw_spin_lock_init(&rx->lock);
 	for (line = 0; line < MK_DOORBELL_LINES; line++)
 		rx->cpu[line] = -1;
@@ -352,12 +354,12 @@ void mk_doorbell_reset(struct mk_instance *child)
 	struct mk_doorbell_rx *rx;
 	unsigned long flags;
 
-	if (!chan->db_tx)
+	if (!chan->tx)
 		return;
-	memset64(chan->db_tx->route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
-	memset64(chan->db_rx->route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
-	WRITE_ONCE(chan->db_tx->nblocks, 1);
-	WRITE_ONCE(chan->db_rx->nblocks, 1);
+	memset64(chan->tx->db.route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
+	memset64(chan->rx->db.route, MK_PHYS_CPU_INVALID, MK_DOORBELL_LINES);
+	WRITE_ONCE(chan->tx->db.nblocks, 1);
+	WRITE_ONCE(chan->rx->db.nblocks, 1);
 
 	guard(mutex)(&mk_doorbell_mutex);
 	rx = chan->doorbell;

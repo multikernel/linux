@@ -121,8 +121,8 @@ static int mk_msi_route_apply(struct mk_instance *from, const struct mk_msi_rout
 	return ret;
 }
 
-static void mk_msi_worker(struct mk_instance *from, u32 msg_type, u32 subtype,
-			  u64 seq, void *payload, u32 payload_len, void *ctx)
+static void mk_msi_msg_handler(struct mk_instance *from, u32 msg_type, u32 subtype,
+			       u64 seq, void *payload, u32 payload_len, void *ctx)
 {
 	struct mk_msi_route_reply reply = {};
 
@@ -218,6 +218,6 @@ int mk_msi_route(struct pci_dev *pdev, u32 index, mk_phys_cpu_t cpu, u32 vector,
 
 static int __init mk_msi_init(void)
 {
-	return mk_register_msg_worker(MK_MSG_IO, NULL, mk_msi_worker, NULL);
+	return mk_register_msg_handler(MK_MSG_IO, mk_msi_msg_handler, NULL);
 }
 fs_initcall(mk_msi_init);

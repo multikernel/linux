@@ -115,6 +115,17 @@ struct mk_ipi_ring {
 };
 
 /*
+ * The rings of a channel, one direction. What a message may hold up is
+ * decided by its ring, and its ring by its type, see mk_msg_ring().
+ */
+enum mk_ring {
+	MK_RING_IRQ,		/* handled in the doorbell interrupt */
+	MK_RING_WORK,		/* handled in a worker */
+	MK_RING_VSOCK,		/* likewise, and user space can block it */
+	MK_NR_RINGS,
+};
+
+/*
  * Doorbell lines of a channel, one direction. A line is a pending bit its
  * sender sets and its receiver clears, and the physical CPU the receiver
  * wants the multikernel IPI on for it. Lines are handed out by the parent
@@ -124,8 +135,7 @@ struct mk_ipi_ring {
 #define MK_DOORBELL_BLOCK	64
 #define MK_DOORBELL_BLOCKS	32
 #define MK_DOORBELL_LINES	(MK_DOORBELL_BLOCKS * MK_DOORBELL_BLOCK)
-/* Block 0 is the channel's own: messages are waiting in the ring */
-#define MK_DOORBELL_LINE_MSG	0
+/* Block 0 is the channel's own: line N says messages are waiting in ring N */
 
 struct mk_doorbell_word {
 	u64 bits;
@@ -139,6 +149,12 @@ struct mk_doorbell_dir {
 	u64 route[MK_DOORBELL_LINES];	/* receiver writes; MK_PHYS_CPU_INVALID is none */
 };
 
+/* One direction of a channel */
+struct mk_shared_dir {
+	struct mk_ipi_ring rings[MK_NR_RINGS];
+	struct mk_doorbell_dir db;
+};
+
 /*
  * The memory of the channel between a kernel and one child. Each ring has
  * producers in one kernel only, so a kernel that dies mid-send can wedge
@@ -146,10 +162,8 @@ struct mk_doorbell_dir {
  * executed again.
  */
 struct mk_shared_data {
-	struct mk_ipi_ring to_child;
-	struct mk_ipi_ring to_parent;
-	struct mk_doorbell_dir db_to_child;
-	struct mk_doorbell_dir db_to_parent;
+	struct mk_shared_dir to_child;
+	struct mk_shared_dir to_parent;
 };
 
 /* The spawn boot tree's fixed budget, shared by allocator and writer */
@@ -230,16 +244,29 @@ extern struct mutex mk_resources_lock;
 struct mk_doorbell_rx;
 
 /**
+ * struct mk_ring_rx - what this kernel keeps for a ring it consumes
+ * @peer: the kernel that produces on it
+ * @id: which of the peer's rings it is
+ * @irq: its doorbell line
+ * @work: handles its messages, unless it is MK_RING_IRQ
+ * @msg: the message @work is at, out of the reach of its sender
+ */
+struct mk_ring_rx {
+	struct mk_instance *peer;
+	enum mk_ring id;
+	unsigned int irq;
+	struct work_struct work;
+	struct mk_message *msg;
+};
+
+/**
  * struct mk_channel - this kernel's end of what it shares with one peer
- * @tx: the ring this kernel produces on
- * @rx: the ring it consumes
- * @rx_lock: one CPU drains @rx at a time
- * @db_tx: the doorbell lines it raises
- * @db_rx: the doorbell lines it takes
+ * @tx: the rings this kernel produces on and the doorbell lines it raises
+ * @rx: the rings it consumes and the doorbell lines it takes
+ * @rx_lock: one CPU drains the MK_RING_IRQ of @rx at a time
  * @doorbell: what it keeps for the lines it takes
- * @irq: the message line, MK_DOORBELL_LINE_MSG
- * @deferred: messages taken off @rx for handlers that run in a worker
- * @tx_wait: the sender that waits for room in @tx
+ * @ring_rx: what it keeps for each ring of @rx
+ * @tx_wait: the sender that waits for room in a ring of @tx
  * @rx_on: @rx is drained: for a child, only while it runs
  * @silent: the peer halted or left a request unanswered, and nothing more
  *	    is sent to it
@@ -250,26 +277,12 @@ struct mk_doorbell_rx;
  * channel is opened, and no user of one has to ask. There is none while
  * the pointers are NULL.
  */
-/*
- * Filled by the drain of the ring, emptied by the work. As large as the
- * ring, and never allocated from where a message arrives.
- */
-struct mk_deferred {
-	struct mk_message *msgs;
-	unsigned int head;
-	unsigned int tail;
-	struct work_struct work;
-};
-
 struct mk_channel {
-	struct mk_ipi_ring *tx;
-	struct mk_ipi_ring *rx;
+	struct mk_shared_dir *tx;
+	struct mk_shared_dir *rx;
 	raw_spinlock_t rx_lock;
-	struct mk_doorbell_dir *db_tx;
-	struct mk_doorbell_dir *db_rx;
 	struct mk_doorbell_rx *doorbell;
-	unsigned int irq;
-	struct mk_deferred deferred;
+	struct mk_ring_rx ring_rx[MK_NR_RINGS];
 	struct swait_queue_head tx_wait;
 	bool rx_on;
 	bool silent;
@@ -417,6 +430,7 @@ void mk_pool_mem_zfree(phys_addr_t phys, size_t size);
 int mk_instance_alloc_manifest(struct mk_instance *instance);
 int mk_manifest_finalize(struct kimage *image);
 int mk_instance_start(struct mk_instance *instance, struct kimage *image);
+void mk_ipi_rx_flush(struct mk_instance *instance);
 bool mk_instance_alive(struct mk_instance *instance);
 int mk_instance_halt(struct mk_instance *instance, unsigned int timeout_ms);
 int mk_instance_force_halt(struct mk_instance *instance);
@@ -462,14 +476,7 @@ unsigned int mk_doorbell_irq(struct mk_instance *peer, unsigned int line,
 typedef void (*mk_msg_handler_t)(struct mk_instance *from, u32 msg_type, u32 subtype,
 				 u64 seq, void *payload, u32 payload_len, void *ctx);
 
-/* Returns whether it took the message; if not, the worker gets it */
-typedef bool (*mk_msg_fast_t)(struct mk_instance *from, u32 msg_type, u32 subtype,
-			      u64 seq, void *payload, u32 payload_len, void *ctx);
-
 int mk_register_msg_handler(u32 msg_type, mk_msg_handler_t handler, void *ctx);
-int mk_register_msg_worker(u32 msg_type, mk_msg_fast_t fast,
-			   mk_msg_handler_t worker, void *ctx);
-void mk_message_flush(struct mk_instance *from);
 void mk_unregister_msg_handler(u32 msg_type, mk_msg_handler_t handler);
 
 /* Callable with interrupts off, from a console write too */
