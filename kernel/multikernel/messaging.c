@@ -279,10 +279,9 @@ int mk_instance_reachable(int instance_id)
 EXPORT_SYMBOL_GPL(mk_instance_reachable);
 
 /* On the requester's stack until the reply is in, or given up on */
-struct mk_request {
+struct mk_reply_wait {
 	struct list_head list;
-	struct mk_instance *to;
-	u32 msg_type;
+	struct mk_instance *from;
 	u64 seq;
 	void *reply;
 	u32 reply_len;
@@ -296,9 +295,10 @@ struct mk_request {
  */
 #define MK_REQUEST_POLL_US	USEC_PER_SEC
 
-static LIST_HEAD(mk_requests);
+static LIST_HEAD(mk_reply_waits);
+static u64 mk_request_seq;
+/* Both of them, and the status of a wait */
 static DEFINE_RAW_SPINLOCK(mk_requests_lock);
-static atomic64_t mk_request_seq;
 
 /*
  * A reply counts only from the instance that was asked: the ring it came
@@ -308,22 +308,23 @@ static atomic64_t mk_request_seq;
 static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
 				const void *reply, u32 reply_len)
 {
-	struct mk_request *r;
+	struct mk_reply_wait *w;
 
 	guard(raw_spinlock_irqsave)(&mk_requests_lock);
 
-	list_for_each_entry(r, &mk_requests, list) {
-		if (r->to != from || r->seq != seq || r->msg_type != msg_type)
+	list_for_each_entry(w, &mk_reply_waits, list) {
+		if (w->from != from || w->seq != seq)
 			continue;
+
 		/* A short reply would leave the requester reading what it never got */
-		if (reply_len < r->reply_len) {
-			r->status = -EBADMSG;
+		if (reply_len < w->reply_len) {
+			w->status = -EBADMSG;
 		} else {
-			memcpy(r->reply, reply, r->reply_len);
-			r->status = 0;
+			memcpy(w->reply, reply, w->reply_len);
+			w->status = 0;
 		}
-		list_del_init(&r->list);
-		complete(&r->done);
+		list_del_init(&w->list);
+		complete(&w->done);
 		return;
 	}
 
@@ -331,42 +332,37 @@ static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
 			    from->id, seq, msg_type);
 }
 
-/*
- * Off the list before the stack frame goes: a late reply finds nothing, and
- * one that beat this counts, even past the timeout.
- */
-static int mk_request_end(struct mk_request *r)
+/* Polls for the reply if @timeout_ms is 0 */
+static int mk_request_wait(struct mk_instance *to, u32 msg_type, u32 subtype,
+			   void *payload, u32 payload_len, void *reply,
+			   u32 reply_len, unsigned int timeout_ms)
 {
-	guard(raw_spinlock_irqsave)(&mk_requests_lock);
-
-	list_del(&r->list);
-	return r->status;
-}
-
-static int mk_request_begin(struct mk_request *r, struct mk_instance *to,
-			    u32 msg_type, u32 subtype, void *payload,
-			    u32 payload_len, void *reply, u32 reply_len)
-{
-	int ret;
-
-	*r = (struct mk_request) {
-		.to = to,
-		.msg_type = msg_type,
-		.seq = atomic64_inc_return(&mk_request_seq),
+	struct mk_reply_wait w = {
+		.from = to,
 		.reply = reply,
 		.reply_len = reply_len,
 		.status = -ETIMEDOUT,
 	};
-	init_completion(&r->done);
+	int ret;
 
-	scoped_guard(raw_spinlock_irqsave, &mk_requests_lock)
-		list_add(&r->list, &mk_requests);
+	init_completion(&w.done);
+	scoped_guard(raw_spinlock_irqsave, &mk_requests_lock) {
+		w.seq = ++mk_request_seq;
+		list_add(&w.list, &mk_reply_waits);
+	}
 
-	ret = mk_message_send(to, msg_type, subtype, r->seq, 0, payload,
+	ret = mk_message_send(to, msg_type, subtype, w.seq, 0, payload,
 			      payload_len);
-	if (ret)
-		mk_request_end(r);
-	return ret;
+	if (!ret && timeout_ms)
+		wait_for_completion_timeout(&w.done, msecs_to_jiffies(timeout_ms));
+	else if (!ret)
+		poll_timeout_us_atomic(mk_ipi_poll(to), completion_done(&w.done),
+				       1, MK_REQUEST_POLL_US, false);
+
+	/* A late reply finds nothing; one that beat this counts */
+	scoped_guard(raw_spinlock_irqsave, &mk_requests_lock)
+		list_del(&w.list);
+	return ret ?: w.status;
 }
 
 /**
@@ -378,7 +374,7 @@ static int mk_request_begin(struct mk_request *r, struct mk_instance *to,
  * @payload_len: Length of @payload
  * @reply: Where the reply's payload is copied, or NULL
  * @reply_len: Bytes of reply expected at the least, and copied
- * @timeout_ms: How long to wait
+ * @timeout_ms: How long to wait, not 0
  *
  * Return: 0 once the reply is in @reply, -ETIMEDOUT if none came in time,
  * -EBADMSG if it was shorter than @reply_len, or another negative error
@@ -388,16 +384,10 @@ int mk_request(struct mk_instance *to, u32 msg_type, u32 subtype,
 	       void *payload, u32 payload_len, void *reply, u32 reply_len,
 	       unsigned int timeout_ms)
 {
-	struct mk_request r;
 	int ret;
 
-	ret = mk_request_begin(&r, to, msg_type, subtype, payload, payload_len,
-			       reply, reply_len);
-	if (ret)
-		return ret;
-
-	wait_for_completion_timeout(&r.done, msecs_to_jiffies(timeout_ms));
-	ret = mk_request_end(&r);
+	ret = mk_request_wait(to, msg_type, subtype, payload, payload_len,
+			      reply, reply_len, timeout_ms);
 	if (ret == -ETIMEDOUT)
 		pr_err("instance %d did not answer request 0x%x/0x%x\n",
 		       to->id, msg_type, subtype);
@@ -427,20 +417,13 @@ EXPORT_SYMBOL_GPL(mk_request);
 int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
 		    void *payload, u32 payload_len, void *reply, u32 reply_len)
 {
-	struct mk_request r;
 	int ret;
 
 	if (WARN_ON_ONCE(mk_ipi_in_drain()))
 		return -EDEADLK;
 
-	ret = mk_request_begin(&r, to, msg_type, subtype, payload, payload_len,
-			       reply, reply_len);
-	if (ret)
-		return ret;
-
-	poll_timeout_us_atomic(mk_ipi_poll(to), completion_done(&r.done), 1,
-			       MK_REQUEST_POLL_US, false);
-	ret = mk_request_end(&r);
+	ret = mk_request_wait(to, msg_type, subtype, payload, payload_len,
+			      reply, reply_len, 0);
 	if (ret == -ETIMEDOUT) {
 		if (!xchg(&to->chan.silent, true)) {
 			pr_err("instance %d did not answer; nothing more is sent to it\n",
