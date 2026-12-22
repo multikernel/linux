@@ -554,6 +554,15 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 	struct kexec_buf pbuf = { .image = image, .buf_min = MIN_PURGATORY_ADDR,
 				  .buf_max = ULONG_MAX, .top_down = true };
 
+	/*
+	 * Direct spawn jumps to an uncompressed entry, bypassing
+	 * purgatory. Only the ELF loader supplies mk_kernel_entry.
+	 */
+	if (image->type == KEXEC_TYPE_MULTIKERNEL) {
+		pr_err("Multikernel spawn requires an ELF vmlinux image\n");
+		return ERR_PTR(-ENOEXEC);
+	}
+
 	header = (struct setup_header *)(kernel + setup_hdr_offset);
 	setup_sects = header->setup_sects;
 	if (setup_sects == 0)

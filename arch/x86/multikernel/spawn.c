@@ -228,6 +228,9 @@ int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance)
 	u64 args[4];
 	int ret;
 
+	if (!image->arch.mk_kernel_entry)
+		return -ENOEXEC;
+
 	if (!mk_park_code_phys() || cpu < 0)
 		return -ENODEV;
 
