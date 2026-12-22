@@ -8,6 +8,7 @@
 #ifndef _LINUX_MULTIKERNEL_H
 #define _LINUX_MULTIKERNEL_H
 
+#include <linux/swait.h>
 #include <linux/types.h>
 #include <linux/irq_work.h>
 #include <linux/kobject.h>
@@ -236,6 +237,7 @@ struct mk_doorbell_rx;
  * @doorbell: what it keeps for the lines it takes
  * @irq: the message line, MK_DOORBELL_LINE_MSG
  * @deferred: messages taken off @rx for handlers that run in a worker
+ * @tx_wait: the sender that waits for room in @tx
  * @rx_on: @rx is drained: for a child, only while it runs
  * @silent: the peer halted or left a request unanswered, and nothing more
  *	    is sent to it
@@ -265,6 +267,7 @@ struct mk_channel {
 	struct mk_doorbell_rx *doorbell;
 	unsigned int irq;
 	struct mk_deferred deferred;
+	struct swait_queue_head tx_wait;
 	bool rx_on;
 	bool silent;
 	phys_addr_t phys;
@@ -471,6 +474,10 @@ int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
 /* Looking an instance up by ID may sleep */
 int mk_send_message(int instance_id, u32 msg_type, u32 subtype,
 		    const void *payload, u32 payload_len);
+/* For bulk data: waits for room in the ring */
+int mk_send_message_wait(int instance_id, u32 msg_type, u32 subtype,
+			 const void *payload, u32 payload_len);
+int mk_instance_reachable(int instance_id);
 
 /*
  * A request and its reply. The reply is matched to the request by the

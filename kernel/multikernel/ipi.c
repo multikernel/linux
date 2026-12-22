@@ -202,6 +202,37 @@ void mk_arm_force_halt(struct mk_instance *instance)
 	smp_wmb();
 }
 
+/* Bulk data leaves the other slots to control messages and replies */
+#define MK_IPI_RING_BULK	(MK_IPI_RING_SIZE - 16)
+
+static unsigned int mk_ring_used(struct mk_ipi_ring *ring)
+{
+	return mk_ring_idx(atomic_read(&ring->head) - atomic_read(&ring->tail));
+}
+
+/* 0 if @instance takes messages, or why it does not */
+int mk_ipi_check_peer(struct mk_instance *instance)
+{
+	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE ||
+	    READ_ONCE(instance->chan.silent))
+		return -EHOSTDOWN;
+	return READ_ONCE(instance->chan.tx) ? 0 : -ENODEV;
+}
+
+static bool mk_ipi_has_room(struct mk_instance *instance)
+{
+	return mk_ring_used(instance->chan.tx) < MK_IPI_RING_BULK;
+}
+
+/* Sleep until the ring to @instance has room for bulk data, or it is down */
+int mk_ipi_wait_room(struct mk_instance *instance)
+{
+	swait_event_idle_exclusive(instance->chan.tx_wait,
+				   mk_ipi_check_peer(instance) ||
+				   mk_ipi_has_room(instance));
+	return mk_ipi_check_peer(instance);
+}
+
 /**
  * mk_ipi_send - Write a message into the ring to an instance and ring its doorbell
  * @instance: Target instance, a reference held by the caller
@@ -224,16 +255,15 @@ int mk_ipi_send(struct mk_instance *instance, u32 msg_type, u32 subtype,
 	struct mk_ipi_ring *ring;
 	struct mk_message *slot;
 	unsigned int head, next_head, tail;
+	int ret;
 
-	if (READ_ONCE(instance->state) != MK_STATE_ACTIVE ||
-	    READ_ONCE(instance->chan.silent))
-		return -EHOSTDOWN;
+	ret = mk_ipi_check_peer(instance);
+	if (ret)
+		return ret;
 	if (payload_len > MK_MSG_MAX_PAYLOAD)
 		return -EMSGSIZE;
 
 	ring = READ_ONCE(instance->chan.tx);
-	if (!ring)
-		return -ENODEV;
 
 	do {
 		head = mk_ring_idx(atomic_read(&ring->head));
@@ -281,6 +311,7 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 {
 	struct mk_message *slot;
 	unsigned int head, tail;
+	bool was_full = false;
 	u32 data_size;
 	int i;
 
@@ -316,13 +347,23 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 		/* Mark consumed so the slot reads as unpublished again */
 		slot->data_size = 0;
 		atomic_set(&ring->tail, mk_ring_idx(tail + 1));
+		/* A sender that missed the new tail has its head seen here */
+		smp_mb();
+		was_full |= mk_ring_used(ring) + 1 >= MK_IPI_RING_BULK;
 	}
+
+	/* The peer may have a sender waiting for room */
+	if (was_full)
+		mk_doorbell_ring(from, MK_DOORBELL_LINE_MSG);
 }
 
 static irqreturn_t mk_ipi_irq(int irq, void *data)
 {
 	struct mk_instance *peer = data;
 	struct mk_ipi_ring *ring = READ_ONCE(peer->chan.rx);
+
+	/* The peer rings the same line when it has made room */
+	swake_up_one(&peer->chan.tx_wait);
 
 	this_cpu_write(mk_draining, true);
 	if (ring && READ_ONCE(peer->chan.rx_on))

@@ -167,6 +167,7 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 	INIT_LIST_HEAD(&instance->list);
 	INIT_LIST_HEAD(&instance->virtio_devices);
 	INIT_WORK(&instance->halted_work, mk_halted_work_fn);
+	init_swait_queue_head(&instance->chan.tx_wait);
 	kref_init(&instance->refcount);
 
 	return instance;
@@ -686,6 +687,7 @@ void __noreturn mk_halt_to_pool(void)
 static void mk_instance_cut_off(struct mk_instance *instance)
 {
 	WRITE_ONCE(instance->chan.silent, true);
+	swake_up_one(&instance->chan.tx_wait);
 	mk_ipi_rx_del(instance);
 	/* Not at the next boot: a backend may set its device up again before then */
 	mk_virtio_table_reset(instance);
@@ -1010,6 +1012,7 @@ int mk_fence_host(struct mk_instance *host)
 	 * doorbell interrupts a host CPU that is about to be stopped.
 	 */
 	WRITE_ONCE(host->chan.silent, true);
+	swake_up_one(&host->chan.tx_wait);
 
 	pr_info("Fencing the host via NMI\n");
 

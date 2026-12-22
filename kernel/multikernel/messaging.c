@@ -344,6 +344,60 @@ int mk_send_message(int instance_id, u32 msg_type, u32 subtype,
 }
 EXPORT_SYMBOL_GPL(mk_send_message);
 
+/**
+ * mk_send_message_wait - Send a message once there is room for it
+ * @instance_id: Target instance ID
+ * @msg_type: Message type
+ * @subtype: Message subtype
+ * @payload: Payload, or NULL
+ * @payload_len: Length of @payload
+ *
+ * For bulk data, which would otherwise crowd out everything else on the
+ * ring. Only one caller at a time per instance. Not from a message worker,
+ * see mk_register_msg_worker().
+ *
+ * Return: 0 on success, -EHOSTDOWN if the instance stopped or does not
+ * answer, or another negative error code.
+ */
+int mk_send_message_wait(int instance_id, u32 msg_type, u32 subtype,
+			 const void *payload, u32 payload_len)
+{
+	struct mk_instance *instance = mk_instance_find(instance_id);
+	int ret;
+
+	if (!instance)
+		return -EINVAL;
+
+	do {
+		ret = mk_ipi_wait_room(instance);
+		if (!ret)
+			ret = mk_send_message_to(instance, msg_type, subtype,
+						 payload, payload_len);
+	} while (ret == -ENOSPC);
+	mk_instance_put(instance);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mk_send_message_wait);
+
+/**
+ * mk_instance_reachable - Whether messages can be sent to an instance
+ * @instance_id: Target instance ID
+ *
+ * Return: 0, or the error sending one would fail with.
+ */
+int mk_instance_reachable(int instance_id)
+{
+	struct mk_instance *instance = mk_instance_find(instance_id);
+	int ret;
+
+	if (!instance)
+		return -EINVAL;
+	ret = mk_ipi_check_peer(instance);
+	mk_instance_put(instance);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mk_instance_reachable);
+
 /* On the requester's stack until the reply is in, or given up on */
 struct mk_request {
 	struct list_head list;
@@ -508,9 +562,11 @@ int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
 
 	ret = mk_request_end(&r, ret);
 	if (ret == -ETIMEDOUT) {
-		if (!xchg(&to->chan.silent, true))
+		if (!xchg(&to->chan.silent, true)) {
 			pr_err("instance %d did not answer; nothing more is sent to it\n",
 			       to->id);
+			swake_up_one(&to->chan.tx_wait);
+		}
 		ret = -EHOSTDOWN;
 	}
 	return ret;
