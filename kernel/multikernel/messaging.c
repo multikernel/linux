@@ -51,7 +51,8 @@ static bool mk_message_defer(struct mk_instance *from, struct mk_message *msg,
 	unsigned int head = d->head;
 	struct mk_message *copy;
 
-	if (head - READ_ONCE(d->tail) >= MK_IPI_RING_SIZE)
+	/* Pairs with the release in mk_message_work(). */
+	if (head - smp_load_acquire(&d->tail) >= MK_IPI_RING_SIZE)
 		return false;
 
 	copy = &d->msgs[head % MK_IPI_RING_SIZE];
@@ -93,7 +94,9 @@ static void mk_message_work(struct work_struct *work)
 	/* Pairs with the store_release in mk_message_defer() */
 	while (tail != smp_load_acquire(&d->head)) {
 		mk_message_work_one(from, &d->msgs[tail % MK_IPI_RING_SIZE]);
-		WRITE_ONCE(d->tail, ++tail);
+		tail++;
+		/* Finish reading the message before handing its slot back. */
+		smp_store_release(&d->tail, tail);
 	}
 
 	/* A drain that found no room here left the rest in the ring */

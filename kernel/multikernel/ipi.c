@@ -238,7 +238,8 @@ int mk_ipi_send(struct mk_instance *instance, u32 msg_type, u32 subtype,
 	do {
 		head = mk_ring_idx(atomic_read(&ring->head));
 		next_head = mk_ring_idx(head + 1);
-		tail = mk_ring_idx(atomic_read(&ring->tail));
+		/* Pairs with the release in mk_ipi_drain_ring(). */
+		tail = mk_ring_idx(atomic_read_acquire(&ring->tail));
 
 		if (next_head == tail) {
 			/*
@@ -313,9 +314,12 @@ static void mk_ipi_drain_ring(struct mk_ipi_ring *ring, struct mk_instance *from
 		if (!mk_message_receive(slot, data_size, from))
 			break;
 
-		/* Mark consumed so the slot reads as unpublished again */
-		slot->data_size = 0;
-		atomic_set(&ring->tail, mk_ring_idx(tail + 1));
+		/*
+		 * Clear the publication marker before letting a producer
+		 * reuse this slot. A late clear could erase the next message.
+		 */
+		WRITE_ONCE(slot->data_size, 0);
+		atomic_set_release(&ring->tail, mk_ring_idx(tail + 1));
 	}
 }
 
