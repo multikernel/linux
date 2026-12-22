@@ -2114,6 +2114,10 @@ static int vsock_connectible_setsockopt(struct socket *sock,
 			break;
 		}
 
+		if (transport_type == VSOCK_TRANSPORT_MULTIKERNEL &&
+		    !READ_ONCE(transport_multikernel))
+			request_module("mk_transport");
+
 		vsk->transport_type = transport_type;
 		break;
 	}
