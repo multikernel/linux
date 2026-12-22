@@ -206,6 +206,10 @@ static inline int kexec_load_check(unsigned long nr_segments,
 			 KEXEC_TYPE_CRASH : KEXEC_TYPE_DEFAULT;
 	int result;
 
+	/* Loads no spawn, see kexec_file_load() */
+	if (IS_ENABLED(CONFIG_MULTIKERNEL))
+		return -EOPNOTSUPP;
+
 	/* We only trust the superuser with rebooting the system. */
 	if (!kexec_load_permitted(image_type))
 		return -EPERM;

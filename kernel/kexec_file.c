@@ -409,6 +409,10 @@ SYSCALL_DEFINE5(kexec_file_load, int, kernel_fd, int, initrd_fd,
 		return kimage_open_multikernel(flags);
 	}
 
+	/* A regular or crash kexec would run over the other kernels */
+	if (IS_ENABLED(CONFIG_MULTIKERNEL) && !(flags & KEXEC_FILE_MULTIKERNEL))
+		return -EOPNOTSUPP;
+
 	/* We only trust the superuser with rebooting the system. */
 	if (!kexec_load_permitted(image_type))
 		return -EPERM;
