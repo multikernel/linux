@@ -84,7 +84,7 @@ static int mk_pcifront_ask(struct mk_pcifront_bus *fb, unsigned int devfn,
 			   int where, int size, u32 *val, u32 subtype,
 			   int *result)
 {
-	struct mk_pci_cfg_payload req = {
+	struct mk_pci_cfg_payload cfg = {
 		.domain = fb->domain,
 		.bus = fb->busnr,
 		.devfn = devfn,
@@ -94,13 +94,20 @@ static int mk_pcifront_ask(struct mk_pcifront_bus *fb, unsigned int devfn,
 	};
 	struct mk_instance *host = mk_parent();
 	struct mk_pci_cfg_payload ack;
+	struct mk_request req = {
+		.msg_type = MK_MSG_PCI,
+		.subtype = subtype,
+		.payload = &cfg,
+		.payload_len = sizeof(cfg),
+		.reply = &ack,
+		.reply_len = sizeof(ack),
+	};
 	int ret;
 
 	if (!host)
 		return -ENODEV;
 	scoped_guard(raw_spinlock_irqsave, &fb->lock)
-		ret = mk_request_poll(host, MK_MSG_PCI, subtype, &req,
-				      sizeof(req), &ack, sizeof(ack));
+		ret = mk_request_poll(host, &req);
 	if (ret)
 		return ret;
 

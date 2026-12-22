@@ -763,10 +763,16 @@ static int mk_hotplug_request(struct mk_instance *instance, u32 operation,
 			      void *payload, u32 payload_len)
 {
 	int result, ret;
+	struct mk_request req = {
+		.msg_type = MK_MSG_RESOURCE,
+		.subtype = operation,
+		.payload = payload,
+		.payload_len = payload_len,
+		.reply = &result,
+		.reply_len = sizeof(result),
+	};
 
-	ret = mk_request(instance, MK_MSG_RESOURCE, operation, payload,
-			 payload_len, &result, sizeof(result),
-			 MK_HOTPLUG_TIMEOUT_MS);
+	ret = mk_request(instance, &req, MK_HOTPLUG_TIMEOUT_MS);
 	if (ret)
 		return ret;
 	/* Its kernel's word, and not an errno this one has to make sense of */

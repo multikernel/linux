@@ -282,9 +282,8 @@ EXPORT_SYMBOL_GPL(mk_instance_reachable);
 struct mk_reply_wait {
 	struct list_head list;
 	struct mk_instance *from;
+	const struct mk_request *req;
 	u64 seq;
-	void *reply;
-	u32 reply_len;
 	int status;		/* -ETIMEDOUT until the reply is in */
 	struct completion done;
 };
@@ -317,10 +316,10 @@ static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
 			continue;
 
 		/* A short reply would leave the requester reading what it never got */
-		if (reply_len < w->reply_len) {
+		if (reply_len < w->req->reply_len) {
 			w->status = -EBADMSG;
 		} else {
-			memcpy(w->reply, reply, w->reply_len);
+			memcpy(w->req->reply, reply, w->req->reply_len);
 			w->status = 0;
 		}
 		list_del_init(&w->list);
@@ -333,14 +332,12 @@ static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
 }
 
 /* Polls for the reply if @timeout_ms is 0 */
-static int mk_request_wait(struct mk_instance *to, u32 msg_type, u32 subtype,
-			   void *payload, u32 payload_len, void *reply,
-			   u32 reply_len, unsigned int timeout_ms)
+static int mk_request_wait(struct mk_instance *to, const struct mk_request *req,
+			   unsigned int timeout_ms)
 {
 	struct mk_reply_wait w = {
 		.from = to,
-		.reply = reply,
-		.reply_len = reply_len,
+		.req = req,
 		.status = -ETIMEDOUT,
 	};
 	int ret;
@@ -351,8 +348,8 @@ static int mk_request_wait(struct mk_instance *to, u32 msg_type, u32 subtype,
 		list_add(&w.list, &mk_reply_waits);
 	}
 
-	ret = mk_message_send(to, msg_type, subtype, w.seq, 0, payload,
-			      payload_len);
+	ret = mk_message_send(to, req->msg_type, req->subtype, w.seq, 0,
+			      req->payload, req->payload_len);
 	if (!ret && timeout_ms)
 		wait_for_completion_timeout(&w.done, msecs_to_jiffies(timeout_ms));
 	else if (!ret)
@@ -368,29 +365,22 @@ static int mk_request_wait(struct mk_instance *to, u32 msg_type, u32 subtype,
 /**
  * mk_request - Send a request to an instance and sleep until its reply
  * @to: Instance to ask, a reference held by the caller
- * @msg_type: Message type
- * @subtype: Message subtype
- * @payload: Request, or NULL
- * @payload_len: Length of @payload
- * @reply: Where the reply's payload is copied, or NULL
- * @reply_len: Bytes of reply expected at the least, and copied
+ * @req: The request, and where its reply is copied
  * @timeout_ms: How long to wait, not 0
  *
- * Return: 0 once the reply is in @reply, -ETIMEDOUT if none came in time,
- * -EBADMSG if it was shorter than @reply_len, or another negative error
+ * Return: 0 once the reply is in, -ETIMEDOUT if none came in time,
+ * -EBADMSG if it was shorter than expected, or another negative error
  * code if the request could not be sent.
  */
-int mk_request(struct mk_instance *to, u32 msg_type, u32 subtype,
-	       void *payload, u32 payload_len, void *reply, u32 reply_len,
+int mk_request(struct mk_instance *to, const struct mk_request *req,
 	       unsigned int timeout_ms)
 {
 	int ret;
 
-	ret = mk_request_wait(to, msg_type, subtype, payload, payload_len,
-			      reply, reply_len, timeout_ms);
+	ret = mk_request_wait(to, req, timeout_ms);
 	if (ret == -ETIMEDOUT)
 		pr_err("instance %d did not answer request 0x%x/0x%x\n",
-		       to->id, msg_type, subtype);
+		       to->id, req->msg_type, req->subtype);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(mk_request);
@@ -398,32 +388,25 @@ EXPORT_SYMBOL_GPL(mk_request);
 /**
  * mk_request_poll - Send a request to an instance and poll for its reply
  * @to: Instance to ask, a reference held by the caller
- * @msg_type: Message type
- * @subtype: Message subtype
- * @payload: Request, or NULL
- * @payload_len: Length of @payload
- * @reply: Where the reply's payload is copied, or NULL
- * @reply_len: Bytes of reply expected at the least, and copied
+ * @req: The request, and where its reply is copied
  *
  * Callable with interrupts off: the message line's interrupt may never be
  * taken here, so the wait polls the line. Not from a message handler,
  * which is that interrupt.
  *
- * Return: 0 once the reply is in @reply, -EHOSTDOWN if @to is silent or
+ * Return: 0 once the reply is in, -EHOSTDOWN if @to is silent or
  * the reply did not come in time, which makes @to silent, -EBADMSG if it
- * was shorter than @reply_len, or another negative error code if the
+ * was shorter than expected, or another negative error code if the
  * request could not be sent.
  */
-int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
-		    void *payload, u32 payload_len, void *reply, u32 reply_len)
+int mk_request_poll(struct mk_instance *to, const struct mk_request *req)
 {
 	int ret;
 
 	if (WARN_ON_ONCE(mk_ipi_in_drain()))
 		return -EDEADLK;
 
-	ret = mk_request_wait(to, msg_type, subtype, payload, payload_len,
-			      reply, reply_len, 0);
+	ret = mk_request_wait(to, req, 0);
 	if (ret == -ETIMEDOUT) {
 		if (!xchg(&to->chan.silent, true)) {
 			pr_err("instance %d did not answer; nothing more is sent to it\n",

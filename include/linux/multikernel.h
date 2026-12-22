@@ -497,11 +497,18 @@ int mk_instance_reachable(int instance_id);
  * was asked itself. mk_request() sleeps until the reply is in, and
  * mk_request_poll() polls the ring for it, so it works with interrupts off.
  */
-int mk_request(struct mk_instance *to, u32 msg_type, u32 subtype,
-	       void *payload, u32 payload_len, void *reply, u32 reply_len,
+struct mk_request {
+	u32 msg_type;
+	u32 subtype;
+	const void *payload;
+	u32 payload_len;
+	u32 reply_len;		/* expected at the least, and copied */
+	void *reply;		/* may be @payload */
+};
+
+int mk_request(struct mk_instance *to, const struct mk_request *req,
 	       unsigned int timeout_ms);
-int mk_request_poll(struct mk_instance *to, u32 msg_type, u32 subtype,
-		    void *payload, u32 payload_len, void *reply, u32 reply_len);
+int mk_request_poll(struct mk_instance *to, const struct mk_request *req);
 int mk_reply(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
 	     void *payload, u32 payload_len);
 
