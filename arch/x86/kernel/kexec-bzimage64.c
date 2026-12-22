@@ -285,6 +285,7 @@ static void setup_kho(const struct kimage *image, struct boot_params *params,
 	sd->type = SETUP_KEXEC_KHO;
 	sd->len = sizeof(struct kho_data);
 
+	/* Only add if we have all KHO images in place */
 	if (!image->kho.fdt || !image->kho.scratch)
 		return;
 
@@ -293,7 +294,6 @@ static void setup_kho(const struct kimage *image, struct boot_params *params,
 	kho->fdt_size = PAGE_SIZE;
 	kho->scratch_addr = image->kho.scratch->mem;
 	kho->scratch_size = image->kho.scratch->bufsz;
-
 	sd->next = params->hdr.setup_data;
 	params->hdr.setup_data = params_load_addr + setup_data_offset;
 }
@@ -305,9 +305,6 @@ static void setup_multikernel(const struct kimage *image,
 {
 	struct setup_data *sd = (void *)params + setup_data_offset;
 	struct mk_setup_data *mk = (void *)sd + sizeof(*sd);
-
-	if (image->type != KEXEC_TYPE_MULTIKERNEL)
-		return;
 
 	sd->type = SETUP_MULTIKERNEL;
 	sd->len = sizeof(struct mk_setup_data);
@@ -370,15 +367,9 @@ setup_boot_parameters(struct kimage *image, struct boot_params *params,
 			return ret;
 	} else
 #endif
-	if (image->type == KEXEC_TYPE_MULTIKERNEL) {
-		/*
-		 * Don't setup e820 here for multikernel - each loader
-		 * (vmlinux, bzImage) has its own setup_e820_entries_multikernel()
-		 * that handles this appropriately after setup_boot_parameters().
-		 */
-	} else {
-		setup_e820_entries(params);
-	}
+		/* The vmlinux loader fills in the memory map of a spawn */
+		if (image->type != KEXEC_TYPE_MULTIKERNEL)
+			setup_e820_entries(params);
 
 	nr_e820_entries = params->e820_entries;
 
@@ -448,7 +439,7 @@ setup_boot_parameters(struct kimage *image, struct boot_params *params,
 				     sizeof(struct kho_data);
 	}
 
-	if (IS_ENABLED(CONFIG_MULTIKERNEL)) {
+	if (image->type == KEXEC_TYPE_MULTIKERNEL) {
 		/* Point the spawn kernel at its manifest */
 		setup_multikernel(image, params, params_load_addr,
 				  setup_data_offset);
@@ -634,9 +625,6 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 	efi_map_sz = efi_get_runtime_map_size();
 	params_cmdline_sz = sizeof(struct boot_params) + cmdline_len +
 				MAX_ELFCOREHDR_STR_LEN;
-	/* A start may bring a command line of its own, of any legal size */
-	if (image->type == KEXEC_TYPE_MULTIKERNEL)
-		params_cmdline_sz += COMMAND_LINE_SIZE;
 	if (image->dm_crypt_keys_addr)
 		params_cmdline_sz += MAX_DMCRYPTKEYS_STR_LEN;
 	params_cmdline_sz = ALIGN(params_cmdline_sz, 16);
@@ -659,10 +647,6 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 	if (IS_ENABLED(CONFIG_KEXEC_HANDOVER))
 		kbuf.bufsz += sizeof(struct setup_data) +
 			      sizeof(struct kho_data);
-
-	if (IS_ENABLED(CONFIG_MULTIKERNEL))
-		kbuf.bufsz += sizeof(struct setup_data) +
-			      sizeof(struct mk_setup_data);
 
 	params = kvzalloc(kbuf.bufsz, GFP_KERNEL);
 	if (!params)
@@ -757,16 +741,6 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 				    efi_setup_data_offset);
 	if (ret)
 		goto out_free_params;
-
-	/* For multikernel, setup custom e820 map */
-#ifdef CONFIG_MULTIKERNEL
-	if (image->type == KEXEC_TYPE_MULTIKERNEL) {
-		image->arch.mk_boot_params = bootparam_load_addr;
-		ret = mk_e820_fill(image->mk_instance, params);
-		if (ret)
-			goto out_free_params;
-	}
-#endif
 
 	/* Allocate loader specific data */
 	ldata = kzalloc_obj(struct bzimage64_data);
