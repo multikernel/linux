@@ -4,19 +4,16 @@
  */
 #define pr_fmt(fmt) "multikernel: " fmt
 
-#include <linux/export.h>
-#include <linux/kernel.h>
-#include <linux/init.h>
 #include <linux/interrupt.h>
+#include <linux/io.h>
 #include <linux/irqdomain.h>
-#include <linux/smp.h>
+#include <linux/kernel.h>
+#include <linux/multikernel.h>
 #include <linux/percpu.h>
 #include <linux/ratelimit.h>
-#include <linux/multikernel.h>
-#include <linux/kexec.h>
-#include <linux/io.h>
-#include <linux/ioport.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/swait.h>
 #include <linux/workqueue.h>
 #include "internal.h"
 
@@ -30,85 +27,12 @@ static DEFINE_RATELIMIT_STATE(mk_ipi_full_rs, DEFAULT_RATELIMIT_INTERVAL, 1);
  * read is masked before it indexes the entry array. An instance that dies
  * mid-update must not be able to walk this kernel off the end of its ring.
  */
-static inline unsigned int mk_ring_idx(unsigned int i)
+static unsigned int mk_ring_idx(unsigned int i)
 {
 	return i & (MK_IPI_RING_SIZE - 1);
 }
 
-/**
- * mk_ipi_rx_add - Start draining the rings a child produces on
- * @instance: Child about to run, with its rings freshly cleared
- *
- * Return: 0, or a negative error code if the message lines of the channel
- * cannot be had.
- */
-int mk_ipi_rx_add(struct mk_instance *instance)
-{
-	int ret;
-
-	ret = mk_ipi_request_irq(instance);
-	if (!ret)
-		WRITE_ONCE(instance->chan.rx_on, true);
-	return ret;
-}
-
-/**
- * mk_ipi_rx_del - Stop draining the rings a peer produces on
- * @instance: Peer that is no longer running
- *
- * Once this returns, what the peer sent has been handled, except on
- * MK_RING_VSOCK: user space can block that work for as long as it likes, so
- * only mk_ipi_rx_flush() waits for it. The work tells the stop notifiers once
- * it is done.
- */
-void mk_ipi_rx_del(struct mk_instance *instance)
-{
-	struct mk_channel *chan = &instance->chan;
-	enum mk_ring i;
-
-	/* What drains MK_RING_IRQ holds the lock, mk_ipi_poll() too */
-	scoped_guard(raw_spinlock_irqsave, &chan->rx_lock) {
-		/* Handle nothing the peer sent after the first time */
-		if (!chan->rx_on)
-			return;
-		WRITE_ONCE(chan->rx_on, false);
-	}
-
-	for (i = 0; i < MK_NR_RINGS; i++) {
-		struct mk_ring_rx *rx = &chan->ring_rx[i];
-
-		if (i == MK_RING_IRQ || !rx->irq)
-			continue;
-		synchronize_hardirq(rx->irq);
-		/* An interrupt that came too late has queued nothing */
-		queue_work(system_dfl_wq, &rx->work);
-		if (i != MK_RING_VSOCK)
-			flush_work(&rx->work);
-	}
-}
-
-/**
- * mk_ipi_rx_flush - Wait until all that a stopped child sent has been handled
- * @instance: The child
- *
- * Before its ring is cleared for another run, or its ID can go to another
- * instance. Not under mk_instance_mutex, which the work may take.
- */
-void mk_ipi_rx_flush(struct mk_instance *instance)
-{
-	struct mk_ring_rx *rx = &instance->chan.ring_rx[MK_RING_VSOCK];
-
-	if (rx->irq)
-		flush_work(&rx->work);
-}
-
-/**
- * mk_channel_to_child - Open the channel to a child
- * @chan: The channel of the child's record
- * @phys: Its memory, from the pool
- *
- * Nothing is taken from the child until mk_ipi_rx_add().
- */
+/* Nothing is taken from the child until mk_ipi_rx_add() */
 static void mk_channel_to_child(struct mk_channel *chan, phys_addr_t phys)
 {
 	struct mk_shared_data *shared = phys_to_virt(phys);
@@ -188,6 +112,21 @@ void mk_instance_clear_ring(struct mk_instance *instance)
 	mk_doorbell_reset(instance);
 }
 
+static void mk_ipi_free_ring(struct mk_ring_rx *rx)
+{
+	if (!rx->irq)
+		return;
+
+	free_irq(rx->irq, rx);
+	irq_dispose_mapping(rx->irq);
+	rx->irq = 0;
+	if (rx->id == MK_RING_IRQ)
+		return;
+	cancel_work_sync(&rx->work);
+	kfree(rx->msg);
+	rx->msg = NULL;
+}
+
 /**
  * mk_instance_free_ring() - Free what a child shares with this kernel, if any
  * @instance: Record that is going away
@@ -199,50 +138,14 @@ void mk_instance_free_ring(struct mk_instance *instance)
 	if (!instance->force_halt)
 		return;
 
-	for (i = 0; i < MK_NR_RINGS; i++) {
-		struct mk_ring_rx *rx = &instance->chan.ring_rx[i];
-
-		if (!rx->irq)
-			continue;
-		free_irq(rx->irq, rx);
-		irq_dispose_mapping(rx->irq);
-		rx->irq = 0;
-		if (i == MK_RING_IRQ)
-			continue;
-		cancel_work_sync(&rx->work);
-		kfree(rx->msg);
-	}
+	for (i = 0; i < MK_NR_RINGS; i++)
+		mk_ipi_free_ring(&instance->chan.ring_rx[i]);
 	mk_doorbell_destroy(instance);
 	mk_pool_mem_zfree(instance->chan.phys, sizeof(struct mk_shared_data));
 	mk_channel_close(&instance->chan);
 	mk_pool_mem_zfree(instance->force_halt_phys, PAGE_SIZE);
 	instance->force_halt = NULL;
 	instance->force_halt_phys = 0;
-}
-
-/**
- * mk_arm_force_halt - Post the force-halt marker for an instance
- * @instance: Instance about to be NMIed
- *
- * The instance's CPUs test the marker from their NMI handlers, so it
- * must be armed before the NMIs are sent. It stays armed until the
- * kexec path has confirmed every CPU parked and clears it for the next
- * run, which is what makes the NMI rescue idempotent: a
- * repeat force halt still reaches CPUs an earlier one missed.
- *
- * An instance without a channel has no marker: it takes an NMI none of
- * its own sources claims as the demand, see mk_has_pending_shutdown().
- */
-void mk_arm_force_halt(struct mk_instance *instance)
-{
-	u32 *force_halt = READ_ONCE(instance->force_halt);
-
-	if (!force_halt)
-		return;
-
-	WRITE_ONCE(*force_halt, 1);
-	/* The marker must be visible before the NMIs that test it */
-	smp_wmb();
 }
 
 /* One slot stays empty, to tell a full ring from an empty one */
@@ -262,17 +165,13 @@ int mk_ipi_check_peer(struct mk_instance *instance)
 	return READ_ONCE(instance->chan.tx) ? 0 : -ENODEV;
 }
 
-static bool mk_ipi_has_room(struct mk_instance *instance, enum mk_ring ring_id)
-{
-	return mk_ring_used(&instance->chan.tx->rings[ring_id]) < MK_IPI_RING_FULL;
-}
-
 /* Sleep until a ring to @instance has room, or it is down */
 int mk_ipi_wait_room(struct mk_instance *instance, enum mk_ring ring_id)
 {
 	swait_event_idle_exclusive(instance->chan.tx_wait,
 				   mk_ipi_check_peer(instance) ||
-				   mk_ipi_has_room(instance, ring_id));
+				   mk_ring_used(&instance->chan.tx->rings[ring_id]) <
+				   MK_IPI_RING_FULL);
 	return mk_ipi_check_peer(instance);
 }
 
@@ -360,6 +259,38 @@ static void mk_ipi_take(struct mk_ring_rx *rx, struct mk_message *slot, u32 size
 	mk_message_receive(slot, size, rx->id, rx->peer);
 }
 
+/* The oldest message in a ring and the size its sender gave it, or NULL */
+static struct mk_message *mk_ring_peek(struct mk_ipi_ring *ring, u32 *size)
+{
+	unsigned int tail = mk_ring_idx(atomic_read(&ring->tail));
+	struct mk_message *slot = &ring->entries[tail];
+
+	if (tail == mk_ring_idx(atomic_read(&ring->head)))
+		return NULL;
+
+	/*
+	 * Pairs with the store_release in mk_ipi_send(). Zero means the
+	 * sender claimed this slot but has not finished writing it. Skipping
+	 * it would drop the message it is about to publish, whose doorbell
+	 * brings us back here.
+	 *
+	 * A sender stopped before publishing leaves its slot zero forever.
+	 * Only its own kernel produces on this ring, and mk_instance_start()
+	 * clears it before that kernel's successor runs.
+	 */
+	*size = smp_load_acquire(&slot->data_size);
+	return *size ? slot : NULL;
+}
+
+static void mk_ring_consume(struct mk_ipi_ring *ring, struct mk_message *slot)
+{
+	/* So that the slot reads as unpublished again */
+	slot->data_size = 0;
+	atomic_set(&ring->tail, mk_ring_idx(slot - ring->entries + 1));
+	/* A sender that missed the new tail has its head seen after this */
+	smp_mb();
+}
+
 /*
  * Bounded, so that a peer that keeps sending cannot hold this CPU, or a
  * flush. A ring holds less than that, and what is sent meanwhile has its
@@ -368,47 +299,23 @@ static void mk_ipi_take(struct mk_ring_rx *rx, struct mk_message *slot, u32 size
 static void mk_ipi_drain_ring(struct mk_ring_rx *rx)
 {
 	struct mk_ipi_ring *ring = &rx->peer->chan.rx->rings[rx->id];
-	struct mk_message *slot;
-	unsigned int head, tail, used;
 	bool was_full = false;
-	u32 data_size;
 	int i;
 
 	for (i = 0; i < MK_IPI_RING_SIZE; i++) {
-		tail = mk_ring_idx(atomic_read(&ring->tail));
-		head = mk_ring_idx(atomic_read(&ring->head));
-		if (tail == head)
+		struct mk_message *slot;
+		unsigned int used;
+		u32 size;
+
+		slot = mk_ring_peek(ring, &size);
+		if (!slot)
 			break;
-
-		slot = &ring->entries[tail];
-
-		/*
-		 * Pairs with the store_release in mk_ipi_send().
-		 * Zero means the sender claimed this slot but has not
-		 * finished writing it. Leave it alone: skipping it would
-		 * drop the message it is about to publish. Its own IPI, or
-		 * the next one, brings us back here.
-		 *
-		 * A sender stopped before publishing leaves its slot zero
-		 * forever. Only its own kernel produces on this ring, and
-		 * mk_instance_start() clears it before that kernel's
-		 * successor runs.
-		 */
-		data_size = smp_load_acquire(&slot->data_size);
-		if (data_size == 0)
-			break;
-
-		mk_ipi_take(rx, slot, data_size);
-
-		/* Mark consumed so the slot reads as unpublished again */
-		slot->data_size = 0;
-		atomic_set(&ring->tail, mk_ring_idx(tail + 1));
-		/* A sender that missed the new tail has its head seen here */
-		smp_mb();
-		used = mk_ring_used(ring);
-		was_full |= used + 1 >= MK_IPI_RING_FULL;
+		mk_ipi_take(rx, slot, size);
+		mk_ring_consume(ring, slot);
 
 		/* The peer may have a sender waiting: let it refill meanwhile */
+		used = mk_ring_used(ring);
+		was_full |= used + 1 >= MK_IPI_RING_FULL;
 		if (was_full && used <= MK_IPI_RING_SIZE / 2) {
 			mk_doorbell_ring(rx->peer, rx->id);
 			was_full = false;
@@ -522,6 +429,73 @@ int mk_ipi_request_irq(struct mk_instance *peer)
 }
 
 /**
+ * mk_ipi_rx_add - Start draining the rings a child produces on
+ * @instance: Child about to run, with its rings freshly cleared
+ *
+ * Return: 0, or a negative error code if the message lines of the channel
+ * cannot be had.
+ */
+int mk_ipi_rx_add(struct mk_instance *instance)
+{
+	int ret;
+
+	ret = mk_ipi_request_irq(instance);
+	if (!ret)
+		WRITE_ONCE(instance->chan.rx_on, true);
+	return ret;
+}
+
+/**
+ * mk_ipi_rx_del - Stop draining the rings a peer produces on
+ * @instance: Peer that is no longer running
+ *
+ * Once this returns, what the peer sent has been handled, except on
+ * MK_RING_VSOCK: user space can block that work for as long as it likes, so
+ * only mk_ipi_rx_flush() waits for it. The work tells the stop notifiers once
+ * it is done.
+ */
+void mk_ipi_rx_del(struct mk_instance *instance)
+{
+	struct mk_channel *chan = &instance->chan;
+	enum mk_ring i;
+
+	/* What drains MK_RING_IRQ holds the lock, mk_ipi_poll() too */
+	scoped_guard(raw_spinlock_irqsave, &chan->rx_lock) {
+		/* Handle nothing the peer sent after the first time */
+		if (!chan->rx_on)
+			return;
+		WRITE_ONCE(chan->rx_on, false);
+	}
+
+	for (i = 0; i < MK_NR_RINGS; i++) {
+		struct mk_ring_rx *rx = &chan->ring_rx[i];
+
+		if (i == MK_RING_IRQ || !rx->irq)
+			continue;
+		synchronize_hardirq(rx->irq);
+		/* An interrupt that came too late has queued nothing */
+		queue_work(system_dfl_wq, &rx->work);
+		if (i != MK_RING_VSOCK)
+			flush_work(&rx->work);
+	}
+}
+
+/**
+ * mk_ipi_rx_flush - Wait until all that a stopped child sent has been handled
+ * @instance: The child
+ *
+ * Before its ring is cleared for another run, or its ID can go to another
+ * instance. Not under mk_instance_mutex, which the work may take.
+ */
+void mk_ipi_rx_flush(struct mk_instance *instance)
+{
+	struct mk_ring_rx *rx = &instance->chan.ring_rx[MK_RING_VSOCK];
+
+	if (rx->irq)
+		flush_work(&rx->work);
+}
+
+/**
  * mk_ipi_in_drain - Whether this CPU is running a message handler
  *
  * A handler cannot poll for an answer: the interrupt it would run is the
@@ -555,9 +529,28 @@ void mk_ipi_poll(struct mk_instance *peer)
 	raw_spin_unlock_irqrestore(&peer->chan.rx_lock, flags);
 }
 
-void generic_multikernel_interrupt(void)
+/**
+ * mk_arm_force_halt - Post the force-halt marker for an instance
+ * @instance: Instance about to be NMIed
+ *
+ * The instance's CPUs test the marker from their NMI handlers, so it
+ * must be armed before the NMIs are sent. It stays armed until it is
+ * cleared for the next run, so a repeated force halt still reaches CPUs an
+ * earlier one missed.
+ *
+ * An instance without a channel has no marker: it takes an NMI none of
+ * its own sources claims as the demand, see mk_has_pending_shutdown().
+ */
+void mk_arm_force_halt(struct mk_instance *instance)
 {
-	mk_doorbell_handle();
+	u32 *force_halt = READ_ONCE(instance->force_halt);
+
+	if (!force_halt)
+		return;
+
+	WRITE_ONCE(*force_halt, 1);
+	/* The marker must be visible before the NMIs that test it */
+	smp_wmb();
 }
 
 /**
