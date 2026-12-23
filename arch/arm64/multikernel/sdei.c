@@ -28,17 +28,14 @@
 #include <linux/of.h>
 #include <linux/psci.h>
 #include <asm/multikernel.h>
-#include <asm/sdei.h>
 
 #include "internal.h"
 
 /* The software-signalled event, the only one SDEI_EVENT_SIGNAL raises */
 #define MK_SDEI_STOP_EVENT	0
 
-/* This CPU's byte in mk_stop_dir.fw_ready, or -1 while it has none */
+/* This CPU's byte in mk_stop_dir.fw_ready, or -1 while SDEI cannot stop it */
 static DEFINE_PER_CPU(int, mk_fw_rank) = -1;
-static DEFINE_PER_CPU(bool, mk_fw_reachable);
-static bool mk_sdei_up;
 
 /*
  * A CPU's index among those bytes: its rank in the sorted list of every
@@ -73,7 +70,6 @@ static bool mk_acpi_has_sdei(void)
 }
 #endif
 
-/* The conduit to firmware's SDEI, as the SDEI driver finds it; NULL without */
 static const char *mk_sdei_method(void)
 {
 	struct device_node *np;
@@ -117,32 +113,31 @@ static u8 *mk_fw_ready(struct mk_stop_dir *dir, int rank)
 }
 
 /* With interrupts off, which mk_arch_stop_in_changed() waits for */
-static void mk_sdei_publish(void *unused)
+static void mk_sdei_publish(bool reachable)
 {
 	u8 *ready = mk_fw_ready(READ_ONCE(mk_stop_in), __this_cpu_read(mk_fw_rank));
 
 	if (ready)
-		WRITE_ONCE(*ready, __this_cpu_read(mk_fw_reachable));
+		WRITE_ONCE(*ready, reachable);
 }
 
-static void mk_sdei_set_reachable(bool reachable)
+/* A CPU that takes this interrupt is not in an idle state that masks SDEI */
+static void mk_sdei_publish_again(void *unused)
 {
-	guard(irqsave)();
-	__this_cpu_write(mk_fw_reachable, reachable);
-	mk_sdei_publish(NULL);
+	mk_sdei_publish(true);
 }
 
 /* Once this returns, no CPU writes to where the last kernel looked */
 void mk_arch_stop_in_changed(void)
 {
-	/* Until then no CPU has anything to publish */
-	if (mk_sdei_up)
-		on_each_cpu(mk_sdei_publish, NULL, 1);
+	on_each_cpu(mk_sdei_publish_again, NULL, 1);
 }
 
 void mk_sdei_unreachable(void)
 {
-	mk_sdei_set_reachable(false);
+	guard(irqsave)();
+	mk_sdei_publish(false);
+	__this_cpu_write(mk_fw_rank, -1);
 }
 
 int mk_sdei_stop_cpu(struct mk_instance *instance, u64 mpidr)
@@ -172,9 +167,7 @@ static int mk_sdei_stop(u32 event, struct pt_regs *regs, void *arg)
 	 * priority of a running handler active, and panics when the CPU
 	 * takes the next event on top of it after its next CPU_ON.
 	 */
-	__sdei_handler_abort();
-	__this_cpu_write(sdei_active_normal_event, NULL);
-
+	sdei_handler_abort();
 	mk_foreign_cpu_stop();
 	return 0;
 }
@@ -182,47 +175,42 @@ static int mk_sdei_stop(u32 event, struct pt_regs *regs, void *arg)
 /*
  * The SDEI driver's own states and notifier mask and unmask the CPU. Its
  * hotplug state comes first, so this one is set up after it unmasks and
- * torn down before it masks; the PM notifiers sit on either side of its.
+ * torn down before it masks; the PM notifier runs ahead of its.
  */
 static int mk_sdei_cpu_up(unsigned int cpu)
 {
-	this_cpu_write(mk_fw_rank, mk_cpu_rank(arch_cpu_physical_id(cpu)));
-	mk_sdei_set_reachable(true);
+	guard(irqsave)();
+	__this_cpu_write(mk_fw_rank, mk_cpu_rank(arch_cpu_physical_id(cpu)));
+	mk_sdei_publish(true);
 	return 0;
 }
 
 static int mk_sdei_cpu_down(unsigned int cpu)
 {
-	mk_sdei_set_reachable(false);
+	mk_sdei_unreachable();
 	return 0;
 }
 
-static int mk_sdei_pm_enter(struct notifier_block *nb, unsigned long action,
-			    void *data)
+/* TF-A can wedge a CPU signalled while masked, so unmask before saying ready */
+static int mk_sdei_pm_notify(struct notifier_block *nb, unsigned long action,
+			     void *data)
 {
-	if (action == CPU_PM_ENTER)
-		mk_sdei_set_reachable(false);
-	else if (action == CPU_PM_ENTER_FAILED)
-		mk_sdei_set_reachable(true);
+	switch (action) {
+	case CPU_PM_ENTER:
+		mk_sdei_publish(false);
+		break;
+	case CPU_PM_ENTER_FAILED:
+	case CPU_PM_EXIT:
+		if (!sdei_unmask_local_cpu())
+			mk_sdei_publish(true);
+		break;
+	}
 	return NOTIFY_OK;
 }
 
-static int mk_sdei_pm_exit(struct notifier_block *nb, unsigned long action,
-			   void *data)
-{
-	if (action == CPU_PM_EXIT)
-		mk_sdei_set_reachable(true);
-	return NOTIFY_OK;
-}
-
-static struct notifier_block mk_sdei_pm_enter_nb = {
-	.notifier_call = mk_sdei_pm_enter,
+static struct notifier_block mk_sdei_pm_nb = {
+	.notifier_call = mk_sdei_pm_notify,
 	.priority = 1,
-};
-
-static struct notifier_block mk_sdei_pm_exit_nb = {
-	.notifier_call = mk_sdei_pm_exit,
-	.priority = -1,
 };
 
 static int __init mk_sdei_init(void)
@@ -239,9 +227,7 @@ static int __init mk_sdei_init(void)
 	if (ret)
 		goto unregister;
 
-	mk_sdei_up = true;
-	cpu_pm_register_notifier(&mk_sdei_pm_enter_nb);
-	cpu_pm_register_notifier(&mk_sdei_pm_exit_nb);
+	cpu_pm_register_notifier(&mk_sdei_pm_nb);
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "arm64/multikernel/sdei:online",
 				mk_sdei_cpu_up, mk_sdei_cpu_down);
 	if (ret >= 0) {
@@ -249,8 +235,7 @@ static int __init mk_sdei_init(void)
 		return 0;
 	}
 
-	cpu_pm_unregister_notifier(&mk_sdei_pm_exit_nb);
-	cpu_pm_unregister_notifier(&mk_sdei_pm_enter_nb);
+	cpu_pm_unregister_notifier(&mk_sdei_pm_nb);
 	sdei_event_disable(MK_SDEI_STOP_EVENT);
 unregister:
 	sdei_event_unregister(MK_SDEI_STOP_EVENT);
