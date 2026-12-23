@@ -151,6 +151,16 @@ struct mk_doorbell_dir {
 	u64 route[MK_DOORBELL_LINES];	/* receiver writes; MK_PHYS_CPU_INVALID is none */
 };
 
+/* CPUs a table indexed by a CPU's rank among the possible CPUs has room for */
+#define MK_CPU_RANK_MAX 512
+
+/* What one kernel stops the other with, see mk_stop_in */
+struct mk_stop_dir {
+	u32 requested;		/* sender writes: the receiver's CPUs are to park */
+	u32 reserved[15];
+	u8 fw_ready[MK_CPU_RANK_MAX];	/* receiver writes: CPUs arm64 firmware can stop */
+};
+
 /* One direction of a channel */
 struct mk_shared_dir {
 	struct mk_ipi_ring rings[MK_NR_RINGS];
@@ -158,12 +168,15 @@ struct mk_shared_dir {
 };
 
 /*
- * The memory of the channel between a kernel and one child. Each ring has
+ * The memory of the channel between a kernel and one child. A child that
+ * did not ask for messages has the stop part only. Each ring has
  * producers in one kernel only, so a kernel that dies mid-send can wedge
  * nothing but its own channel, which is cleared when the child is
  * executed again.
  */
 struct mk_shared_data {
+	struct mk_stop_dir stop_child;
+	struct mk_stop_dir stop_parent;
 	struct mk_shared_dir to_child;
 	struct mk_shared_dir to_parent;
 };
@@ -265,6 +278,8 @@ struct mk_ring_rx {
  * struct mk_channel - this kernel's end of what it shares with one peer
  * @tx: the rings this kernel produces on and the doorbell lines it raises
  * @rx: the rings it consumes and the doorbell lines it takes
+ * @stop_tx: how this kernel stops the peer
+ * @stop_rx: how the peer stops this kernel
  * @rx_lock: one CPU drains the MK_RING_IRQ of @rx at a time
  * @doorbell: what it keeps for the lines it takes
  * @ring_rx: what it keeps for each ring of @rx
@@ -272,16 +287,19 @@ struct mk_ring_rx {
  * @rx_on: @rx is drained: for a child, only while it runs
  * @silent: the peer halted or left a request unanswered, and nothing more
  *	    is sent to it
- * @phys: the struct mk_shared_data the rings and lines are in
+ * @phys: the struct mk_shared_data all of these are in
  *
  * The parent of the two allocates the memory, and the child is told
  * where it is as it boots. Which end this kernel is on is settled as the
  * channel is opened, and no user of one has to ask. There is none while
- * the pointers are NULL.
+ * the pointers are NULL, and only @tx and @rx are for a child that no
+ * kernel can message.
  */
 struct mk_channel {
 	struct mk_shared_dir *tx;
 	struct mk_shared_dir *rx;
+	struct mk_stop_dir *stop_tx;
+	struct mk_stop_dir *stop_rx;
 	raw_spinlock_t rx_lock;
 	struct mk_doorbell_rx *doorbell;
 	struct mk_ring_rx ring_rx[MK_NR_RINGS];
@@ -320,19 +338,10 @@ struct mk_instance {
 	struct mk_virtio_host *virtio_host;	/* device model state, host side */
 
 	/*
-	 * The force-halt marker of the kernel the record is of, in a page
-	 * of its own that the kernel stopping it shares, and the channel to
-	 * it. Both live as long as the record. A child has them, allocated
-	 * as it is created, only if its chosen node asked for a channel.
-	 * This kernel's own record has no channel.
-	 *
-	 * The marker is written by the kernel that stops this one and
-	 * cleared only when the instance is re-executed, so it cannot be
-	 * consumed early the way a ring message can, and a repeated force
-	 * halt still reaches CPUs the first one missed.
+	 * The channel to the kernel the record is of. It lives as long as the
+	 * record, and is allocated with that of a child. This kernel's own
+	 * record has none.
 	 */
-	u32 *force_halt;
-	phys_addr_t force_halt_phys;
 	struct mk_channel chan;
 	/*
 	 * Host side only: the page the instance's boot tree is written to at
@@ -415,8 +424,8 @@ struct mk_instance *mk_instance_get(struct mk_instance *instance);
 /* Park every CPU of this spawn where its host can start them again */
 void __noreturn mk_halt_to_pool(void);
 
-bool mk_has_pending_shutdown(void);
-bool mk_force_halt_armed(void);
+extern struct mk_stop_dir *mk_stop_in;
+bool mk_stop_requested(void);
 
 /*
  * Stop notifiers run in process context once an instance is no longer
@@ -807,6 +816,9 @@ bool mk_arch_cpu_faulty(mk_phys_cpu_t phys_cpu);
 
 /* The arch's part in becoming the root of the machine, its host fenced */
 void mk_arch_promote(void);
+
+/* mk_stop_in was changed; nothing may write to the old one on return */
+void mk_arch_stop_in_changed(void);
 
 /* Arch properties of a spawn's /chosen; returns a libfdt error code */
 int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance);

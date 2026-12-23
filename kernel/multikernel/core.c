@@ -107,7 +107,7 @@ static void mk_instance_release(struct kref *kref)
 	if (borrows)
 		mk_pci_move(&instance->res, &mk_pool, NULL);
 	mk_instance_free_manifest(instance);
-	mk_instance_free_ring(instance);
+	mk_instance_free_channel(instance);
 
 	mk_instance_track_dump(instance, instance->state, MK_STATE_READY);
 	kfree(instance->host_tree);
@@ -220,12 +220,54 @@ void mk_instance_free(struct mk_instance *instance)
 		return;
 
 	mk_virtio_devices_free(instance);
-	mk_instance_free_ring(instance);
+	mk_instance_free_channel(instance);
 	kfree(instance->host_tree);
 	kfree(instance->framebuffer);
 	mk_resources_free(&instance->res);
 	kfree(instance->name);
 	kfree(instance);
+}
+
+/*
+ * Where the one kernel that may stop this one asks for it: the host of a
+ * spawn until it is fenced, or else the spawn started to fence this kernel.
+ */
+struct mk_stop_dir *mk_stop_in;
+
+/**
+ * mk_stop_accept - Let a kernel stop this one
+ * @from: The kernel, with an open channel that is clear
+ *
+ * Return: 0, or -EBUSY if another kernel may stop this one.
+ */
+int mk_stop_accept(struct mk_instance *from)
+{
+	if (cmpxchg(&mk_stop_in, NULL, from->chan.stop_rx))
+		return -EBUSY;
+	mk_arch_stop_in_changed();
+	return 0;
+}
+
+static void mk_stop_ignore(struct mk_instance *from)
+{
+	struct mk_stop_dir *dir = from->chan.stop_rx;
+
+	if (cmpxchg(&mk_stop_in, dir, NULL) == dir)
+		mk_arch_stop_in_changed();
+}
+
+static void mk_stop_request(struct mk_instance *to)
+{
+	WRITE_ONCE(to->chan.stop_tx->requested, 1);
+	/* Visible before the interrupts that make the CPUs look */
+	smp_wmb();
+}
+
+bool mk_stop_requested(void)
+{
+	struct mk_stop_dir *dir = READ_ONCE(mk_stop_in);
+
+	return dir && READ_ONCE(dir->requested);
 }
 
 /**
@@ -320,11 +362,21 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 	 * filling this one". Anything left in there, in either direction,
 	 * belongs to a kernel that is gone.
 	 */
-	if (instance->force_halt) {
-		mk_instance_clear_ring(instance);
+	mk_instance_clear_channel(instance);
+	if (instance->chan.rx) {
 		ret = mk_ipi_rx_add(instance);
 		if (ret)
 			return ret;
+	}
+
+	if (instance->may_fence) {
+		ret = mk_stop_accept(instance);
+		if (ret) {
+			pr_err("Instance %d may not fence this kernel: another kernel can stop it already\n",
+			       instance->id);
+			mk_ipi_rx_del(instance);
+			return ret;
+		}
 	}
 
 	/* A previous run that died without a word left its leases */
@@ -336,20 +388,23 @@ int mk_instance_start(struct mk_instance *instance, struct kimage *image)
 	if (ret) {
 		pr_err("Instance %d: its PCI functions cannot be lent: %d\n",
 		       instance->id, ret);
-		mk_ipi_rx_del(instance);
-		return ret;
+		goto err_channel;
 	}
 
 	ret = mk_arch_spawn_instance(image, instance);
 	if (ret) {
 		mk_instance_fence_devices(instance);
-		mk_ipi_rx_del(instance);
-		return ret;
+		goto err_channel;
 	}
 
 	mk_instance_set_state(instance, MK_STATE_ACTIVE);
 	pr_info("Multikernel instance %d is now active\n", instance->id);
 	return 0;
+
+err_channel:
+	mk_stop_ignore(instance);
+	mk_ipi_rx_del(instance);
+	return ret;
 }
 
 /**
@@ -647,9 +702,9 @@ void mk_kimage_free(struct kimage *image, void *virt_addr, size_t size)
  *    - Works when spawn kernel is responsive
  *
  * 2. Forcible shutdown (NMI-based, mk_instance_force_halt):
- *    - Host sets shutdown flag in shared memory for target CPUs
+ *    - Host raises the stop request in the channel, see mk_stop_in
  *    - Host sends NMI directly to spawn CPUs, and sees each of them park
- *    - NMI handler checks shared memory marker and stops if flagged
+ *    - NMI handler checks for the request and stops if it is up
  *    - Works when spawn kernel is stuck or crashed
  */
 
@@ -691,6 +746,7 @@ static void mk_instance_cut_off(struct mk_instance *instance)
 {
 	WRITE_ONCE(instance->chan.silent, true);
 	swake_up_one(&instance->chan.tx_wait);
+	mk_stop_ignore(instance);
 	mk_ipi_rx_del(instance);
 	/* Not at the next boot: a backend may set its device up again before then */
 	mk_virtio_table_reset(instance);
@@ -910,6 +966,7 @@ static void mk_promote(struct mk_instance *host)
 
 	mk_fault_publish();
 	mk_instance_set_state(host, MK_STATE_FENCED);
+	mk_stop_ignore(host);
 	mk_arch_promote();
 	/* With an armed successor of its own, a panic here is its cue, not a reset */
 	if (mk_panic_parks && panic_timeout == -1)
@@ -937,8 +994,8 @@ static void mk_promote(struct mk_instance *host)
  * mk_instance_force_halt - Forcible shutdown of a multikernel instance via NMI
  * @instance: Child of this kernel to halt
  *
- * For a spawn that does not answer a graceful halt: arm its force-halt
- * marker, then NMI its CPUs one at a time until each is seen parked. No
+ * For a spawn that does not answer a graceful halt: raise the stop request
+ * in its channel, then NMI its CPUs one at a time until each is seen parked. No
  * ring message is sent, as the spawn's own interrupt path could consume
  * it before the NMIs see it. May be repeated to reach CPUs a previous
  * call missed.
@@ -970,7 +1027,7 @@ int mk_instance_force_halt(struct mk_instance *instance)
 
 	pr_info("Force halting multikernel instance %d via NMI\n", mk_id);
 
-	mk_arm_force_halt(instance);
+	mk_stop_request(instance);
 
 	ret = mk_fence_cpus(instance, &instance->res.cpus);
 	mk_instance_cut_off(instance);
@@ -985,8 +1042,8 @@ int mk_instance_force_halt(struct mk_instance *instance)
  * @host: The host of this kernel
  *
  * Returns 0 once this kernel is the root of the machine, -EPERM if the
- * host did not start it for that, -ETIMEDOUT if a CPU never parked, in
- * which case the fence may be repeated.
+ * host did not start it for that, -ENODEV without a channel to the host,
+ * -ETIMEDOUT if a CPU never parked, in which case the fence may be repeated.
  */
 int mk_fence_host(struct mk_instance *host)
 {
@@ -997,6 +1054,9 @@ int mk_fence_host(struct mk_instance *host)
 		pr_err("The host did not start this kernel to fence it\n");
 		return -EPERM;
 	}
+	/* It cannot be told to stop, and would ignore the NMIs */
+	if (!host->chan.stop_tx)
+		return -ENODEV;
 
 	targets = mk_cpu_set_alloc();
 	if (!targets)
@@ -1016,7 +1076,7 @@ int mk_fence_host(struct mk_instance *host)
 
 	pr_info("Fencing the host via NMI\n");
 
-	mk_arm_force_halt(host);
+	mk_stop_request(host);
 
 	ret = mk_fence_cpus(host, targets);
 	if (!ret)

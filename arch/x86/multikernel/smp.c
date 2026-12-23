@@ -111,28 +111,14 @@ static void __noreturn mk_force_stop(struct pt_regs *regs)
 }
 
 /*
- * Runs ahead of every local NMI source once the marker is armed. perf
+ * Runs ahead of every local NMI source once a stop is requested. perf
  * would otherwise claim the force-halt NMI on a CPU that panicked: panic
  * masks the PMI but leaves the watchdog counter running, and once that
  * counter overflows perf takes any NMI as its own.
  */
 static int mk_stop_nmi_local(unsigned int val, struct pt_regs *regs)
 {
-	if (!mk_force_halt_armed())
-		return NMI_DONE;
-
-	mk_force_stop(regs);
-	return NMI_HANDLED; /* unreachable */
-}
-
-/*
- * A spawn without a ring has no marker and takes any NMI no local
- * source claims as the demand to park, so it must sit behind perf: a
- * PMI from the hardlockup detector is not a demand.
- */
-static int mk_stop_nmi_unknown(unsigned int val, struct pt_regs *regs)
-{
-	if (!mk_has_pending_shutdown())
+	if (!mk_stop_requested())
 		return NMI_DONE;
 
 	mk_force_stop(regs);
@@ -149,7 +135,7 @@ static int mk_stop_nmi_unknown(unsigned int val, struct pt_regs *regs)
 void noinstr mk_nmi_offline_park(void)
 {
 	instrumentation_begin();
-	if (mk_park_ready() && mk_has_pending_shutdown()) {
+	if (mk_park_ready() && mk_stop_requested()) {
 		cpu_emergency_disable_virtualization();
 		mk_arch_enter_pool_state(NULL);
 	}
@@ -157,9 +143,9 @@ void noinstr mk_nmi_offline_park(void)
 }
 
 /*
- * Register the NMI handlers that forcibly park this kernel's CPUs when a
- * peer demands it. They only act on a pending demand, so they are
- * harmless on their chains and can be installed unconditionally at init
+ * Register the NMI handler that forcibly parks this kernel's CPUs when a
+ * peer demands it. It only acts on a pending demand, so it is
+ * harmless on its chain and can be installed unconditionally at init
  * on any multikernel-capable kernel; a force halt cannot arrive until a
  * spawn is running, long after this.
  */
@@ -169,9 +155,6 @@ static int __init mk_register_force_stop(void)
 
 	ret = register_nmi_handler(NMI_LOCAL, mk_stop_nmi_local,
 				   NMI_FLAG_FIRST, "mk_stop");
-	if (!ret)
-		ret = register_nmi_handler(NMI_UNKNOWN, mk_stop_nmi_unknown, 0,
-					   "mk_stop");
 	if (ret)
 		pr_err("Failed to register multikernel NMI stop handler: %d\n",
 		       ret);

@@ -138,61 +138,24 @@ static int __init mk_restore_instance_cpus(struct mk_dt_config *config)
 	return 0;
 }
 
-static int __init mk_self_alloc_force_halt(struct mk_instance *instance)
-{
-	/* There is no pool yet, and nothing outlives the kernel firmware booted */
-	instance->force_halt = alloc_pages_exact(PAGE_SIZE,
-					   GFP_KERNEL | __GFP_ZERO);
-	if (!instance->force_halt)
-		return -ENOMEM;
-
-	instance->force_halt_phys = virt_to_phys(instance->force_halt);
-	return 0;
-}
-
-static int __init mk_instance_map_force_halt(struct mk_instance *instance,
-					     const char *prop)
-{
-	u64 phys;
-
-	if (!of_chosen || of_property_read_u64(of_chosen, prop, &phys) || !phys)
-		return -ENOENT;
-
-	instance->force_halt = memremap(phys, PAGE_SIZE, MEMREMAP_WB);
-	if (!instance->force_halt) {
-		pr_err("Failed to map %s at %#llx\n", prop, phys);
-		return -ENOMEM;
-	}
-	instance->force_halt_phys = phys;
-	return 0;
-}
-
-static void __init mk_instance_unmap_force_halt(struct mk_instance *instance)
-{
-	if (!instance->force_halt)
-		return;
-
-	memunmap(instance->force_halt);
-	instance->force_halt = NULL;
-	instance->force_halt_phys = 0;
-}
-
-/* Without a channel this kernel runs, and hears from nobody */
+/* Without a channel this kernel runs, and nobody can stop it */
 static void __init mk_host_open_channel(struct mk_instance *host)
 {
 	struct mk_shared_data *shared;
-	u64 phys;
+	u64 area[2];	/* address, size */
 
 	if (!of_chosen ||
-	    of_property_read_u64(of_chosen, MK_DT_IPI_BUFFER, &phys) || !phys)
+	    of_property_read_u64_array(of_chosen, MK_DT_CHANNEL, area, 2))
 		return;
 
-	shared = memremap(phys, sizeof(*shared), MEMREMAP_WB);
+	shared = memremap(area[0], area[1], MEMREMAP_WB);
 	if (!shared) {
-		pr_err("Failed to map the channel at %#llx\n", phys);
+		pr_err("Failed to map the channel at %#llx\n", area[0]);
 		return;
 	}
-	mk_channel_to_parent(&host->chan, shared, phys);
+	mk_channel_to_parent(&host->chan, shared, area[0],
+			     area[1] >= sizeof(*shared));
+	mk_stop_accept(host);
 }
 
 static int __init mk_restore_host_instance(void)
@@ -204,15 +167,9 @@ static int __init mk_restore_host_instance(void)
 	if (!hi)
 		return -ENOMEM;
 
-	ret = mk_instance_map_force_halt(hi, MK_DT_HOST_FORCE_HALT);
-	if (ret && ret != -ENOENT)
-		goto err_free;
-
 	ret = mk_instance_publish(hi);
-	if (ret) {
-		mk_instance_unmap_force_halt(hi);
+	if (ret)
 		goto err_free;
-	}
 	mk_host_open_channel(hi);
 	mk_instance_set_state(hi, MK_STATE_ACTIVE);
 	mk_self->parent = hi;
@@ -238,9 +195,7 @@ static int __init mk_self_init_host(void)
 				cpu);
 	}
 
-	ret = mk_self_alloc_force_halt(instance);
-	if (!ret)
-		ret = mk_instance_publish(instance);
+	ret = mk_instance_publish(instance);
 	if (ret) {
 		mk_instance_free(instance);
 		return ret;
@@ -273,16 +228,9 @@ static struct mk_instance * __init mk_self_from_config(int id, const char *name,
 	if (ret)
 		goto err_free;
 
-	/* Its host gave it none if it was not asked for a channel either */
-	ret = mk_instance_map_force_halt(instance, MK_DT_FORCE_HALT);
-	if (ret && ret != -ENOENT)
-		goto err_free;
-
 	ret = mk_instance_publish(instance);
-	if (ret) {
-		mk_instance_unmap_force_halt(instance);
+	if (ret)
 		goto err_free;
-	}
 
 	return instance;
 
