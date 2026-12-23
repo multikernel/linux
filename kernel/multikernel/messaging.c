@@ -42,7 +42,7 @@ static void mk_request_complete(struct mk_instance *from, u32 msg_type, u64 seq,
  * in the interrupt. Replies are always handled there: a requester may be
  * polling for one with interrupts off.
  */
-static enum mk_ring mk_msg_ring(u32 msg_type, u32 flags)
+enum mk_ring mk_msg_ring(u32 msg_type, u32 flags)
 {
 	if (flags & MK_MSG_REPLY)
 		return MK_RING_IRQ;
@@ -56,14 +56,6 @@ static enum mk_ring mk_msg_ring(u32 msg_type, u32 flags)
 	default:
 		return MK_RING_IRQ;
 	}
-}
-
-static int mk_message_send(struct mk_instance *to, u32 msg_type, u32 subtype,
-			   u64 seq, u32 flags, const void *payload,
-			   u32 payload_len)
-{
-	return mk_ipi_send(to, mk_msg_ring(msg_type, flags), msg_type, subtype,
-			   seq, flags, payload, payload_len);
 }
 
 /**
@@ -191,8 +183,12 @@ EXPORT_SYMBOL_GPL(mk_unregister_msg_handler);
 int mk_send_message_to(struct mk_instance *instance, u32 msg_type, u32 subtype,
 		       const void *payload, u32 payload_len)
 {
-	return mk_message_send(instance, msg_type, subtype, 0, 0, payload,
-			       payload_len);
+	struct mk_msg_hdr hdr = {
+		.msg_type = msg_type,
+		.msg_subtype = subtype,
+	};
+
+	return mk_ipi_send(instance, &hdr, payload, payload_len);
 }
 EXPORT_SYMBOL_GPL(mk_send_message_to);
 
@@ -340,6 +336,10 @@ static int mk_request_wait(struct mk_instance *to, const struct mk_request *req,
 		.req = req,
 		.status = -ETIMEDOUT,
 	};
+	struct mk_msg_hdr hdr = {
+		.msg_type = req->msg_type,
+		.msg_subtype = req->subtype,
+	};
 	int ret;
 
 	init_completion(&w.done);
@@ -348,8 +348,8 @@ static int mk_request_wait(struct mk_instance *to, const struct mk_request *req,
 		list_add(&w.list, &mk_reply_waits);
 	}
 
-	ret = mk_message_send(to, req->msg_type, req->subtype, w.seq, 0,
-			      req->payload, req->payload_len);
+	hdr.seq = w.seq;
+	ret = mk_ipi_send(to, &hdr, req->payload, req->payload_len);
 	if (!ret && timeout_ms)
 		wait_for_completion_timeout(&w.done, msecs_to_jiffies(timeout_ms));
 	else if (!ret)
@@ -435,9 +435,15 @@ EXPORT_SYMBOL_GPL(mk_request_poll);
 int mk_reply(struct mk_instance *to, u32 msg_type, u32 subtype, u64 seq,
 	     void *payload, u32 payload_len)
 {
+	struct mk_msg_hdr hdr = {
+		.msg_type = msg_type,
+		.msg_subtype = subtype,
+		.flags = MK_MSG_REPLY,
+		.seq = seq,
+	};
+
 	if (!seq)
 		return 0;
-	return mk_message_send(to, msg_type, subtype, seq, MK_MSG_REPLY,
-			       payload, payload_len);
+	return mk_ipi_send(to, &hdr, payload, payload_len);
 }
 EXPORT_SYMBOL_GPL(mk_reply);

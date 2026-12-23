@@ -279,11 +279,7 @@ int mk_ipi_wait_room(struct mk_instance *instance, enum mk_ring ring_id)
 /**
  * mk_ipi_send - Write a message into a ring to an instance and ring its doorbell
  * @instance: Target instance, a reference held by the caller
- * @ring_id: The ring
- * @msg_type: Message type
- * @subtype: Message subtype
- * @seq: Sequence number, see struct mk_message
- * @flags: MK_MSG_*
+ * @hdr: Header of the message, whose data_size is not looked at
  * @payload: Payload, or NULL
  * @payload_len: Length of @payload
  *
@@ -292,10 +288,10 @@ int mk_ipi_wait_room(struct mk_instance *instance, enum mk_ring ring_id)
  * Return: 0 on success, -EHOSTDOWN if @instance is not running, -ENOSPC
  * if its ring is full, or another negative error code.
  */
-int mk_ipi_send(struct mk_instance *instance, enum mk_ring ring_id,
-		u32 msg_type, u32 subtype, u64 seq, u32 flags,
+int mk_ipi_send(struct mk_instance *instance, const struct mk_msg_hdr *hdr,
 		const void *payload, u32 payload_len)
 {
+	enum mk_ring ring_id = mk_msg_ring(hdr->msg_type, hdr->flags);
 	u32 data_size = offsetof(struct mk_message, payload) + payload_len;
 	struct mk_shared_dir *tx;
 	struct mk_ipi_ring *ring;
@@ -335,10 +331,10 @@ int mk_ipi_send(struct mk_instance *instance, enum mk_ring ring_id,
 	} while (atomic_cmpxchg(&ring->head, head, next_head) != head);
 
 	slot = &ring->entries[head];
-	slot->msg_type = msg_type;
-	slot->msg_subtype = subtype;
-	slot->flags = flags;
-	slot->seq = seq;
+	slot->msg_type = hdr->msg_type;
+	slot->msg_subtype = hdr->msg_subtype;
+	slot->flags = hdr->flags;
+	slot->seq = hdr->seq;
 	if (payload_len)
 		memcpy(slot->payload, payload, payload_len);
 
