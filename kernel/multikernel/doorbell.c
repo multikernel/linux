@@ -82,7 +82,7 @@ void mk_doorbell_ring(struct mk_instance *peer, unsigned int line)
 EXPORT_SYMBOL_GPL(mk_doorbell_ring);
 
 /* Hardirq, on a CPU another kernel sent the multikernel IPI */
-void mk_doorbell_handle(void)
+void generic_multikernel_interrupt(void)
 {
 	struct mk_doorbell_rx *rx;
 

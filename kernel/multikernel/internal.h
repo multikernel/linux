@@ -247,7 +247,9 @@ int mk_overlay_rmdir(struct kernfs_node *kn);
 void mk_arm_force_halt(struct mk_instance *instance);
 void mk_channel_to_parent(struct mk_channel *chan,
 			  struct mk_shared_data *shared, phys_addr_t phys);
+int mk_instance_alloc_ring(struct mk_instance *instance);
 void mk_instance_clear_ring(struct mk_instance *instance);
+void mk_instance_free_ring(struct mk_instance *instance);
 int mk_ipi_rx_add(struct mk_instance *instance);
 int mk_ipi_request_irq(struct mk_instance *peer);
 void mk_ipi_rx_del(struct mk_instance *instance);
@@ -264,8 +266,6 @@ int mk_ipi_send(struct mk_instance *instance, const struct mk_msg_hdr *hdr,
 enum mk_ring mk_msg_ring(u32 msg_type, u32 flags);
 void mk_message_receive(struct mk_message *msg, u32 size,
 			enum mk_ring ring_id, struct mk_instance *from);
-int mk_instance_alloc_ring(struct mk_instance *instance);
-void mk_instance_free_ring(struct mk_instance *instance);
 
 /* fault.c */
 #ifdef CONFIG_OF
@@ -603,7 +603,6 @@ static inline void mk_iommu_unmap(struct pci_dev *pdev, phys_addr_t start,
 #endif
 
 /* doorbell.c */
-void mk_doorbell_handle(void);
 int mk_doorbell_block_alloc(struct mk_instance *child);
 void mk_doorbell_reset(struct mk_instance *child);
 void mk_doorbell_destroy(struct mk_instance *peer);
