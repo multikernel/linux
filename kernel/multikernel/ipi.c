@@ -291,8 +291,9 @@ static struct mk_message *mk_ring_peek(struct mk_ipi_ring *ring, u32 *size)
 static void mk_ring_consume(struct mk_ipi_ring *ring, struct mk_message *slot)
 {
 	/* So that the slot reads as unpublished again */
-	slot->data_size = 0;
-	atomic_set(&ring->tail, mk_ring_idx(slot - ring->entries + 1));
+	WRITE_ONCE(slot->data_size, 0);
+	/* The sender may reuse the slot once it sees this */
+	atomic_set_release(&ring->tail, mk_ring_idx(slot - ring->entries + 1));
 	/* A sender that missed the new tail has its head seen after this */
 	smp_mb();
 }
