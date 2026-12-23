@@ -276,6 +276,21 @@ int mk_ipi_wait_room(struct mk_instance *instance, enum mk_ring ring_id)
 	return mk_ipi_check_peer(instance);
 }
 
+/* Lockless, as a console can send from any context. NULL if the ring is full. */
+static struct mk_message *mk_ring_claim(struct mk_ipi_ring *ring)
+{
+	unsigned int head, next;
+
+	do {
+		head = mk_ring_idx(atomic_read(&ring->head));
+		next = mk_ring_idx(head + 1);
+		if (next == mk_ring_idx(atomic_read(&ring->tail)))
+			return NULL;
+	} while (atomic_cmpxchg(&ring->head, head, next) != head);
+
+	return &ring->entries[head];
+}
+
 /**
  * mk_ipi_send - Write a message into a ring to an instance and ring its doorbell
  * @instance: Target instance, a reference held by the caller
@@ -293,10 +308,7 @@ int mk_ipi_send(struct mk_instance *instance, const struct mk_msg_hdr *hdr,
 {
 	enum mk_ring ring_id = mk_msg_ring(hdr->msg_type, hdr->flags);
 	u32 data_size = offsetof(struct mk_message, payload) + payload_len;
-	struct mk_shared_dir *tx;
-	struct mk_ipi_ring *ring;
 	struct mk_message *slot;
-	unsigned int head, next_head, tail;
 	int ret;
 
 	ret = mk_ipi_check_peer(instance);
@@ -305,32 +317,19 @@ int mk_ipi_send(struct mk_instance *instance, const struct mk_msg_hdr *hdr,
 	if (payload_len > MK_MSG_MAX_PAYLOAD)
 		return -EMSGSIZE;
 
-	tx = READ_ONCE(instance->chan.tx);
-	ring = &tx->rings[ring_id];
-
-	do {
-		head = mk_ring_idx(atomic_read(&ring->head));
-		next_head = mk_ring_idx(head + 1);
-		tail = mk_ring_idx(atomic_read(&ring->tail));
-
-		if (next_head == tail) {
-			/*
-			 * Console output reaches this path, so a plain printk
-			 * here re-enters the console write that called us and
-			 * deadlocks on its lock with interrupts already off.
-			 * Rate limited, as that output comes straight back here
-			 * while the ring stays full.
-			 */
-			if (!__ratelimit(&mk_ipi_full_rs))
-				return -ENOSPC;
+	slot = mk_ring_claim(&instance->chan.tx->rings[ring_id]);
+	if (!slot) {
+		/*
+		 * Deferred, as the console write that called us holds its lock.
+		 * Rate limited, as this comes back here while the ring is full.
+		 */
+		if (__ratelimit(&mk_ipi_full_rs))
 			printk_deferred(KERN_WARNING
-					"multikernel: IPI ring %d full for instance %d (head=%u, tail=%u)\n",
-					ring_id, instance->id, head, tail);
-			return -ENOSPC;
-		}
-	} while (atomic_cmpxchg(&ring->head, head, next_head) != head);
+					"multikernel: IPI ring %d full for instance %d\n",
+					ring_id, instance->id);
+		return -ENOSPC;
+	}
 
-	slot = &ring->entries[head];
 	slot->msg_type = hdr->msg_type;
 	slot->msg_subtype = hdr->msg_subtype;
 	slot->flags = hdr->flags;
