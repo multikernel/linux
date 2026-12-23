@@ -205,7 +205,7 @@ only the boot handoff knows::
 
     chosen {
         multikernel,pool-cpus = <...>;              /* CPUs it may receive later, u64 each */
-        multikernel,ipi-buffer = <0x0 0x7800000>;   /* its message ring, if it asked for one */
+        multikernel,channel = <0x0 0x7800000  0x0 0x1000>; /* shared with the host: address, size */
         multikernel,ipi-pages = <65>;
         multikernel,host-ipi-buffer = <...>;        /* the host's ring */
         multikernel,host-ipi-pages = <...>;
@@ -244,16 +244,18 @@ takes them into its own firmware map when it has fenced the host and not
 before, so that memory it then maps without owning it, such as a file
 system kept through the takeover, counts as RAM and not as a device's.
 
-The message ring is optional. An instance gets one only if the ``chosen``
-node of its ``instance-create`` carries an empty ``multikernel,ipi-buffer``
-property, which the host replaces with the address of the ring it
-allocated. Without it the host allocates no ring and the boot tree has
-neither property: no kernel can send the instance a message and it can
-send none, so it cannot be resized or asked to shut down, PCI functions
-lent to it do not work, and it does not tell the host when it halts. It
-is a static partition, and the only thing the host can still do to it is force it
-down. A kernel without a ring takes an NMI that none of its own sources
-claims as that demand.
+``multikernel,channel`` is the memory the host and the instance share, and
+is there for every instance. It starts with the flag that tells the
+instance to stop, which a force halt raises before it interrupts the CPUs.
+
+The message ring is optional, and follows in the same memory when the size
+has room for it. An instance gets one only if the ``chosen`` node of its
+``instance-create`` carries an empty ``multikernel,ipi-buffer`` property,
+or if it has a virtio device. Without a ring no kernel can send the
+instance a message and it can send none, so it cannot be resized or asked
+to shut down, PCI functions lent to it do not work, and it does not tell
+the host when it halts. It is a static partition, and the only thing the
+host can still do to it is force it down.
 
 On x86 the ``SETUP_MULTIKERNEL`` setup_data entry points at the page and
 names it as the boot DTB; the pointer rather than a copy is what lets the

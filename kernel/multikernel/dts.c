@@ -1044,8 +1044,8 @@ static int mk_dt_store_framebuffer(const void *src, int node,
  * The boot handoff user space asked for: a chosen node holding an empty
  * multikernel,ipi-buffer property, a multikernel,host-tree subtree and a
  * simple-framebuffer framebuffer node, each optional, which the spawn
- * boots with under its own /chosen. The property asks for a message ring,
- * allocated here; the boot tree says where it is.
+ * boots with under its own /chosen. The property asks for messages in the
+ * channel, which is allocated once all of the request has been parsed.
  */
 int mk_dt_parse_chosen(const void *fdt, int chosen_node,
 		       struct mk_instance *instance)
@@ -1063,9 +1063,6 @@ int mk_dt_parse_chosen(const void *fdt, int chosen_node,
 			       MK_DT_IPI_BUFFER);
 			return -EINVAL;
 		}
-		ret = mk_instance_alloc_ring(instance);
-		if (ret)
-			return ret;
 	}
 	fdt_for_each_subnode(node, fdt, chosen_node) {
 		const char *name = fdt_get_name(fdt, node, NULL);
@@ -1124,7 +1121,7 @@ static int mk_dt_emit_requested_chosen(void *fdt, void *data)
 	struct mk_instance *instance = data;
 	int ret = 0;
 
-	if (instance->chan.phys)
+	if (instance->chan.tx)
 		ret = fdt_property(fdt, MK_DT_IPI_BUFFER, NULL, 0);
 	if (!ret && instance->host_tree)
 		ret = mk_dt_emit_host_tree(fdt, instance);

@@ -130,15 +130,15 @@ void mk_arch_promote(void)
 }
 
 /*
- * The receiving end. A force halt is announced in the kernel's marker
- * before the SGIs go out, and only a kernel this one has a relationship
- * with can write there; a stop from anyone else is ignored, the way x86
+ * The receiving end. A force halt is requested in the channel before the
+ * SGIs go out, and only the one kernel that may stop this one is listened
+ * to; a stop from anyone else is ignored, the way x86
  * drops a stop NMI it did not ask for. Obeying means leaving for good:
  * the CPU is turned off, in a host that is being fenced as well.
  */
 void mk_foreign_cpu_stop(void)
 {
-	if (!mk_has_pending_shutdown()) {
+	if (!mk_stop_requested()) {
 		pr_warn_ratelimited("CPU%u: ignoring a stop IPI from another kernel\n",
 				    smp_processor_id());
 		return;

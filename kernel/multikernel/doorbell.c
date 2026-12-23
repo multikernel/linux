@@ -323,11 +323,7 @@ int mk_doorbell_block_alloc(struct mk_instance *child)
 	struct mk_doorbell_rx *rx;
 	unsigned long flags;
 	unsigned int block;
-	int ret;
 
-	ret = mk_instance_alloc_ring(child);
-	if (ret)
-		return ret;
 	guard(mutex)(&mk_doorbell_mutex);
 	rx = mk_doorbell_rx_get(child);
 	if (!rx)

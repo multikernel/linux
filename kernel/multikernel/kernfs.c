@@ -238,6 +238,7 @@ int mk_create_instance_from_dtb(const char *name, int id, const void *fdt,
 {
 	struct mk_instance *instance;
 	struct mk_dt_config config;
+	bool messages;
 	int ret;
 
 	if (id == 0) {
@@ -260,6 +261,13 @@ int mk_create_instance_from_dtb(const char *name, int id, const void *fdt,
 		if (ret)
 			goto err_free;
 	}
+
+	/* The lines of a virtio device are in the same part of the channel */
+	messages = config.virtio_device_count ||
+		   fdt_getprop(fdt, chosen_node, MK_DT_IPI_BUFFER, NULL);
+	ret = mk_instance_alloc_channel(instance, messages);
+	if (ret)
+		goto err_free;
 
 	/* Before its resources are reserved, which name it by its ID */
 	ret = mk_instance_alloc_id(instance, id);

@@ -11,9 +11,8 @@
 #define MK_DT_RESOURCE_MEMORY	"memory-bytes"
 #define MK_DT_RESOURCE_CPUS	"cpus"
 #define MK_DT_RESOURCE_NUMA	"numa-nodes"
+#define MK_DT_CHANNEL		"multikernel,channel"
 #define MK_DT_IPI_BUFFER	"multikernel,ipi-buffer"
-#define MK_DT_FORCE_HALT	"multikernel,force-halt"
-#define MK_DT_HOST_FORCE_HALT	"multikernel,host-force-halt"
 /* What the host allows a run, in the /chosen it boots with: MK_BOOT_* */
 #define MK_DT_FLAGS		"multikernel,flags"
 #define MK_BOOT_MAY_FENCE	BIT(0)	/* KEXEC_MK_START_MAY_FENCE */
@@ -244,12 +243,13 @@ int mk_overlay_init(void);
 int mk_overlay_rmdir(struct kernfs_node *kn);
 
 /* ipi.c */
-void mk_arm_force_halt(struct mk_instance *instance);
 void mk_channel_to_parent(struct mk_channel *chan,
-			  struct mk_shared_data *shared, phys_addr_t phys);
-int mk_instance_alloc_ring(struct mk_instance *instance);
-void mk_instance_clear_ring(struct mk_instance *instance);
-void mk_instance_free_ring(struct mk_instance *instance);
+			  struct mk_shared_data *shared, phys_addr_t phys,
+			  bool messages);
+size_t mk_channel_size(bool messages);
+int mk_instance_alloc_channel(struct mk_instance *instance, bool messages);
+void mk_instance_clear_channel(struct mk_instance *instance);
+void mk_instance_free_channel(struct mk_instance *instance);
 int mk_ipi_rx_add(struct mk_instance *instance);
 int mk_ipi_request_irq(struct mk_instance *peer);
 void mk_ipi_rx_del(struct mk_instance *instance);
@@ -278,6 +278,7 @@ static inline void mk_fault_publish(void) { }
 int mk_instance_take_cpus(struct mk_instance *instance,
 			  const struct mk_cpu_set *cpus);
 int mk_instance_take_cpu(struct mk_instance *instance, mk_phys_cpu_t cpu_id);
+int mk_stop_accept(struct mk_instance *from);
 
 /* hotplug.c: these wait for a running instance to do its part */
 int mk_hotplug_init(void);

@@ -122,10 +122,9 @@ void mk_handle_doorbell(void)
 {
 	/*
 	 * First, as a hart that is told to stop has no business in the
-	 * handler of a line. The marker is in memory only a
-	 * kernel this one has a channel with can write.
+	 * handler of a line.
 	 */
-	if (mk_force_halt_armed()) {
+	if (mk_stop_requested()) {
 		pr_emerg("CPU%u: forcibly stopped by another kernel\n",
 			 smp_processor_id());
 		set_cpu_online(smp_processor_id(), false);
@@ -191,9 +190,8 @@ void __noreturn mk_arch_enter_pool_state(void *info)
 
 /*
  * SBI cannot stop another hart, so a kernel that no longer answers is
- * made to stop its harts itself: the force-halt marker is armed before
- * this is called, and each hart is made to look at it. A spawn without a
- * ring has no marker, and takes the SSE event itself as the demand. An
+ * made to stop its harts itself: the stop is requested in its channel
+ * before this is called, and each hart is made to look at it. An
  * SSE event reaches the hart whatever it has masked. The doorbell reaches
  * a hart that takes interrupts, which is all there is without SSE in
  * firmware, and what reaches a kernel too young to have registered the

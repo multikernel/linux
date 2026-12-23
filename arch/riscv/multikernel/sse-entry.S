@@ -11,15 +11,12 @@
  * SBI call that takes its arguments in those two. So they are all this
  * uses: no stack, no tp, no gp.
  *
- * The force-halt marker is looked up through mk_self every time, as a
- * kernel has none before its record is set up. Only a force halt
- * injects this event, so a kernel without a marker takes any event as
- * the demand if a host started it. Before mk_self is set up there is no
- * kernel this one started, so the event can only come from its host. A
- * spawn maps its marker in the vmalloc range, where a hart
- * may still hold a cached invalid translation of a mapping it never
- * touched. The trap that repairs that cannot be taken here, hence the
- * sfence.vma.
+ * This is mk_stop_requested(), except that before mk_self is set up the
+ * event is the demand: this kernel has started no other yet, so it can
+ * only come from its host. A spawn maps the channel in the vmalloc range,
+ * where a hart may still hold a cached invalid translation of a mapping it
+ * never touched. The trap that repairs that cannot be taken here, hence
+ * the sfence.vma.
  */
 
 #include <linux/linkage.h>
@@ -36,10 +33,12 @@ SYM_CODE_START(mk_sse_stop)
 	la	a6, mk_self
 	REG_L	a6, 0(a6)
 	beqz	a6, .Lstop
-	REG_L	a7, MK_INSTANCE_FORCE_HALT(a6)
-	beqz	a7, .Lno_ring
-	sfence.vma a7, zero
-	lw	a7, 0(a7)
+	la	a6, mk_stop_in
+	REG_L	a6, 0(a6)
+	beqz	a6, .Lignore
+	addi	a6, a6, MK_STOP_REQUESTED
+	sfence.vma a6, zero
+	lw	a7, 0(a6)
 	beqz	a7, .Lignore
 
 .Lstop:
@@ -48,11 +47,7 @@ SYM_CODE_START(mk_sse_stop)
 	ecall
 	j	.Lstuck
 
-.Lno_ring:
-	REG_L	a7, MK_INSTANCE_PARENT(a6)
-	bnez	a7, .Lstop
-
-	/* Only a kernel with a channel to this one can have set the marker */
+	/* Not from the one kernel that may stop this one */
 .Lignore:
 	li	a7, SBI_EXT_SSE
 	li	a6, SBI_SSE_EVENT_COMPLETE

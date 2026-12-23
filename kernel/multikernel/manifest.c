@@ -179,11 +179,9 @@ out:
 
 /*
  * The memory the takeover machinery itself lives in, which a backup
- * must never treat as free after fencing the host: every channel, what
- * stops each kernel, each image's boot tree page, and the pool park set.
- * Fenced CPUs run the park loop and wait in their cells, and
- * mk_has_pending_shutdown() reads this kernel's marker for as long as the
- * backup runs. Published as (base, size) pairs.
+ * must never treat as free after fencing the host: every channel, each
+ * image's boot tree page, and the pool park set. Fenced CPUs run the park
+ * loop and wait in their cells. Published as (base, size) pairs.
  */
 #define MK_RESERVED_PAIRS 120
 
@@ -308,12 +306,9 @@ static int mk_reserved_add_instances(struct mk_reserved_ranges *r)
 
 	guard(mutex)(&mk_instance_mutex);
 	idr_for_each_entry(&mk_instance_idr, instance, id) {
-		if (instance->force_halt)
-			ret = mk_reserved_add(r, instance->force_halt_phys,
-					      PAGE_SIZE);
-		if (!ret && instance->chan.phys)
+		if (instance->chan.phys)
 			ret = mk_reserved_add(r, instance->chan.phys,
-					      PAGE_ALIGN(sizeof(struct mk_shared_data)));
+					      mk_channel_size(instance->chan.tx));
 		if (!ret && instance->virtio_table)
 			ret = mk_reserved_add(r, virt_to_phys(instance->virtio_table),
 					      PAGE_ALIGN(MK_VIRTIO_TABLE_SIZE));
@@ -384,21 +379,17 @@ out:
 static int mk_manifest_chosen(void *fdt, void *data)
 {
 	struct mk_instance *instance = data;
+	fdt64_t channel[] = {
+		cpu_to_fdt64(instance->chan.phys),
+		cpu_to_fdt64(mk_channel_size(instance->chan.tx)),
+	};
 	int ret;
 
 	ret = mk_manifest_add_reserved(fdt);
 	if (ret)
 		return ret;
 
-	/* What stops this kernel, for a spawn that may fence it */
-	if (mk_self->force_halt)
-		ret = fdt_property_u64(fdt, MK_DT_HOST_FORCE_HALT,
-				       mk_self->force_halt_phys);
-	if (!ret && instance->force_halt)
-		ret = fdt_property_u64(fdt, MK_DT_FORCE_HALT,
-				       instance->force_halt_phys);
-	if (!ret && instance->chan.phys)
-		ret = fdt_property_u64(fdt, MK_DT_IPI_BUFFER, instance->chan.phys);
+	ret = fdt_property(fdt, MK_DT_CHANNEL, channel, sizeof(channel));
 	if (ret)
 		return ret;
 

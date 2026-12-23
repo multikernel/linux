@@ -34,6 +34,10 @@ void __weak mk_arch_promote(void)
 {
 }
 
+void __weak mk_arch_stop_in_changed(void)
+{
+}
+
 int __weak mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 {
 	return 0;

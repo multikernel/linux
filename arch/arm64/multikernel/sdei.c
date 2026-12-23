@@ -11,9 +11,10 @@
  *
  * TF-A acknowledges event 0 on a CPU that has SDEI masked and never ends
  * it, which leaves that CPU unable to take any non-secure interrupt. A CPU
- * therefore publishes next to its force-halt marker whether it can take
- * the event, and clears that before anything masks SDEI: going off, and
- * around a power-down idle state.
+ * therefore publishes, in the channel its kernel is stopped through,
+ * whether it can take the event, and clears that before anything masks
+ * SDEI: going off, and around a power-down idle state. The stop signals
+ * the event only to CPUs that say so.
  */
 
 #define pr_fmt(fmt) "mk_sdei: " fmt
@@ -34,7 +35,10 @@
 /* The software-signalled event, the only one SDEI_EVENT_SIGNAL raises */
 #define MK_SDEI_STOP_EVENT	0
 
-static DEFINE_PER_CPU(u8 *, mk_fw_stop);
+/* This CPU's byte in mk_stop_dir.fw_ready, or -1 while it has none */
+static DEFINE_PER_CPU(int, mk_fw_rank) = -1;
+static DEFINE_PER_CPU(bool, mk_fw_reachable);
+static bool mk_sdei_up;
 
 /*
  * A CPU's index among those bytes: its rank in the sorted list of every
@@ -107,12 +111,33 @@ int mk_dtb_add_sdei(void *fdt)
 	return ret;
 }
 
+static u8 *mk_fw_ready(struct mk_stop_dir *dir, int rank)
+{
+	return dir && rank >= 0 && rank < MK_CPU_RANK_MAX ? &dir->fw_ready[rank] : NULL;
+}
+
+/* With interrupts off, which mk_arch_stop_in_changed() waits for */
+static void mk_sdei_publish(void *unused)
+{
+	u8 *ready = mk_fw_ready(READ_ONCE(mk_stop_in), __this_cpu_read(mk_fw_rank));
+
+	if (ready)
+		WRITE_ONCE(*ready, __this_cpu_read(mk_fw_reachable));
+}
+
 static void mk_sdei_set_reachable(bool reachable)
 {
-	u8 *fw_stop = this_cpu_read(mk_fw_stop);
+	guard(irqsave)();
+	__this_cpu_write(mk_fw_reachable, reachable);
+	mk_sdei_publish(NULL);
+}
 
-	if (fw_stop)
-		WRITE_ONCE(*fw_stop, reachable);
+/* Once this returns, no CPU writes to where the last kernel looked */
+void mk_arch_stop_in_changed(void)
+{
+	/* Until then no CPU has anything to publish */
+	if (mk_sdei_up)
+		on_each_cpu(mk_sdei_publish, NULL, 1);
 }
 
 void mk_sdei_unreachable(void)
@@ -120,22 +145,12 @@ void mk_sdei_unreachable(void)
 	mk_sdei_set_reachable(false);
 }
 
-static u8 *mk_fw_stop_of(struct mk_instance *instance, u64 mpidr)
-{
-	int rank = mk_cpu_rank(mpidr);
-
-	BUILD_BUG_ON(MK_FW_STOP_OFFSET + MK_CPU_RANK_MAX > PAGE_SIZE);
-	if (!instance || !instance->force_halt || rank >= MK_CPU_RANK_MAX)
-		return NULL;
-	return (u8 *)instance->force_halt + MK_FW_STOP_OFFSET + rank;
-}
-
 int mk_sdei_stop_cpu(struct mk_instance *instance, u64 mpidr)
 {
-	u8 *fw_stop = mk_fw_stop_of(instance, mpidr);
+	u8 *ready = mk_fw_ready(instance->chan.stop_tx, mk_cpu_rank(mpidr));
 	int ret;
 
-	if (!fw_stop || !READ_ONCE(*fw_stop))
+	if (!ready || !READ_ONCE(*ready))
 		return -ENODEV;
 
 	ret = sdei_event_signal(MK_SDEI_STOP_EVENT, mpidr);
@@ -146,7 +161,7 @@ int mk_sdei_stop_cpu(struct mk_instance *instance, u64 mpidr)
 
 static int mk_sdei_stop(u32 event, struct pt_regs *regs, void *arg)
 {
-	if (!mk_has_pending_shutdown()) {
+	if (!mk_stop_requested()) {
 		pr_warn_ratelimited("CPU%u: ignoring an SDEI stop from another kernel\n",
 				    smp_processor_id());
 		return 0;
@@ -171,7 +186,7 @@ static int mk_sdei_stop(u32 event, struct pt_regs *regs, void *arg)
  */
 static int mk_sdei_cpu_up(unsigned int cpu)
 {
-	this_cpu_write(mk_fw_stop, mk_fw_stop_of(mk_self, arch_cpu_physical_id(cpu)));
+	this_cpu_write(mk_fw_rank, mk_cpu_rank(arch_cpu_physical_id(cpu)));
 	mk_sdei_set_reachable(true);
 	return 0;
 }
@@ -224,6 +239,7 @@ static int __init mk_sdei_init(void)
 	if (ret)
 		goto unregister;
 
+	mk_sdei_up = true;
 	cpu_pm_register_notifier(&mk_sdei_pm_enter_nb);
 	cpu_pm_register_notifier(&mk_sdei_pm_exit_nb);
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "arm64/multikernel/sdei:online",
