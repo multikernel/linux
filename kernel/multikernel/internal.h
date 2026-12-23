@@ -257,11 +257,11 @@ void mk_ipi_poll(struct mk_instance *peer);
 bool mk_ipi_in_drain(void);
 int mk_ipi_wait_room(struct mk_instance *instance, enum mk_ring ring_id);
 int mk_ipi_check_peer(struct mk_instance *instance);
-int mk_ipi_send(struct mk_instance *instance, enum mk_ring ring_id,
-		u32 msg_type, u32 subtype, u64 seq, u32 flags,
+int mk_ipi_send(struct mk_instance *instance, const struct mk_msg_hdr *hdr,
 		const void *payload, u32 payload_len);
 
 /* messaging.c */
+enum mk_ring mk_msg_ring(u32 msg_type, u32 flags);
 void mk_message_receive(struct mk_message *msg, u32 size,
 			enum mk_ring ring_id, struct mk_instance *from);
 int mk_instance_alloc_ring(struct mk_instance *instance);

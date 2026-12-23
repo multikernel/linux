@@ -100,11 +100,13 @@ static inline mk_phys_cpu_t mk_cpu_set_first(const struct mk_cpu_set *set)
 
 /* A slot of the ring, which the sender fills in place */
 struct mk_message {
-	u32 data_size;		/* Header and payload; nonzero publishes the slot */
-	u32 msg_type;
-	u32 msg_subtype;
-	u32 flags;		/* MK_MSG_* */
-	u64 seq;		/* Of a request, echoed by its reply; 0 if none is awaited */
+	struct_group_tagged(mk_msg_hdr, hdr,
+		u32 data_size;	/* Header and payload; nonzero publishes the slot */
+		u32 msg_type;
+		u32 msg_subtype;
+		u32 flags;	/* MK_MSG_* */
+		u64 seq;	/* Of a request, echoed by its reply; 0 if none is awaited */
+	);
 	u8 payload[MK_MSG_MAX_PAYLOAD];
 };
 
