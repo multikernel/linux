@@ -72,6 +72,8 @@ static LIST_HEAD(mk_overlay_tx_list);            /* List of all transactions */
  * Serializes every user-driven reconfiguration of this kernel's resources:
  * the transaction list, overlay application and rollback, and the baseline
  * write in kernfs.c. Two writers would otherwise run pool moves at once.
+ * An instance starts under it too, so that no move sees it half started.
+ * Taken before an instance's image_lock.
  */
 DEFINE_MUTEX(mk_overlay_mutex);
 static atomic_t mk_overlay_next_id = ATOMIC_INIT(1); /* Next transaction ID */

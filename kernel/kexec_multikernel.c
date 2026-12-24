@@ -30,6 +30,7 @@
 #include <asm/setup.h>
 
 #include "kexec_internal.h"
+#include "multikernel/internal.h"
 
 /*
  * Only the destination is picked here. The caller's buffer stays the source
@@ -186,6 +187,11 @@ static int kimage_start_multikernel(struct mk_instance *instance,
 	char *last_cmdline;
 	int ret;
 
+	/*
+	 * The boot tree and the leases describe what the instance holds, and a
+	 * move into or out of it asks its kernel only once it is active.
+	 */
+	guard(mutex)(&mk_overlay_mutex);
 	guard(mutex)(&instance->image_lock);
 
 	if (!mk_instance_alive(instance))
