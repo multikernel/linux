@@ -180,25 +180,21 @@ int mk_build_boot_dtb(struct kimage *image, struct mk_instance *instance,
 	return ret;
 }
 
-static phys_addr_t mk_ram_start __initdata = PHYS_ADDR_MAX;
-
-/* Hot-added RAM must fall inside the linear map, which starts at boot */
-void __init mk_register_ram(phys_addr_t start, u64 size)
+/**
+ * mk_linear_map_start() - Where the linear map of this kernel starts
+ * @dram_start: Start of the RAM it boots with
+ * @dram_end: End of the RAM it boots with
+ * @size: What the linear map can cover
+ *
+ * Hot-added RAM must fall inside the linear map, and a spawn may be given
+ * any RAM of the machine later, below what it boots with too. So its
+ * linear map starts at 0, unless that puts boot RAM out of reach.
+ */
+phys_addr_t __init mk_linear_map_start(phys_addr_t dram_start,
+				       phys_addr_t dram_end, u64 size)
 {
-	if (size)
-		mk_ram_start = min(mk_ram_start, start);
-}
-
-phys_addr_t __init mk_linear_map_start(phys_addr_t dram_start)
-{
-	return min(dram_start, mk_ram_start);
-}
-
-void __init mk_spawn_accept_boot_tree(phys_addr_t dt_phys)
-{
-	if (!initial_boot_params ||
+	if (!initial_boot_params || dram_end > size ||
 	    !of_flat_dt_is_compatible(of_get_flat_dt_root(), MK_FDT_COMPATIBLE))
-		return;
-
-	mk_manifest_populate(dt_phys, fdt_totalsize(initial_boot_params));
+		return dram_start;
+	return 0;
 }
