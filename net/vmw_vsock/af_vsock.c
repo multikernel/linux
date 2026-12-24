@@ -575,40 +575,25 @@ int vsock_assign_transport(struct vsock_sock *vsk, struct vsock_sock *psk)
 
 	mutex_lock(&vsock_register_mutex);
 
-	if (vsk->transport_type == VSOCK_TRANSPORT_MULTIKERNEL) {
-		switch (sk->sk_type) {
-		case SOCK_STREAM:
-		case SOCK_SEQPACKET:
+	switch (sk->sk_type) {
+	case SOCK_DGRAM:
+		new_transport = transport_dgram;
+		break;
+	case SOCK_STREAM:
+	case SOCK_SEQPACKET:
+		if (vsk->transport_type == VSOCK_TRANSPORT_MULTIKERNEL)
 			new_transport = transport_multikernel;
-			break;
-		case SOCK_DGRAM:
-			/* Multikernel transport doesn't support dgram yet */
-			ret = -ESOCKTNOSUPPORT;
-			goto err;
-		default:
-			ret = -ESOCKTNOSUPPORT;
-			goto err;
-		}
-	} else {
-		/* Default VM transport selection */
-		switch (sk->sk_type) {
-		case SOCK_DGRAM:
-			new_transport = transport_dgram;
-			break;
-		case SOCK_STREAM:
-		case SOCK_SEQPACKET:
-			if (vsock_use_local_transport(remote_cid))
-				new_transport = transport_local;
-			else if (remote_cid <= VMADDR_CID_HOST || !transport_h2g ||
-				 (remote_flags & VMADDR_FLAG_TO_HOST))
-				new_transport = transport_g2h;
-			else
-				new_transport = transport_h2g;
-			break;
-		default:
-			ret = -ESOCKTNOSUPPORT;
-			goto err;
-		}
+		else if (vsock_use_local_transport(remote_cid))
+			new_transport = transport_local;
+		else if (remote_cid <= VMADDR_CID_HOST || !transport_h2g ||
+			 (remote_flags & VMADDR_FLAG_TO_HOST))
+			new_transport = transport_g2h;
+		else
+			new_transport = transport_h2g;
+		break;
+	default:
+		ret = -ESOCKTNOSUPPORT;
+		goto err;
 	}
 
 	if (vsk->transport && vsk->transport == new_transport) {
@@ -925,9 +910,6 @@ static struct sock *__vsock_create(struct net *net,
 	vsk = vsock_sk(sk);
 	vsock_addr_init(&vsk->local_addr, VMADDR_CID_ANY, VMADDR_PORT_ANY);
 	vsock_addr_init(&vsk->remote_addr, VMADDR_CID_ANY, VMADDR_PORT_ANY);
-
-	/* Default to VM transport */
-	vsk->transport_type = VSOCK_TRANSPORT_VM;
 
 	sk->sk_destruct = vsock_sk_destruct;
 	sk->sk_backlog_rcv = vsock_queue_rcv_skb;
