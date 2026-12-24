@@ -1134,6 +1134,36 @@ void vector_schedule_cleanup(struct irq_cfg *cfg)
 		__vector_schedule_cleanup(apicd);
 }
 
+/**
+ * vector_cancel_move - Undo a move the source of an interrupt did not follow
+ * @irqd: The interrupt's data in the vector domain
+ *
+ * For a chip above the vector domain that could not point the interrupt at
+ * the vector just assigned. It still arrives at the old one, and left as a
+ * pending move it could not be moved again. If the old CPU is offline there
+ * is nothing to go back to.
+ */
+void vector_cancel_move(struct irq_data *irqd)
+{
+	struct apic_chip_data *apicd = apic_chip_data(irqd);
+	unsigned int vector, cpu;
+
+	guard(raw_spinlock)(&vector_lock);
+	if (!apicd->move_in_progress)
+		return;
+
+	vector = apicd->vector;
+	cpu = apicd->cpu;
+	apicd->vector = apicd->prev_vector;
+	apicd->cpu = apicd->prev_cpu;
+	apicd->prev_vector = 0;
+	apicd->move_in_progress = false;
+	apic_update_irq_cfg(irqd, apicd->vector, apicd->cpu);
+
+	per_cpu(vector_irq, cpu)[vector] = VECTOR_UNUSED;
+	apic_free_vector(cpu, vector, irqd_affinity_is_managed(irqd));
+}
+
 void irq_complete_move(struct irq_cfg *cfg)
 {
 	struct apic_chip_data *apicd;
