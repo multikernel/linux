@@ -94,9 +94,11 @@ extern struct irq_cfg *irq_cfg(unsigned int irq);
 extern struct irq_cfg *irqd_cfg(struct irq_data *irq_data);
 #ifdef CONFIG_SMP
 extern void vector_schedule_cleanup(struct irq_cfg *);
+void vector_cancel_move(struct irq_data *irqd);
 extern void irq_complete_move(struct irq_cfg *cfg);
 #else
 static inline void vector_schedule_cleanup(struct irq_cfg *c) { }
+static inline void vector_cancel_move(struct irq_data *irqd) { }
 static inline void irq_complete_move(struct irq_cfg *c) { }
 #endif
 extern void apic_ack_edge(struct irq_data *data);

@@ -53,8 +53,10 @@ static int mk_irq_set_affinity(struct irq_data *d, const struct cpumask *mask, b
 		return ret;
 
 	ret = mk_irq_route(d, &msg);
-	if (ret)
-		pr_warn_ratelimited("IRQ %u stays where it was: %d\n", d->irq, ret);
+	if (ret) {
+		vector_cancel_move(parent);
+		return ret;
+	}
 	vector_schedule_cleanup(irqd_cfg(d));
 	return IRQ_SET_MASK_OK_DONE;
 }
