@@ -735,9 +735,9 @@ static inline bool mk_range_preserved(phys_addr_t base, u64 size)
  *  - struct mk_instance_arch: the arch's per-instance spawn state,
  *    opaque to the core.
  *
- * An architecture whose firmware holds parked CPUs and whose kernels boot
- * from a device tree also sets MULTIKERNEL_FW_PARK, and gets the common
- * part of both, at the end of this file.
+ * What architectures share whose firmware holds parked CPUs, or whose
+ * kernels boot from a device tree, is at the end of this file. The latter
+ * set MULTIKERNEL_BOOT_DTB.
  */
 
 /*
@@ -876,16 +876,15 @@ static inline int mk_arch_park_regions(u64 *pairs, int max)
 #endif
 
 /*
- * With MULTIKERNEL_FW_PARK: architectures whose firmware holds parked
- * CPUs (PSCI, SBI HSM) and whose kernels boot from a device tree. What
- * their boot, halt and memory setup paths call, and what builds an
- * instance's boot tree.
+ * For architectures whose firmware holds parked CPUs (PSCI, SBI HSM) and
+ * whose kernels boot from a device tree: what their boot, halt and memory
+ * setup paths call, and what builds an instance's boot tree.
  *
  * A pool CPU is one firmware reports off or stopped: it executes nothing,
  * and the call that starts it is the boot trampoline.
  */
 
-#ifdef CONFIG_MULTIKERNEL_FW_PARK
+#ifdef CONFIG_MULTIKERNEL
 /* Where the linear map starts: @dram_start, or lower in a spawn */
 phys_addr_t mk_linear_map_start(phys_addr_t dram_start, phys_addr_t dram_end,
 				u64 size);

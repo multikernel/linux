@@ -1625,7 +1625,7 @@ config ARCH_SUPPORTS_KEXEC_HANDOVER
 config ARCH_SUPPORTS_MULTIKERNEL
 	def_bool ARM_PSCI_FW && KEXEC_FILE && HOTPLUG_CPU
 
-config MULTIKERNEL_FW_PARK
+config MULTIKERNEL_BOOT_DTB
 	def_bool MULTIKERNEL
 
 # An ITS has one command queue, which the host keeps for its instances
