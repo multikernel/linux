@@ -410,6 +410,7 @@ static void __noreturn mk_machine_reset(void)
  */
 void mk_arch_promote(void)
 {
+	mk_ioapic_promote();
 	mk_e820_promote();
 
 	machine_ops = mk_native_ops;

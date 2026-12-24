@@ -60,6 +60,8 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 
 	if (instance->may_fence) {
 		ret = mk_e820_emit_firmware_ram(fdt);
+		if (!ret)
+			ret = mk_ioapic_emit(fdt);
 		if (ret)
 			return ret;
 	}
