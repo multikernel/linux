@@ -700,15 +700,6 @@ bool vsock_find_cid(unsigned int cid)
 	if (transport_local && cid == VMADDR_CID_LOCAL)
 		return true;
 
-	if (transport_multikernel && cid == VMADDR_CID_ANY)
-		return true;
-
-	if (transport_multikernel) {
-		u32 local_cid = transport_multikernel->get_local_cid();
-		if (cid == local_cid)
-			return true;
-	}
-
 	return false;
 }
 EXPORT_SYMBOL_GPL(vsock_find_cid);
