@@ -8,7 +8,7 @@
  *   };
  *
  * for a spawn that takes over from its host. What a unit's node says is
- * the vendor's: VT-d in dmar.c.
+ * the vendor's: VT-d in dmar.c, AMD-Vi in amd_vi.c.
  *
  * The MSIs of the functions lent to a spawn stay in the host's remapping
  * units, which point them at the spawn's CPUs (kernel/multikernel/msi.c).
@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <asm/irq_vectors.h>
+#include <asm/irqdomain.h>
 #include <asm/multikernel.h>
 
 #include "iommu.h"
@@ -54,6 +55,39 @@ struct device_node *mk_iommu_told_at(const char *compatible, u64 base)
 	return np;
 }
 
+/* Begin the node of a unit, for the caller to complete and end */
+int mk_iommu_begin_unit(void *fdt, const char *compatible, u64 base, u64 size)
+{
+	fdt64_t reg[2] = { cpu_to_fdt64(base), cpu_to_fdt64(size) };
+	char name[32];
+	int ret;
+
+	snprintf(name, sizeof(name), "iommu@%llx", base);
+	ret = fdt_begin_node(fdt, name);
+	if (!ret)
+		ret = fdt_property_string(fdt, "compatible", compatible);
+	return ret ? ret : fdt_property(fdt, "reg", reg, sizeof(reg));
+}
+
+#ifdef CONFIG_PCI
+/*
+ * mk_pci_hold() for a unit about to start. The MSIs of the functions went
+ * through the host so far, and its remapping takes over from the default.
+ */
+struct mk_pci_held *mk_iommu_hold(bool (*behind)(struct pci_dev *pdev, void *arg), void *arg)
+{
+	struct mk_pci_held *held = mk_pci_hold(behind, arg);
+	struct pci_dev *pdev = NULL;
+
+	if (IS_ERR(held))
+		return held;
+	for_each_pci_dev(pdev)
+		if (behind(pdev, arg))
+			dev_set_msi_domain(&pdev->dev, x86_pci_msi_default_domain);
+	return held;
+}
+#endif
+
 int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 {
 	int ret;
@@ -65,7 +99,7 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 		if (ret)
 			return ret;
 	}
-	if (!mk_dmar_units())
+	if (!mk_dmar_units() && !mk_amd_vi_units())
 		return 0;
 	ret = fdt_begin_node(fdt, "multikernel,iommus");
 	if (!ret)
@@ -74,13 +108,17 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 		ret = fdt_property_u32(fdt, "#size-cells", 2);
 	if (!ret)
 		ret = mk_dmar_emit_units(fdt);
+	if (!ret)
+		ret = mk_amd_vi_emit(fdt);
 	return ret ? ret : fdt_end_node(fdt);
 }
 
-/* AMD-Vi units are not described, so not taken over */
+/* A machine has units of one vendor */
 int mk_arch_iommu_claim(u64 base)
 {
-	return mk_dmar_claim(base);
+	int ret = mk_dmar_claim(base);
+
+	return ret == -ENODEV ? mk_amd_vi_claim(base) : ret;
 }
 
 int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t cpu, u32 vector, u32 *hwirq)

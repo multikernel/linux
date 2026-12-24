@@ -26,7 +26,6 @@
 #include <linux/pci.h>
 #include <linux/slab.h>
 
-#include <asm/irqdomain.h>
 #include <asm/multikernel.h>
 
 #include "iommu.h"
@@ -139,16 +138,9 @@ static int mk_dmar_emit_functions(void *fdt, struct dmar_drhd_unit *drhd)
 
 static int mk_dmar_emit_unit(void *fdt, struct dmar_drhd_unit *drhd)
 {
-	fdt64_t reg[2] = { cpu_to_fdt64(drhd->reg_base_addr), cpu_to_fdt64(drhd->reg_size) };
-	char name[32];
 	int ret;
 
-	snprintf(name, sizeof(name), "iommu@%llx", drhd->reg_base_addr);
-	ret = fdt_begin_node(fdt, name);
-	if (!ret)
-		ret = fdt_property_string(fdt, "compatible", MK_DMAR_COMPATIBLE);
-	if (!ret)
-		ret = fdt_property(fdt, "reg", reg, sizeof(reg));
+	ret = mk_iommu_begin_unit(fdt, MK_DMAR_COMPATIBLE, drhd->reg_base_addr, drhd->reg_size);
 	if (!ret)
 		ret = fdt_property_u32(fdt, "linux,pci-domain", drhd->segment);
 	if (!ret)
@@ -270,7 +262,6 @@ int mk_dmar_claim(u64 base)
 {
 	struct device_node *np __free(device_node) = mk_iommu_told_at(MK_DMAR_COMPATIBLE, base);
 	struct acpi_dmar_hardware_unit *drhd;
-	struct pci_dev *pdev = NULL;
 	struct mk_pci_held *held;
 	int ret;
 
@@ -280,16 +271,11 @@ int mk_dmar_claim(u64 base)
 	if (IS_ERR(drhd))
 		return PTR_ERR(drhd);
 
-	held = mk_pci_hold(mk_dmar_behind, np);
+	held = mk_iommu_hold(mk_dmar_behind, np);
 	if (IS_ERR(held)) {
 		ret = PTR_ERR(held);
 		goto free;
 	}
-	/* The unit's remapping takes over from the default as it comes */
-	for_each_pci_dev(pdev)
-		if (mk_dmar_behind(pdev, np))
-			dev_set_msi_domain(&pdev->dev, x86_pci_msi_default_domain);
-
 	ret = dmar_hotplug_add_units(drhd, drhd->header.length);
 	mk_pci_unhold(held);
 free:

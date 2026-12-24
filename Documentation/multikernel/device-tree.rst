@@ -217,17 +217,16 @@ only the boot handoff knows::
                 compatible = "multikernel,vtd";
                 reg = <0x0 0xfed90000  0x0 0x1000>;
                 linux,pci-domain = <0>;
-                numa-node-id = <0>;                 /* when the host knows it */
-                multikernel,irte-block = <0x100 0x100>; /* first, count; if it remaps */
                 multikernel,functions = <0x0 0x8>, <0x900 0x1>; /* rid, count */
             };
-            iommu@fedc0000 {                        /* or, on AMD */
+        };
+        multikernel,iommus {                        /* or, on AMD */
+            #address-cells = <2>;
+            #size-cells = <2>;
+            iommu@fedc0000 {                        /* the first, for all of them */
                 compatible = "multikernel,amd-vi";
                 reg = <0x0 0xfedc0000  0x0 0x4000>;
-                linux,pci-domain = <0>;
-                multikernel,irq-remap;              /* if it remaps */
-                multikernel,capability = <0x190b0040>; /* of its PCI function */
-                multikernel,msi-map = <0 0x900 0x900 1>; /* domain, rid, devid, count */
+                multikernel,ivrs = [49 56 52 53 ...]; /* the firmware's IVRS table */
             };
         };
     };
