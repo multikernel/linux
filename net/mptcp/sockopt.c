@@ -844,6 +844,27 @@ static int mptcp_setsockopt_sol_tcp(struct mptcp_sock *msk, int optname,
 
 	lock_sock(sk);
 	switch (optname) {
+	case TCP_USER_TIMEOUT: {
+		struct mptcp_subflow_context *subflow;
+
+		if (val < 0) {
+			ret = -EINVAL;
+			break;
+		}
+
+		WRITE_ONCE(inet_csk(sk)->icsk_user_timeout, val);
+		sockopt_seq_inc(msk);
+		mptcp_for_each_subflow(msk, subflow) {
+			struct sock *ssk = mptcp_subflow_tcp_sock(subflow);
+
+			lock_sock(ssk);
+			WRITE_ONCE(inet_csk(ssk)->icsk_user_timeout, val);
+			release_sock(ssk);
+		}
+		mptcp_user_timeout_rearm(sk);
+		ret = 0;
+		break;
+	}
 	case TCP_INQ:
 		if (val < 0 || val > 1)
 			ret = -EINVAL;
@@ -1428,6 +1449,9 @@ static int mptcp_getsockopt_sol_tcp(struct mptcp_sock *msk, int optname,
 		return mptcp_put_int_option(msk, optval, optlen,
 					    msk->keepalive_cnt ? :
 					    READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_keepalive_probes));
+	case TCP_USER_TIMEOUT:
+		return mptcp_put_int_option(msk, optval, optlen,
+					    READ_ONCE(inet_csk(sk)->icsk_user_timeout));
 	case TCP_NOTSENT_LOWAT:
 		return mptcp_put_int_option(msk, optval, optlen, msk->notsent_lowat);
 	case TCP_IS_MPTCP:
@@ -1581,6 +1605,8 @@ static void sync_socket_options(struct mptcp_sock *msk, struct sock *ssk)
 	tcp_sock_set_keepintvl(ssk, msk->keepalive_intvl);
 	tcp_sock_set_keepcnt(ssk, msk->keepalive_cnt);
 	tcp_sock_set_maxseg(ssk, msk->maxseg);
+	WRITE_ONCE(inet_csk(ssk)->icsk_user_timeout,
+		   READ_ONCE(inet_csk(sk)->icsk_user_timeout));
 
 	inet_assign_bit(TRANSPARENT, ssk, inet_test_bit(TRANSPARENT, sk));
 	inet_assign_bit(FREEBIND, ssk, inet_test_bit(FREEBIND, sk));
