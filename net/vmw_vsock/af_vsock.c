@@ -2135,6 +2135,7 @@ static int vsock_connectible_getsockopt(struct socket *sock,
 	struct vsock_sock *vsk = vsock_sk(sk);
 
 	union {
+		int val;
 		u64 val64;
 		struct old_timeval32 tm32;
 		struct __kernel_old_timeval tm;
@@ -2172,8 +2173,8 @@ static int vsock_connectible_getsockopt(struct socket *sock,
 		break;
 
 	case SO_VM_SOCKETS_TRANSPORT:
-		v.val64 = vsk->transport_type;
-		lv = sizeof(v.val64);
+		v.val = vsk->transport_type;
+		lv = sizeof(v.val);
 		break;
 
 	default:
