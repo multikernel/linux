@@ -121,6 +121,13 @@ int mk_arch_iommu_claim(u64 base)
 	return ret == -ENODEV ? mk_amd_vi_claim(base) : ret;
 }
 
+/* Those this kernel took over, if any */
+void mk_iommu_shutdown(void)
+{
+	intel_iommu_shutdown();
+	amd_iommu_shutdown();
+}
+
 int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t cpu, u32 vector, u32 *hwirq)
 {
 	int ret;

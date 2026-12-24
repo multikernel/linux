@@ -3645,6 +3645,12 @@ int amd_iommu_take_over(struct acpi_table_header *ivrs)
 		amd_iommu_debugfs_setup();
 	return ret;
 }
+
+/* For a kernel that took them over, which has no hook of the driver's */
+void amd_iommu_shutdown(void)
+{
+	disable_iommus();
+}
 #endif /* CONFIG_MULTIKERNEL */
 
 static bool amd_iommu_sme_check(void)

@@ -17,6 +17,7 @@ struct device_node *mk_iommu_told_at(const char *compatible, u64 base);
 
 int mk_iommu_begin_unit(void *fdt, const char *compatible, u64 base, u64 size);
 struct mk_pci_held *mk_iommu_hold(bool (*behind)(struct pci_dev *pdev, void *arg), void *arg);
+void mk_iommu_shutdown(void);
 
 #define for_each_told_unit(np, compatible)				\
 	for (np = mk_iommu_next_told(NULL, compatible); np;		\
