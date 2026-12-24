@@ -2374,10 +2374,12 @@ int dmar_hotplug_add_units(void *start, size_t len)
 	}
 	ret = dmar_walk_drhds(start, len, dmar_hp_bind_present, NULL);
 	up_write(&dmar_global_lock);
+	if (!intel_iommu_enabled)
+		return ret;
 
 	/* Outside the lock, as intel_iommu_init() registers the units */
 	for_each_pci_dev(dev)
-		if (intel_iommu_enabled)
+		if (!device_iommu_mapped(&dev->dev))
 			iommu_probe_device(&dev->dev);
 	return ret;
 
