@@ -27,37 +27,9 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/sort.h>
-#include <linux/unaligned.h>
 #include <linux/multikernel.h>
 
 #include "internal.h"
-
-/*
- * A kernel that takes over from its host is handed all of the machine's
- * RAM the host tree names, most of it outside the RAM it boots with. Like
- * its CPUs, the arch may have to make room for it before it lays out
- * memory, which comes before the tree is unflattened.
- */
-static void __init mk_register_ram_from_host_tree(const void *fdt)
-{
-	int node, host_tree;
-
-	host_tree = fdt_path_offset(fdt, "/chosen/multikernel,host-tree");
-	if (host_tree < 0)
-		return;
-
-	fdt_for_each_subnode(node, fdt, host_tree) {
-		const void *reg;
-		int len;
-
-		if (strncmp(fdt_get_name(fdt, node, NULL), "memory@", 7))
-			continue;
-		reg = fdt_getprop(fdt, node, "reg", &len);
-		if (reg && len == 2 * sizeof(u64))
-			mk_register_ram(get_unaligned_be64(reg),
-					get_unaligned_be64(reg + sizeof(u64)));
-	}
-}
 
 /**
  * mk_manifest_populate() - Accept the manifest handed over at boot
@@ -65,8 +37,9 @@ static void __init mk_register_ram_from_host_tree(const void *fdt)
  * @fdt_len: Size of the manifest FDT
  *
  * Called during early boot from the arch's boot data parsing (x86
- * setup_data) or with the boot tree itself. A blob that is not a
- * manifest is ignored, and this kernel is then not a spawn.
+ * setup_data). A blob that is not a manifest is ignored, and this kernel
+ * is then not a spawn. Where the boot tree is the manifest there is
+ * nothing to hand over.
  */
 void __init mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len)
 {
@@ -82,13 +55,11 @@ void __init mk_manifest_populate(phys_addr_t fdt_phys, u64 fdt_len)
 	err = fdt_check_header(fdt);
 	if (!err)
 		err = fdt_node_check_compatible(fdt, 0, MK_FDT_COMPATIBLE);
-	if (err) {
+	if (err)
 		pr_warn("manifest at %pa is not a '%s' tree (%d), ignoring it\n",
 			&fdt_phys, MK_FDT_COMPATIBLE, err);
-	} else {
-		mk_register_ram_from_host_tree(fdt);
+	else
 		pr_info("manifest accepted\n");
-	}
 
 	early_memunmap(fdt, fdt_len);
 }

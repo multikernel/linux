@@ -886,11 +886,9 @@ static inline int mk_arch_park_regions(u64 *pairs, int max)
  */
 
 #ifdef CONFIG_MULTIKERNEL_FW_PARK
-/* The boot tree is the manifest when another kernel wrote it */
-void mk_spawn_accept_boot_tree(phys_addr_t dt_phys);
-
-/* Where the linear map starts: @dram_start, or lower for RAM registered to come */
-phys_addr_t mk_linear_map_start(phys_addr_t dram_start);
+/* Where the linear map starts: @dram_start, or lower in a spawn */
+phys_addr_t mk_linear_map_start(phys_addr_t dram_start, phys_addr_t dram_end,
+				u64 size);
 
 /*
  * A reset or power off through firmware acts on the whole machine, so a
@@ -927,11 +925,8 @@ int mk_build_boot_dtb(struct kimage *image, struct mk_instance *instance,
 		      unsigned long dtb_mem, const void *loader_fdt,
 		      int (*arch_nodes)(void *fdt, struct mk_instance *instance));
 #else
-static inline void mk_spawn_accept_boot_tree(phys_addr_t dt_phys)
-{
-}
-
-static inline phys_addr_t mk_linear_map_start(phys_addr_t dram_start)
+static inline phys_addr_t mk_linear_map_start(phys_addr_t dram_start,
+					      phys_addr_t dram_end, u64 size)
 {
 	return dram_start;
 }

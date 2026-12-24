@@ -389,15 +389,6 @@ int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
 /* baseline.c */
 int mk_baseline_apply(const void *fdt);
 
-/* boot_dtb.c: machine RAM this kernel may be handed later, before memory is laid out */
-#ifdef CONFIG_MULTIKERNEL_FW_PARK
-void mk_register_ram(phys_addr_t start, u64 size);
-#else
-static inline void mk_register_ram(phys_addr_t start, u64 size)
-{
-}
-#endif
-
 /* pcifront.c: PCI buses of a spawn kernel */
 #if defined(CONFIG_PCI) && defined(CONFIG_OF)
 int mk_pcifront_add_function(u16 domain, u8 bus, u8 devfn, u16 vendor,

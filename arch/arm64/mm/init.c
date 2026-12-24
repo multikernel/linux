@@ -215,7 +215,9 @@ void __init arm64_memblock_init(void)
 	/*
 	 * Select a suitable value for the base of physical memory.
 	 */
-	memstart_addr = round_down(mk_linear_map_start(memblock_start_of_DRAM()),
+	memstart_addr = round_down(mk_linear_map_start(memblock_start_of_DRAM(),
+						       memblock_end_of_DRAM(),
+						       linear_region_size),
 				   ARM64_MEMSTART_ALIGN);
 
 	if ((memblock_end_of_DRAM() - memstart_addr) > linear_region_size)
