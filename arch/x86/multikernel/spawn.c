@@ -46,6 +46,7 @@
 #include <asm/tsc.h>
 
 #include "internal.h"
+#include "iommu.h"
 
 /*
  * What an instance boots through: the context, the trampoline page and
@@ -459,6 +460,9 @@ static int __init mk_spawn_reboot_init(void)
 	machine_ops.restart = mk_machine_restart;
 	machine_ops.emergency_restart = mk_machine_halt;
 	smp_ops.stop_this_cpu = mk_spawn_stop_this_cpu;
+
+	/* The drivers set it only for IOMMUs they find at boot */
+	x86_platform.iommu_shutdown = mk_iommu_shutdown;
 
 	return 0;
 }
