@@ -167,6 +167,10 @@ int mk_e820_fill(struct mk_instance *instance, struct boot_params *params);
 int mk_e820_emit_firmware_ram(void *fdt);
 void mk_e820_promote(void);
 
+/* The host's IO-APICs, for a spawn that may fence it */
+int mk_ioapic_emit(void *fdt);
+void mk_ioapic_promote(void);
+
 /* Initialize boot context tracking in spawn kernel */
 void mk_init_boot_context(phys_addr_t ctx_phys);
 

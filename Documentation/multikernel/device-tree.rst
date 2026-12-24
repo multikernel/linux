@@ -244,6 +244,11 @@ takes them into its own firmware map when it has fenced the host and not
 before, so that memory it then maps without owning it, such as a file
 system kept through the takeover, counts as RAM and not as a device's.
 
+It gets ``multikernel,ioapics`` there too: pairs of APIC ID and address,
+one cell each, of the host's IO-APICs. A fenced host leaves their pins
+unmasked, and the spawn masks them as part of the fence, before it takes
+over an IOMMU.
+
 ``multikernel,channel`` is the memory the host and the instance share, and
 is there for every instance. It starts with the flag that tells the
 instance to stop, which a force halt raises before it interrupts the CPUs.
