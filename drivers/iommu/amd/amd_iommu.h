@@ -11,6 +11,19 @@
 
 #include "amd_iommu_types.h"
 
+/*
+ * A multikernel kernel can start the driver long after boot, so nothing of it
+ * is discarded. What only runs at boot is __ref where it uses other init code.
+ */
+#ifdef CONFIG_MULTIKERNEL
+#undef __init
+#define __init
+#undef __initdata
+#define __initdata
+#undef __initconst
+#define __initconst
+#endif
+
 irqreturn_t amd_iommu_int_thread(int irq, void *data);
 irqreturn_t amd_iommu_int_thread_evtlog(int irq, void *data);
 irqreturn_t amd_iommu_int_thread_pprlog(int irq, void *data);

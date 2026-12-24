@@ -639,8 +639,16 @@ static int __init find_last_devid_acpi(struct acpi_table_header *table, u16 pci_
 /* Allocate per PCI segment device table */
 static inline int __init alloc_dev_table(struct amd_iommu_pci_seg *pci_seg)
 {
-	pci_seg->dev_table = iommu_alloc_pages_sz(GFP_KERNEL | GFP_DMA32,
-						  pci_seg->dev_table_size);
+	gfp_t gfp = GFP_KERNEL;
+
+	/*
+	 * A kdump kernel only trusts a table below 4G. A multikernel kernel
+	 * loads none, and one that takes the IOMMUs over may have no memory
+	 * down there.
+	 */
+	if (!IS_ENABLED(CONFIG_MULTIKERNEL))
+		gfp |= GFP_DMA32;
+	pci_seg->dev_table = iommu_alloc_pages_sz(gfp, pci_seg->dev_table_size);
 	if (!pci_seg->dev_table)
 		return -ENOMEM;
 
@@ -3183,29 +3191,14 @@ static void __init ivinfo_init(void *ivrs)
  * After everything is set up the IOMMUs are enabled and the necessary
  * hotplug and suspend notifiers are registered.
  */
-static int __init early_amd_iommu_init(void)
+static int __init init_from_ivrs(struct acpi_table_header *ivrs_base)
 {
-	struct acpi_table_header *ivrs_base;
 	int ret;
-	acpi_status status;
 	u8 efr_hats;
-
-	if (!amd_iommu_detected)
-		return -ENODEV;
-
-	status = acpi_get_table("IVRS", 0, &ivrs_base);
-	if (status == AE_NOT_FOUND)
-		return -ENODEV;
-	else if (ACPI_FAILURE(status)) {
-		const char *err = acpi_format_exception(status);
-		pr_err("IVRS table error: %s\n", err);
-		return -EINVAL;
-	}
 
 	if (!boot_cpu_has(X86_FEATURE_CX16)) {
 		pr_err("Failed to initialize. The CMPXCHG16B feature is required.\n");
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 
 	/*
@@ -3214,7 +3207,7 @@ static int __init early_amd_iommu_init(void)
 	 */
 	ret = check_ivrs_checksum(ivrs_base);
 	if (ret)
-		goto out;
+		return ret;
 
 	ivinfo_init(ivrs_base);
 
@@ -3227,7 +3220,7 @@ static int __init early_amd_iommu_init(void)
 	 */
 	ret = init_iommu_all(ivrs_base);
 	if (ret)
-		goto out;
+		return ret;
 
 	/* 5 level guest page table */
 	if (cpu_feature_enabled(X86_FEATURE_LA57) &&
@@ -3274,21 +3267,43 @@ static int __init early_amd_iommu_init(void)
 
 	if (amd_iommu_irq_remap) {
 		struct amd_iommu_pci_seg *pci_seg;
-		ret = -ENOMEM;
+
 		for_each_pci_segment(pci_seg) {
 			if (alloc_irq_lookup_table(pci_seg))
-				goto out;
+				return -ENOMEM;
 		}
 	}
 
 	ret = init_memory_definitions(ivrs_base);
 	if (ret)
-		goto out;
+		return ret;
 
 	/* init the device table */
 	init_device_table();
 
-out:
+	return 0;
+}
+
+static int __init early_amd_iommu_init(void)
+{
+	struct acpi_table_header *ivrs_base;
+	acpi_status status;
+	int ret;
+
+	if (!amd_iommu_detected)
+		return -ENODEV;
+
+	status = acpi_get_table("IVRS", 0, &ivrs_base);
+	if (status == AE_NOT_FOUND)
+		return -ENODEV;
+	else if (ACPI_FAILURE(status)) {
+		const char *err = acpi_format_exception(status);
+		pr_err("IVRS table error: %s\n", err);
+		return -EINVAL;
+	}
+
+	ret = init_from_ivrs(ivrs_base);
+
 	/* Don't leak any ACPI memory */
 	acpi_put_table(ivrs_base);
 
@@ -3355,7 +3370,7 @@ out:
 	return true;
 }
 
-static __init void iommu_snp_enable(void)
+static __ref void iommu_snp_enable(void)
 {
 #ifdef CONFIG_KVM_AMD_SEV
 	if (!cc_platform_has(CC_ATTR_HOST_SEV_SNP))
@@ -3426,7 +3441,6 @@ static int __init state_next(void)
 		break;
 	case IOMMU_ACPI_FINISHED:
 		early_enable_iommus();
-		x86_platform.iommu_shutdown = disable_iommus;
 		init_state = IOMMU_ENABLED;
 		break;
 	case IOMMU_ENABLED:
@@ -3555,7 +3569,7 @@ int amd_iommu_enable_faulting(unsigned int cpu)
  * This function is called from the generic x86 DMA layer initialization
  * code.
  */
-static int __init amd_iommu_init(void)
+static int __ref amd_iommu_init(void)
 {
 	int ret;
 
@@ -3575,6 +3589,63 @@ static int __init amd_iommu_init(void)
 
 	return ret;
 }
+
+#ifdef CONFIG_MULTIKERNEL
+/**
+ * amd_iommu_first_unit - Where the registers of the first IOMMU are
+ * @base: Filled with their physical address
+ * @size: Filled with their size
+ *
+ * Return: false if the driver runs none
+ */
+bool amd_iommu_first_unit(u64 *base, u64 *size)
+{
+	struct amd_iommu *iommu;
+
+	if (init_state != IOMMU_INITIALIZED)
+		return false;
+	iommu = list_first_entry(&amd_iommu_list, struct amd_iommu, list);
+	*base = iommu->mmio_phys;
+	*size = iommu->mmio_phys_end;
+	return true;
+}
+
+/**
+ * amd_iommu_take_over - Start the IOMMUs of a kernel that is gone
+ * @ivrs: The IVRS table of the machine
+ *
+ * For a kernel that found no IOMMU at boot. All of them start at once, as
+ * they do at boot, on tables of this kernel's own. The devices behind them
+ * must not be doing DMA or raising interrupts, nor have a driver.
+ *
+ * Return: 0 or a negative errno
+ */
+int amd_iommu_take_over(struct acpi_table_header *ivrs)
+{
+	int ret;
+
+	if (init_state != IOMMU_NOT_FOUND || no_iommu || amd_iommu_disabled)
+		return -ENODEV;
+	init_state = IOMMU_INIT_ERROR;
+
+	amd_iommu_irq_remap = irq_remapping_enabled;
+	ret = init_from_ivrs(ivrs);
+	if (!ret && amd_iommu_irq_remap != irq_remapping_enabled)
+		ret = -ENODEV;
+	if (ret) {
+		free_dma_resources();
+		disable_iommus();
+		free_iommu_resources();
+		return ret;
+	}
+
+	init_state = IOMMU_ACPI_FINISHED;
+	ret = iommu_go_to_state(IOMMU_INITIALIZED);
+	if (!ret)
+		amd_iommu_debugfs_setup();
+	return ret;
+}
+#endif /* CONFIG_MULTIKERNEL */
 
 static bool amd_iommu_sme_check(void)
 {
@@ -3602,7 +3673,7 @@ static bool amd_iommu_sme_check(void)
  * IOMMUs
  *
  ****************************************************************************/
-void __init amd_iommu_detect(void)
+void __ref amd_iommu_detect(void)
 {
 	int ret;
 
@@ -3619,6 +3690,7 @@ void __init amd_iommu_detect(void)
 	amd_iommu_detected = true;
 	iommu_detected = 1;
 	x86_init.iommu.iommu_init = amd_iommu_init;
+	x86_platform.iommu_shutdown = disable_iommus;
 	return;
 
 disable_snp:
