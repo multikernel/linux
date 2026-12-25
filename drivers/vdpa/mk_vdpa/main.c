@@ -233,25 +233,13 @@ static void mk_vdpa_kick(struct mk_virtio_hdev *hdev, unsigned int queue)
 	mdev->vdpa->config->kick_vq(mdev->vdpa, queue);
 }
 
-static void mk_vdpa_memory_added(struct mk_virtio_hdev *hdev, phys_addr_t start,
-				 size_t size)
-{
-	struct mk_vdpa *mdev = hdev->priv;
-
-	guard(mutex)(&mdev->lock);
-	if (!mdev->started)
-		return;
-	mk_vdpa_mem_allow(mdev, hdev->instance);
-	if (mk_vdpa_mem_set_map(mdev))
-		mk_vdpa_fail(mdev);
-}
-
 /*
- * The range is already out of what the memory file allows. The process
- * hears of the removal first, so that its I/O on it can end.
+ * The memory file already follows the grant. The process hears of the
+ * change before a range it lost is unmapped, so that its I/O on it can
+ * end. It has nothing mapped in a range it gained.
  */
-static void mk_vdpa_memory_removing(struct mk_virtio_hdev *hdev, phys_addr_t start,
-				    size_t size)
+static void mk_vdpa_memory_changed(struct mk_virtio_hdev *hdev, phys_addr_t start,
+				   size_t size)
 {
 	struct mk_vdpa *mdev = hdev->priv;
 	int ret;
@@ -281,8 +269,7 @@ static const struct mk_virtio_backend mk_vdpa_backend = {
 	.stop = mk_vdpa_stop,
 	.kick = mk_vdpa_kick,
 	.config_written = mk_vdpa_config_written,
-	.memory_added = mk_vdpa_memory_added,
-	.memory_removing = mk_vdpa_memory_removing,
+	.memory_changed = mk_vdpa_memory_changed,
 };
 
 static int mk_vdpa_probe(struct vdpa_device *vdpa)

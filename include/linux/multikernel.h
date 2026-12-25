@@ -579,10 +579,10 @@ int mk_lease_allow_msi(struct mk_lease *lease, phys_addr_t doorbell);
  * queue the driver rang, config_written after the driver changed config
  * space and before it reads it again. The device model writes @features
  * into the entry before bind; bind fills the config space. For a started
- * device, memory_added runs before the instance uses memory it gained,
- * and memory_removing after the instance gave memory up and lookups in
- * its grant stopped finding it: when it returns, the device reaches none
- * of it. Only a backend whose device keeps mappings of its own needs them.
+ * device, memory_changed runs when the instance's grant gained a range,
+ * before the instance uses it, or lost one, before anyone else does: when
+ * it returns, the device reaches all of the one and none of the other.
+ * Only a backend whose device keeps mappings of its own needs it.
  */
 struct mk_virtio_hdev;
 
@@ -596,10 +596,8 @@ struct mk_virtio_backend {
 	void (*stop)(struct mk_virtio_hdev *hdev);
 	void (*kick)(struct mk_virtio_hdev *hdev, unsigned int queue);
 	void (*config_written)(struct mk_virtio_hdev *hdev);
-	void (*memory_added)(struct mk_virtio_hdev *hdev, phys_addr_t start,
-			     size_t size);
-	void (*memory_removing)(struct mk_virtio_hdev *hdev, phys_addr_t start,
-				size_t size);
+	void (*memory_changed)(struct mk_virtio_hdev *hdev, phys_addr_t start,
+			       size_t size);
 	struct list_head list;
 };
 

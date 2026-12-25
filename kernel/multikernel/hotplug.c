@@ -950,7 +950,7 @@ static void mk_instance_unreach_memory(struct mk_instance *instance,
 {
 	mk_instance_unmap_devices(instance, start, size);
 	mk_grant_remove(instance, start, size);
-	mk_virtio_memory_removing(instance, start, size);
+	mk_virtio_memory_changed(instance, start, size);
 }
 
 /* The range is already the instance's; on failure it is not any more */
@@ -965,7 +965,7 @@ static int mk_running_mem_add(struct mk_instance *instance,
 	ret = mk_instance_map_devices(instance, start, size);
 	if (ret < 0)
 		goto remove;
-	mk_virtio_memory_added(instance, start, size);
+	mk_virtio_memory_changed(instance, start, size);
 
 	ret = mk_hotplug_request(instance, MK_RES_MEM_ADD, payload,
 				 sizeof(*payload));
