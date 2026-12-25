@@ -593,7 +593,6 @@ struct mk_virtio_backend {
 	int (*bind)(struct mk_virtio_hdev *hdev);
 	void (*unbind)(struct mk_virtio_hdev *hdev);
 	int (*start)(struct mk_virtio_hdev *hdev);
-	void (*stop_prepare)(struct mk_virtio_hdev *hdev);
 	void (*stop)(struct mk_virtio_hdev *hdev);
 	void (*kick)(struct mk_virtio_hdev *hdev, unsigned int queue);
 	void (*config_written)(struct mk_virtio_hdev *hdev);

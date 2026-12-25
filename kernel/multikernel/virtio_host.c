@@ -58,16 +58,6 @@ static DEFINE_MUTEX(mk_virtio_mutex);
 static LIST_HEAD(mk_virtio_backends);
 static LIST_HEAD(mk_virtio_hosts);
 
-/*
- * A backend that has to wait for someone before it can stop starts the
- * wait here, for all devices of an instance at once.
- */
-static void mk_virtio_hdev_stop_prepare(struct mk_virtio_hdev *hdev)
-{
-	if (hdev->started && hdev->backend->stop_prepare)
-		hdev->backend->stop_prepare(hdev);
-}
-
 static irqreturn_t mk_virtio_kick_irq(int irq, void *data)
 {
 	struct mk_virtio_kick *kick = data;
@@ -126,8 +116,6 @@ static void mk_virtio_hdev_start(struct mk_virtio_hdev *hdev)
 	if (hdev->backend->start(hdev))
 		return;
 	if (mk_virtio_hdev_kicks_on(hdev)) {
-		if (hdev->backend->stop_prepare)
-			hdev->backend->stop_prepare(hdev);
 		hdev->backend->stop(hdev);
 		return;
 	}
@@ -161,7 +149,6 @@ static void mk_virtio_hdev_unbind(struct mk_virtio_hdev *hdev)
 
 	if (!backend)
 		return;
-	mk_virtio_hdev_stop_prepare(hdev);
 	mk_virtio_hdev_stop(hdev);
 	hdev->backend = NULL;
 	backend->unbind(hdev);
@@ -181,7 +168,6 @@ static void mk_virtio_hdev_ctrl(struct mk_virtio_hdev *hdev)
 		hdev->backend->config_written(hdev);
 
 	if (!status) {
-		mk_virtio_hdev_stop_prepare(hdev);
 		mk_virtio_hdev_stop(hdev);
 	} else if (hdev->backend) {
 		if ((status & VIRTIO_CONFIG_S_FEATURES_OK) &&
@@ -511,8 +497,6 @@ static void mk_virtio_host_stop_all(struct mk_instance *instance)
 		return;
 	mutex_lock(&host->lock);
 	for (i = 0; i < host->num_devs; i++)
-		mk_virtio_hdev_stop_prepare(&host->devs[i]);
-	for (i = 0; i < host->num_devs; i++)
 		mk_virtio_hdev_stop(&host->devs[i]);
 	mutex_unlock(&host->lock);
 }
@@ -582,8 +566,6 @@ static void mk_virtio_host_destroy(struct mk_instance *instance)
 
 	mutex_lock(&mk_virtio_mutex);
 	mutex_lock(&host->lock);
-	for (i = 0; i < host->num_devs; i++)
-		mk_virtio_hdev_stop_prepare(&host->devs[i]);
 	for (i = 0; i < host->num_devs; i++)
 		mk_virtio_hdev_unbind(&host->devs[i]);
 	mutex_unlock(&host->lock);
