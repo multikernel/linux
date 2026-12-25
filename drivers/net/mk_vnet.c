@@ -12,9 +12,10 @@
 #include <linux/icmpv6.h>
 #include <linux/inetdevice.h>
 #include <linux/module.h>
-#include <linux/netdevice.h>
-#include <linux/virtio_net.h>
 #include <linux/multikernel.h>
+#include <linux/netdevice.h>
+#include <linux/uio.h>
+#include <linux/virtio_net.h>
 #include <linux/vringh.h>
 #include <net/addrconf.h>
 #include <net/inet6_hashtables.h>
@@ -30,7 +31,7 @@
 #define MK_VNET_TXQ	1	/* the spawn's transmit queue, host reads */
 #define MK_VNET_HDR_LEN	sizeof(struct virtio_net_hdr_mrg_rxbuf)
 
-/* Bytes of a segmented frame kept in the skb head; the rest goes to page frags */
+/* Bytes of a segmented frame kept in the skb head; the rest goes to frags */
 #define MK_VNET_HEADLEN	256
 
 #define MK_VNET_FEATURES (BIT_ULL(VIRTIO_F_VERSION_1) |		\
@@ -137,48 +138,6 @@ static void mk_vnet_complete(struct mk_vnet *vn, struct mk_vnet_queue *q,
 		mk_virtio_hdev_call(vn->hdev, queue);
 }
 
-static u32 mk_vnet_fill(const struct vringh_kiov *iov, u32 off,
-			const struct sk_buff *skb, u32 done)
-{
-	u32 i, start = done, len = skb->len;
-
-	for (i = 0; i < iov->used && done < len; i++) {
-		const struct kvec *s = &iov->iov[i];
-		u32 n;
-
-		if (off >= s->iov_len) {
-			off -= s->iov_len;
-			continue;
-		}
-		n = min(s->iov_len - off, len - done);
-		skb_copy_bits(skb, done, s->iov_base + off, n);
-		done += n;
-		off = 0;
-	}
-	return done - start;
-}
-
-/* Read from byte @off of a chain's readable part */
-static void mk_vnet_copy_from(const struct vringh_kiov *iov, u32 off,
-			      void *dst, u32 len)
-{
-	u32 i, done = 0;
-
-	for (i = 0; i < iov->used && done < len; i++) {
-		const struct kvec *s = &iov->iov[i];
-		u32 n;
-
-		if (off >= s->iov_len) {
-			off -= s->iov_len;
-			continue;
-		}
-		n = min(s->iov_len - off, len - done);
-		memcpy(dst + done, s->iov_base + off, n);
-		done += n;
-		off = 0;
-	}
-}
-
 /*
  * Write one frame into the buffers the driver posted, as many as it
  * takes: mergeable receive buffers. The caller holds rx_lock. -ENOSPC
@@ -189,41 +148,45 @@ static int mk_vnet_push(struct mk_vnet *vn, const struct virtio_net_hdr *h,
 {
 	struct virtio_net_hdr_mrg_rxbuf *hdr = NULL;
 	struct vringh_kiov *iov = &vn->rx.iov;
-	u32 done = 0, nbufs = 0, len = skb->len;
+	unsigned int done = 0, nbufs = 0;
+	struct iov_iter iter;
+	size_t room, n;
 	u16 head;
 	int ret;
 
 	do {
-		u32 off = 0, n;
-
 		ret = mk_vnet_next(&vn->rx, true, &head);
 		if (ret <= 0) {
-			ret = ret ? ret : -ENOSPC;
+			ret = ret ?: -ENOSPC;
 			goto unget;
 		}
 		nbufs++;
-		if (!hdr) {
-			if (!iov->used || iov->iov[0].iov_len < MK_VNET_HDR_LEN) {
-				mk_vnet_add_used(&vn->rx, head, 0);
-				ret = -EINVAL;
-				goto unget;
-			}
-			hdr = iov->iov[0].iov_base;
-			hdr->hdr = *h;
-			off = MK_VNET_HDR_LEN;
-		}
-		n = mk_vnet_fill(iov, off, skb, done);
-		mk_vnet_add_used(&vn->rx, head, off + n);
-		/* A buffer that holds nothing would loop forever on a driver's bad chain */
-		if (!n && done < len && off != MK_VNET_HDR_LEN) {
+
+		room = vringh_kiov_length(iov);
+		if (!room || (!hdr && iov->iov[0].iov_len < MK_VNET_HDR_LEN)) {
+			mk_vnet_add_used(&vn->rx, head, 0);
 			ret = -EINVAL;
 			goto unget;
 		}
+
+		iov_iter_kvec(&iter, ITER_DEST, iov->iov, iov->used, room);
+		if (!hdr) {
+			hdr = iov->iov[0].iov_base;
+			hdr->hdr = *h;
+			iov_iter_advance(&iter, MK_VNET_HDR_LEN);
+		}
+
+		n = min(iov_iter_count(&iter), skb->len - done);
+		ret = skb_copy_datagram_iter(skb, done, &iter, n);
+		mk_vnet_add_used(&vn->rx, head, room - iov_iter_count(&iter));
+		if (ret)
+			goto unget;
 		done += n;
-	} while (done < len);
+	} while (done < skb->len);
 
 	hdr->num_buffers = cpu_to_le16(nbufs);
 	return 0;
+
 unget:
 	mk_vnet_unget(&vn->rx, nbufs);
 	return ret;
@@ -246,7 +209,7 @@ static netdev_tx_t mk_vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 	}
 	ret = mk_vnet_push(vn, &hdr, skb);
 	if (ret == -ENOSPC) {
-		/* Out of buffers: wait for the driver's refill kick, unless it beat us */
+		/* Wait for the driver's refill kick, unless it beat us */
 		netif_stop_queue(ndev);
 		if (vringh_notify_enable_kern(&vn->rx.vrh)) {
 			spin_unlock(&vn->rx_lock);
@@ -263,8 +226,9 @@ static netdev_tx_t mk_vnet_xmit(struct sk_buff *skb, struct net_device *ndev)
 	dev_sw_netstats_tx_add(ndev, 1, skb->len);
 	dev_consume_skb_any(skb);
 	return NETDEV_TX_OK;
+
 drop:
-	ndev->stats.tx_dropped++;
+	dev_core_stats_tx_dropped_inc(ndev);
 	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
 }
@@ -280,42 +244,47 @@ drop:
  */
 
 /*
- * Drops the TIME_WAIT socket a SYN reopens, as the host does when it takes
- * the SYN itself: when the spawn takes it, the rest of the connection is
- * the spawn's too.
+ * A SYN may reopen a tuple left in TIME_WAIT. When the spawn takes it, the
+ * rest of the connection is the spawn's too, so the host's socket goes, as
+ * it does when the host takes the SYN itself.
  */
-static bool mk_vnet_put(struct sock *tw, bool host)
+static void mk_vnet_put_timewait(struct sock *tw, bool host)
 {
 	if (!tw)
-		return host;
+		return;
 	if (host)
 		sock_gen_put(tw);
 	else
 		inet_twsk_deschedule_put(inet_twsk(tw));
-	return host;
 }
 
 /*
- * @syn: a SYN without ACK, which may reopen a tuple left in TIME_WAIT. A
- * listener answers only that: any other segment its socket does not own
- * is the spawn's, whose connections a host listener must not reset.
+ * @syn: a SYN without ACK. A listener answers only that: any other segment
+ * its socket does not own is the spawn's, whose connections a host listener
+ * must not reset.
  */
-static bool mk_vnet_host_owns4(struct net *net, u8 proto, __be32 saddr, __be16 sport,
-			       __be32 daddr, __be16 dport, bool syn, bool drain, int dif)
+static bool mk_vnet_host_owns4(const struct net_device *dev, u8 proto,
+			       __be32 saddr, __be16 sport,
+			       __be32 daddr, __be16 dport, bool syn, bool drain)
 {
+	struct net *net = dev_net(dev);
+	int dif = dev->ifindex;
 	struct sock *sk;
+	bool host;
 
 	switch (proto) {
 	case IPPROTO_TCP:
-		sk = __inet_lookup_established(net, saddr, sport, daddr, ntohs(dport), dif, 0);
+		sk = __inet_lookup_established(net, saddr, sport, daddr,
+					       ntohs(dport), dif, 0);
 		if (sk && (sk->sk_state != TCP_TIME_WAIT || !syn)) {
 			sock_gen_put(sk);
 			return true;
 		}
-		if (syn && !drain &&
-		    __inet_lookup_listener(net, NULL, 0, saddr, sport, daddr, ntohs(dport), dif, 0))
-			return mk_vnet_put(sk, true);
-		return mk_vnet_put(sk, false);
+		host = syn && !drain &&
+		       __inet_lookup_listener(net, NULL, 0, saddr, sport, daddr,
+					      ntohs(dport), dif, 0);
+		mk_vnet_put_timewait(sk, host);
+		return host;
 	case IPPROTO_UDP:
 		sk = __udp4_lib_lookup(net, saddr, sport, daddr, dport, dif, 0,
 				       net->ipv4.udp_table, NULL);
@@ -325,85 +294,96 @@ static bool mk_vnet_host_owns4(struct net *net, u8 proto, __be32 saddr, __be16 s
 }
 
 /* An ICMP error belongs to whoever sent the packet it quotes */
-static bool mk_vnet_host_owns_icmp4(struct net *net, struct sk_buff *skb,
-				    unsigned int off, bool drain, int dif)
+static bool mk_vnet_host_owns_icmp4(const struct sk_buff *skb, int off,
+				    bool drain)
 {
+	const struct icmphdr *icmph;
 	const struct iphdr *iph;
+	struct icmphdr _icmph;
 	const __be16 *ports;
-	unsigned int l4;
+	struct iphdr _iph;
+	__be16 _ports[2];
 
-	if (!pskb_may_pull(skb, off + sizeof(struct icmphdr) + sizeof(*iph)))
+	icmph = skb_header_pointer(skb, off, sizeof(_icmph), &_icmph);
+	if (!icmph || !icmp_is_err(icmph->type))
 		return true;
-	if (!icmp_is_err(((struct icmphdr *)(skb->data + off))->type))
+	off += sizeof(_icmph);
+	iph = skb_header_pointer(skb, off, sizeof(_iph), &_iph);
+	if (!iph || iph->ihl < 5 || ip_is_fragment(iph))
 		return true;
-	off += sizeof(struct icmphdr);
-	iph = (const struct iphdr *)(skb->data + off);
-	if (iph->ihl < 5 || ip_is_fragment(iph))
+	off += iph->ihl * 4;
+	ports = skb_header_pointer(skb, off, sizeof(_ports), _ports);
+	if (!ports)
 		return true;
-	l4 = off + iph->ihl * 4;
-	if (!pskb_may_pull(skb, l4 + 2 * sizeof(__be16)))
-		return true;
-	iph = (const struct iphdr *)(skb->data + off);
-	ports = (const __be16 *)(skb->data + l4);
-	return mk_vnet_host_owns4(net, iph->protocol, iph->daddr, ports[1],
-				  iph->saddr, ports[0], false, drain, dif);
+	return mk_vnet_host_owns4(skb->dev, iph->protocol, iph->daddr, ports[1],
+				  iph->saddr, ports[0], false, drain);
 }
 
-static bool mk_vnet_host_owns_ipv4(struct net *net, struct sk_buff *skb, bool drain, int dif)
+static bool mk_vnet_host_owns_ipv4(struct sk_buff *skb, bool drain)
 {
-	const struct iphdr *iph;
+	const struct net_device *dev = skb->dev;
 	const struct tcphdr *th;
 	const struct udphdr *uh;
-	unsigned int off;
+	const struct iphdr *iph;
+	struct tcphdr _th;
+	struct udphdr _uh;
+	int off;
 
 	if (!pskb_may_pull(skb, sizeof(*iph)))
 		return true;
 	iph = ip_hdr(skb);
 	if (iph->version != 4 || iph->ihl < 5 || ip_is_fragment(iph))
 		return true;
-	if (__ip_dev_find(net, iph->daddr, false) != skb->dev)
+	if (__ip_dev_find(dev_net(dev), iph->daddr, false) != dev)
 		return true;
 	off = iph->ihl * 4;
 
 	switch (iph->protocol) {
 	case IPPROTO_TCP:
-		if (!pskb_may_pull(skb, off + sizeof(*th)))
+		th = skb_header_pointer(skb, off, sizeof(_th), &_th);
+		if (!th)
 			return true;
-		iph = ip_hdr(skb);
-		th = (const struct tcphdr *)(skb->data + off);
-		return mk_vnet_host_owns4(net, IPPROTO_TCP, iph->saddr, th->source,
-					  iph->daddr, th->dest, th->syn && !th->ack, drain, dif);
+		return mk_vnet_host_owns4(dev, IPPROTO_TCP,
+					  iph->saddr, th->source,
+					  iph->daddr, th->dest,
+					  th->syn && !th->ack, drain);
 	case IPPROTO_UDP:
-		if (!pskb_may_pull(skb, off + sizeof(*uh)))
+		uh = skb_header_pointer(skb, off, sizeof(_uh), &_uh);
+		if (!uh)
 			return true;
-		iph = ip_hdr(skb);
-		uh = (const struct udphdr *)(skb->data + off);
-		return mk_vnet_host_owns4(net, IPPROTO_UDP, iph->saddr, uh->source,
-					  iph->daddr, uh->dest, false, drain, dif);
+		return mk_vnet_host_owns4(dev, IPPROTO_UDP,
+					  iph->saddr, uh->source,
+					  iph->daddr, uh->dest, false, drain);
 	case IPPROTO_ICMP:
-		return mk_vnet_host_owns_icmp4(net, skb, off, drain, dif);
+		return mk_vnet_host_owns_icmp4(skb, off, drain);
 	}
 	return true;
 }
 
 #if IS_ENABLED(CONFIG_IPV6)
-static bool mk_vnet_host_owns6(struct net *net, u8 proto, const struct in6_addr *saddr,
-			       __be16 sport, const struct in6_addr *daddr, __be16 dport,
-			       bool syn, bool drain, int dif)
+static bool mk_vnet_host_owns6(const struct net_device *dev, u8 proto,
+			       const struct in6_addr *saddr, __be16 sport,
+			       const struct in6_addr *daddr, __be16 dport,
+			       bool syn, bool drain)
 {
+	struct net *net = dev_net(dev);
+	int dif = dev->ifindex;
 	struct sock *sk;
+	bool host;
 
 	switch (proto) {
 	case IPPROTO_TCP:
-		sk = __inet6_lookup_established(net, saddr, sport, daddr, ntohs(dport), dif, 0);
+		sk = __inet6_lookup_established(net, saddr, sport, daddr,
+						ntohs(dport), dif, 0);
 		if (sk && (sk->sk_state != TCP_TIME_WAIT || !syn)) {
 			sock_gen_put(sk);
 			return true;
 		}
-		if (syn && !drain &&
-		    inet6_lookup_listener(net, NULL, 0, saddr, sport, daddr, ntohs(dport), dif, 0))
-			return mk_vnet_put(sk, true);
-		return mk_vnet_put(sk, false);
+		host = syn && !drain &&
+		       inet6_lookup_listener(net, NULL, 0, saddr, sport, daddr,
+					     ntohs(dport), dif, 0);
+		mk_vnet_put_timewait(sk, host);
+		return host;
 	case IPPROTO_UDP:
 		sk = __udp6_lib_lookup(net, saddr, sport, daddr, dport, dif, 0,
 				       net->ipv4.udp_table, NULL);
@@ -413,75 +393,83 @@ static bool mk_vnet_host_owns6(struct net *net, u8 proto, const struct in6_addr 
 }
 
 /* The upper-layer protocol and its offset, or -1 in a fragment */
-static int mk_vnet_l4_6(struct sk_buff *skb, unsigned int off, u8 *proto)
+static int mk_vnet_ipv6_l4(const struct sk_buff *skb, int off,
+			   const struct ipv6hdr *ip6h, u8 *proto)
 {
-	const struct ipv6hdr *ip6h = (const struct ipv6hdr *)(skb->data + off);
 	__be16 frag_off;
-	int l4;
 
 	*proto = ip6h->nexthdr;
-	l4 = ipv6_skip_exthdr(skb, off + sizeof(*ip6h), proto, &frag_off);
-	if (l4 < 0 || frag_off)
-		return -1;
-	return l4;
+	off = ipv6_skip_exthdr(skb, off + sizeof(*ip6h), proto, &frag_off);
+	return frag_off ? -1 : off;
 }
 
-static bool mk_vnet_host_owns_icmp6(struct net *net, struct sk_buff *skb,
-				    unsigned int off, bool drain, int dif)
+static bool mk_vnet_host_owns_icmp6(const struct sk_buff *skb, int off,
+				    bool drain)
 {
+	const struct icmp6hdr *icmp6h;
 	const struct ipv6hdr *ip6h;
+	struct icmp6hdr _icmp6h;
+	struct ipv6hdr _ip6h;
 	const __be16 *ports;
+	__be16 _ports[2];
 	u8 proto;
-	int l4;
 
-	if (!pskb_may_pull(skb, off + sizeof(struct icmp6hdr) + sizeof(*ip6h)))
+	icmp6h = skb_header_pointer(skb, off, sizeof(_icmp6h), &_icmp6h);
+	if (!icmp6h || !icmpv6_is_err(icmp6h->icmp6_type))
 		return true;
-	if (!icmpv6_is_err(((struct icmp6hdr *)(skb->data + off))->icmp6_type))
+	off += sizeof(_icmp6h);
+	ip6h = skb_header_pointer(skb, off, sizeof(_ip6h), &_ip6h);
+	if (!ip6h)
 		return true;
-	off += sizeof(struct icmp6hdr);
-	l4 = mk_vnet_l4_6(skb, off, &proto);
-	if (l4 < 0 || !pskb_may_pull(skb, l4 + 2 * sizeof(__be16)))
+	off = mk_vnet_ipv6_l4(skb, off, ip6h, &proto);
+	if (off < 0)
 		return true;
-	ip6h = (const struct ipv6hdr *)(skb->data + off);
-	ports = (const __be16 *)(skb->data + l4);
-	return mk_vnet_host_owns6(net, proto, &ip6h->daddr, ports[1],
-				  &ip6h->saddr, ports[0], false, drain, dif);
+	ports = skb_header_pointer(skb, off, sizeof(_ports), _ports);
+	if (!ports)
+		return true;
+	return mk_vnet_host_owns6(skb->dev, proto, &ip6h->daddr, ports[1],
+				  &ip6h->saddr, ports[0], false, drain);
 }
 
-static bool mk_vnet_host_owns_ipv6(struct net *net, struct sk_buff *skb, bool drain, int dif)
+static bool mk_vnet_host_owns_ipv6(struct sk_buff *skb, bool drain)
 {
+	const struct net_device *dev = skb->dev;
 	const struct ipv6hdr *ip6h;
 	const struct tcphdr *th;
 	const struct udphdr *uh;
+	struct tcphdr _th;
+	struct udphdr _uh;
 	u8 proto;
 	int off;
 
 	if (!pskb_may_pull(skb, sizeof(*ip6h)))
 		return true;
 	ip6h = ipv6_hdr(skb);
-	if (ip6h->version != 6 || !ipv6_chk_addr(net, &ip6h->daddr, skb->dev, 1))
+	if (ip6h->version != 6 ||
+	    !ipv6_chk_addr(dev_net(dev), &ip6h->daddr, dev, 1))
 		return true;
-	off = mk_vnet_l4_6(skb, 0, &proto);
+	off = mk_vnet_ipv6_l4(skb, 0, ip6h, &proto);
 	if (off < 0)
 		return true;
 
 	switch (proto) {
 	case IPPROTO_TCP:
-		if (!pskb_may_pull(skb, off + sizeof(*th)))
+		th = skb_header_pointer(skb, off, sizeof(_th), &_th);
+		if (!th)
 			return true;
-		ip6h = ipv6_hdr(skb);
-		th = (const struct tcphdr *)(skb->data + off);
-		return mk_vnet_host_owns6(net, IPPROTO_TCP, &ip6h->saddr, th->source,
-					  &ip6h->daddr, th->dest, th->syn && !th->ack, drain, dif);
+		return mk_vnet_host_owns6(dev, IPPROTO_TCP,
+					  &ip6h->saddr, th->source,
+					  &ip6h->daddr, th->dest,
+					  th->syn && !th->ack, drain);
 	case IPPROTO_UDP:
-		if (!pskb_may_pull(skb, off + sizeof(*uh)))
+		uh = skb_header_pointer(skb, off, sizeof(_uh), &_uh);
+		if (!uh)
 			return true;
-		ip6h = ipv6_hdr(skb);
-		uh = (const struct udphdr *)(skb->data + off);
-		return mk_vnet_host_owns6(net, IPPROTO_UDP, &ip6h->saddr, uh->source,
-					  &ip6h->daddr, uh->dest, false, drain, dif);
+		return mk_vnet_host_owns6(dev, IPPROTO_UDP,
+					  &ip6h->saddr, uh->source,
+					  &ip6h->daddr, uh->dest, false, drain);
 	case IPPROTO_ICMPV6:
-		return mk_vnet_host_owns_icmp6(net, skb, off, drain, dif);
+		return mk_vnet_host_owns_icmp6(skb, off, drain);
 	}
 	return true;
 }
@@ -489,15 +477,12 @@ static bool mk_vnet_host_owns_ipv6(struct net *net, struct sk_buff *skb, bool dr
 
 static bool mk_vnet_host_owns(struct sk_buff *skb, bool drain)
 {
-	struct net *net = dev_net(skb->dev);
-	int dif = skb->dev->ifindex;
-
 	switch (skb->protocol) {
 	case htons(ETH_P_IP):
-		return mk_vnet_host_owns_ipv4(net, skb, drain, dif);
+		return mk_vnet_host_owns_ipv4(skb, drain);
 #if IS_ENABLED(CONFIG_IPV6)
 	case htons(ETH_P_IPV6):
-		return mk_vnet_host_owns_ipv6(net, skb, drain, dif);
+		return mk_vnet_host_owns_ipv6(skb, drain);
 #endif
 	}
 	return true;
@@ -584,8 +569,8 @@ static int mk_vnet_route4(struct net_device *lower, struct sk_buff *skb)
 static int mk_vnet_route6(struct net_device *lower, struct sk_buff *skb)
 {
 	struct net *net = dev_net(lower);
-	const struct ipv6hdr *ip6h;
 	const struct in6_addr *nexthop;
+	const struct ipv6hdr *ip6h;
 	struct neighbour *neigh;
 	struct dst_entry *dst;
 	struct flowi6 fl6;
@@ -615,9 +600,7 @@ static int mk_vnet_route6(struct net_device *lower, struct sk_buff *skb)
 	if (skb_cow_head(skb, LL_RESERVED_SPACE(lower)))
 		return -ENOMEM;
 	nexthop = rt6_nexthop(dst_rt6_info(dst), &ipv6_hdr(skb)->daddr);
-	neigh = __ipv6_neigh_lookup_noref(lower, nexthop);
-	if (!neigh)
-		neigh = __neigh_create(&nd_tbl, nexthop, lower, false);
+	neigh = ip_neigh_gw6(lower, nexthop);
 	if (IS_ERR(neigh))
 		return PTR_ERR(neigh);
 	neigh_output(neigh, skb, false);
@@ -625,7 +608,8 @@ static int mk_vnet_route6(struct net_device *lower, struct sk_buff *skb)
 }
 #endif
 
-static void mk_vnet_route(struct mk_vnet *vn, struct net_device *lower, struct sk_buff *skb)
+static void mk_vnet_route(struct mk_vnet *vn, struct net_device *lower,
+			  struct sk_buff *skb)
 {
 	int ret = -EPROTONOSUPPORT;
 
@@ -641,7 +625,7 @@ static void mk_vnet_route(struct mk_vnet *vn, struct net_device *lower, struct s
 #endif
 	}
 	if (ret) {
-		vn->ndev->stats.rx_dropped++;
+		dev_core_stats_rx_dropped_inc(vn->ndev);
 		kfree_skb(skb);
 	}
 }
@@ -653,7 +637,7 @@ static void mk_vnet_receive(struct mk_vnet *vn, struct sk_buff *skb,
 
 	/* The header's checksum offsets count from the Ethernet header */
 	if (virtio_net_hdr_to_skb(skb, hdr, true)) {
-		vn->ndev->stats.rx_frame_errors++;
+		DEV_STATS_INC(vn->ndev, rx_frame_errors);
 		kfree_skb(skb);
 		return;
 	}
@@ -672,62 +656,66 @@ static void mk_vnet_receive(struct mk_vnet *vn, struct sk_buff *skb,
  * A frame from the spawn's TX ring: linear, or for a segmented one the
  * headers in the skb head and the payload in pages
  */
-static struct sk_buff *mk_vnet_pull_skb(struct mk_vnet *vn,
-					const struct vringh_kiov *iov, u32 len)
+static struct sk_buff *mk_vnet_build_skb(struct mk_vnet *vn,
+					 struct iov_iter *iter)
 {
-	u32 headlen = len > ETH_FRAME_LEN ? MK_VNET_HEADLEN : len;
-	u32 off = MK_VNET_HDR_LEN + headlen;
+	size_t len = iov_iter_count(iter);
 	struct sk_buff *skb;
-	int i, err;
+	size_t headlen;
+	int err;
 
-	if (len == headlen) {
+	if (len <= ETH_FRAME_LEN) {
+		headlen = len;
 		skb = napi_alloc_skb(&vn->napi, headlen);
+		if (!skb)
+			return NULL;
 	} else {
+		headlen = MK_VNET_HEADLEN;
 		/*
 		 * Few large fragments: a device that forwards the frame maps
 		 * each of them for DMA.
 		 */
-		skb = alloc_skb_with_frags(NET_SKB_PAD + NET_IP_ALIGN + headlen, len - headlen,
-					   PAGE_ALLOC_COSTLY_ORDER, &err, GFP_ATOMIC);
-		if (skb)
-			skb_reserve(skb, NET_SKB_PAD + NET_IP_ALIGN);
+		skb = alloc_skb_with_frags(NET_SKB_PAD + NET_IP_ALIGN + headlen,
+					   len - headlen,
+					   PAGE_ALLOC_COSTLY_ORDER, &err,
+					   GFP_ATOMIC);
+		if (!skb)
+			return NULL;
+		skb_reserve(skb, NET_SKB_PAD + NET_IP_ALIGN);
 	}
-	if (!skb)
-		return NULL;
-	mk_vnet_copy_from(iov, MK_VNET_HDR_LEN, skb_put(skb, headlen), headlen);
-
-	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
-		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
-
-		mk_vnet_copy_from(iov, off, skb_frag_address(frag), skb_frag_size(frag));
-		off += skb_frag_size(frag);
-	}
+	skb_put(skb, headlen);
 	skb->data_len = len - headlen;
-	skb->len = len;
+	skb->len += skb->data_len;
+
+	if (skb_copy_datagram_from_iter(skb, 0, iter, len)) {
+		kfree_skb(skb);
+		return NULL;
+	}
 	return skb;
 }
 
 static void mk_vnet_poll_one(struct mk_vnet *vn, struct vringh_kiov *iov)
 {
+	size_t len = vringh_kiov_length(iov);
 	struct net_device *ndev = vn->ndev;
 	struct virtio_net_hdr_mrg_rxbuf hdr;
-	size_t total = vringh_kiov_length(iov);
+	struct iov_iter iter;
 	struct sk_buff *skb;
-	u32 len;
 
-	if (total < MK_VNET_HDR_LEN + ETH_HLEN || total > MK_VNET_HDR_LEN + vn->max_frame) {
-		ndev->stats.rx_length_errors++;
+	iov_iter_kvec(&iter, ITER_SOURCE, iov->iov, iov->used, len);
+	if (!copy_from_iter_full(&hdr, MK_VNET_HDR_LEN, &iter) ||
+	    iov_iter_count(&iter) < ETH_HLEN ||
+	    iov_iter_count(&iter) > vn->max_frame) {
+		DEV_STATS_INC(ndev, rx_length_errors);
 		return;
 	}
-	len = total - MK_VNET_HDR_LEN;
-	mk_vnet_copy_from(iov, 0, &hdr, MK_VNET_HDR_LEN);
-	dev_sw_netstats_rx_add(ndev, len);
+	dev_sw_netstats_rx_add(ndev, iov_iter_count(&iter));
 
-	skb = mk_vnet_pull_skb(vn, iov, len);
+	skb = mk_vnet_build_skb(vn, &iter);
 	if (skb)
 		mk_vnet_receive(vn, skb, &hdr.hdr);
 	else
-		ndev->stats.rx_dropped++;
+		dev_core_stats_rx_dropped_inc(ndev);
 }
 
 static int mk_vnet_poll(struct napi_struct *napi, int budget)
@@ -747,10 +735,9 @@ static int mk_vnet_poll(struct napi_struct *napi, int budget)
 
 	mk_vnet_complete(vn, &vn->tx, MK_VNET_TXQ);
 
-	if (done < budget && napi_complete_done(napi, done)) {
-		if (!vringh_notify_enable_kern(&vn->tx.vrh))
-			napi_schedule(napi);
-	}
+	if (done < budget && napi_complete_done(napi, done) &&
+	    !vringh_notify_enable_kern(&vn->tx.vrh))
+		napi_schedule(napi);
 	return done;
 }
 
@@ -770,9 +757,9 @@ static netdev_features_t mk_vnet_fix_features(struct net_device *ndev,
 }
 
 static const struct net_device_ops mk_vnet_ops = {
-	.ndo_start_xmit = mk_vnet_xmit,
-	.ndo_get_stats64 = dev_get_tstats64,
-	.ndo_fix_features = mk_vnet_fix_features,
+	.ndo_start_xmit		= mk_vnet_xmit,
+	.ndo_get_stats64	= dev_get_tstats64,
+	.ndo_fix_features	= mk_vnet_fix_features,
 };
 
 static void mk_vnet_detach(struct mk_vnet *vn)
@@ -796,12 +783,12 @@ static int mk_vnet_attach(struct mk_vnet *vn, struct net_device *lower,
 
 	if (lower->type != ARPHRD_ETHER || (lower->flags & IFF_LOOPBACK) ||
 	    lower->rtnl_link_ops == &mk_vnet_link_ops) {
-		NL_SET_ERR_MSG(extack, "Cannot steer from this device");
+		NL_SET_ERR_MSG_MOD(extack, "Cannot steer from this device");
 		return -EINVAL;
 	}
 	ret = netdev_rx_handler_register(lower, mk_vnet_handle_frame, vn);
 	if (ret) {
-		NL_SET_ERR_MSG(extack, "Device already has a receive handler");
+		NL_SET_ERR_MSG_MOD(extack, "Device already has a receive handler");
 		return ret;
 	}
 	netdev_hold(lower, &vn->lower_tracker, GFP_KERNEL);
@@ -818,7 +805,8 @@ static const struct nla_policy mk_vnet_policy[IFLA_MK_VNET_MAX + 1] = {
 };
 
 static int mk_vnet_changelink(struct net_device *ndev, struct nlattr *tb[],
-			      struct nlattr *data[], struct netlink_ext_ack *extack)
+			      struct nlattr *data[],
+			      struct netlink_ext_ack *extack)
 {
 	struct mk_vnet *vn = netdev_priv(ndev);
 	struct net_device *lower = NULL;
@@ -826,19 +814,19 @@ static int mk_vnet_changelink(struct net_device *ndev, struct nlattr *tb[],
 
 	if (!data)
 		return 0;
-	if (data[IFLA_MK_VNET_DRAIN])
-		WRITE_ONCE(vn->drain, nla_get_u8(data[IFLA_MK_VNET_DRAIN]));
-	if (!data[IFLA_MK_VNET_LOWER])
-		return 0;
-	ifindex = nla_get_u32(data[IFLA_MK_VNET_LOWER]);
+	ifindex = nla_get_u32_default(data[IFLA_MK_VNET_LOWER], 0);
 	if (ifindex) {
 		lower = __dev_get_by_index(dev_net(ndev), ifindex);
 		if (!lower) {
-			NL_SET_ERR_MSG_ATTR(extack, data[IFLA_MK_VNET_LOWER], "Unknown device");
+			NL_SET_ERR_MSG_ATTR(extack, data[IFLA_MK_VNET_LOWER],
+					    "Unknown device");
 			return -ENODEV;
 		}
 	}
-	if (lower == rtnl_dereference(vn->lower))
+
+	if (data[IFLA_MK_VNET_DRAIN])
+		WRITE_ONCE(vn->drain, nla_get_u8(data[IFLA_MK_VNET_DRAIN]));
+	if (!data[IFLA_MK_VNET_LOWER] || lower == rtnl_dereference(vn->lower))
 		return 0;
 	mk_vnet_detach(vn);
 	return lower ? mk_vnet_attach(vn, lower, extack) : 0;
@@ -859,17 +847,18 @@ static int mk_vnet_fill_info(struct sk_buff *skb, const struct net_device *ndev)
 	return nla_put_u8(skb, IFLA_MK_VNET_DRAIN, READ_ONCE(vn->drain));
 }
 
-/* Without setup or alloc, rtnetlink neither creates nor deletes these devices */
+/* Without setup or alloc, rtnetlink can neither create nor delete these */
 static struct rtnl_link_ops mk_vnet_link_ops = {
-	.kind = "mk_vnet",
-	.maxtype = IFLA_MK_VNET_MAX,
-	.policy = mk_vnet_policy,
-	.changelink = mk_vnet_changelink,
-	.get_size = mk_vnet_get_size,
-	.fill_info = mk_vnet_fill_info,
+	.kind		= "mk_vnet",
+	.maxtype	= IFLA_MK_VNET_MAX,
+	.policy		= mk_vnet_policy,
+	.changelink	= mk_vnet_changelink,
+	.get_size	= mk_vnet_get_size,
+	.fill_info	= mk_vnet_fill_info,
 };
 
-static int mk_vnet_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
+static int mk_vnet_netdev_event(struct notifier_block *nb, unsigned long event,
+				void *ptr)
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 
@@ -880,7 +869,7 @@ static int mk_vnet_netdev_event(struct notifier_block *nb, unsigned long event, 
 }
 
 static struct notifier_block mk_vnet_notifier = {
-	.notifier_call = mk_vnet_netdev_event,
+	.notifier_call	= mk_vnet_netdev_event,
 };
 
 static int mk_vnet_bind(struct mk_virtio_hdev *hdev)
@@ -893,14 +882,16 @@ static int mk_vnet_bind(struct mk_virtio_hdev *hdev)
 	if (!ndev)
 		return -ENOMEM;
 
-	snprintf(ndev->name, IFNAMSIZ, "mk-%.9s-%u", hdev->instance->name, hdev->index);
+	snprintf(ndev->name, IFNAMSIZ, "mk-%.9s-%u", hdev->instance->name,
+		 hdev->index);
 	ndev->netdev_ops = &mk_vnet_ops;
 	ndev->rtnl_link_ops = &mk_vnet_link_ops;
 	/* The instance and the device it steers from are in this one */
 	ndev->netns_immutable = true;
 	ndev->max_mtu = ETH_DATA_LEN;
 	ndev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
-	ndev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_TSO | NETIF_F_TSO6;
+	ndev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_TSO |
+			    NETIF_F_TSO6;
 	ndev->features = ndev->hw_features;
 	eth_hw_addr_random(ndev);
 	memcpy(hdev->entry->config, ndev->dev_addr, ETH_ALEN);
@@ -957,16 +948,20 @@ static int mk_vnet_queue_init(struct mk_vnet *vn, struct mk_vnet_queue *q,
 	q->kvec = kcalloc(vr->num, sizeof(*q->kvec), GFP_KERNEL);
 	q->used = kcalloc(vr->num, sizeof(*q->used), GFP_KERNEL);
 	if (!q->kvec || !q->used) {
-		mk_vnet_queue_cleanup(q);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_cleanup;
 	}
-	vringh_init_kern(&q->vrh, mk_vnet_negotiated(vn), vr->num, true,
-			 vr->desc, vr->avail, vr->used);
+	ret = vringh_init_kern(&q->vrh, mk_vnet_negotiated(vn), vr->num, true,
+			       vr->desc, vr->avail, vr->used);
+	if (ret)
+		goto err_cleanup;
 	vringh_kiov_init(&q->iov, q->kvec, vr->num);
 	q->instance = vn->hdev->instance;
-	q->nused = 0;
-	q->broken = false;
 	return 0;
+
+err_cleanup:
+	mk_vnet_queue_cleanup(q);
+	return ret;
 }
 
 static int mk_vnet_start(struct mk_virtio_hdev *hdev)
@@ -986,9 +981,11 @@ static int mk_vnet_start(struct mk_virtio_hdev *hdev)
 	vn->started = true;
 	spin_unlock_bh(&vn->rx_lock);
 
-	vn->max_frame = mk_vnet_negotiated(vn) & (BIT_ULL(VIRTIO_NET_F_HOST_TSO4) |
-						  BIT_ULL(VIRTIO_NET_F_HOST_TSO6)) ?
-			GSO_LEGACY_MAX_SIZE + ETH_HLEN : ETH_FRAME_LEN;
+	if (mk_vnet_negotiated(vn) & (BIT_ULL(VIRTIO_NET_F_HOST_TSO4) |
+				      BIT_ULL(VIRTIO_NET_F_HOST_TSO6)))
+		vn->max_frame = GSO_LEGACY_MAX_SIZE + ETH_HLEN;
+	else
+		vn->max_frame = ETH_FRAME_LEN;
 	rtnl_lock();
 	netdev_update_features(vn->ndev);
 	rtnl_unlock();
@@ -1010,7 +1007,7 @@ static void mk_vnet_stop(struct mk_virtio_hdev *hdev)
 	netif_carrier_off(vn->ndev);
 	netif_stop_queue(vn->ndev);
 	napi_disable(&vn->napi);
-	/* Letting the rings go may sleep, so a transmit is kept off them first */
+	/* Letting the rings go may sleep, so keep transmits off them first */
 	spin_lock_bh(&vn->rx_lock);
 	vn->started = false;
 	spin_unlock_bh(&vn->rx_lock);
@@ -1030,14 +1027,14 @@ static void mk_vnet_kick(struct mk_virtio_hdev *hdev, unsigned int queue)
 }
 
 static struct mk_virtio_backend mk_vnet_backend = {
-	.device_id = VIRTIO_ID_NET,
-	.name = "mk_vnet",
-	.features = MK_VNET_FEATURES,
-	.bind = mk_vnet_bind,
-	.unbind = mk_vnet_unbind,
-	.start = mk_vnet_start,
-	.stop = mk_vnet_stop,
-	.kick = mk_vnet_kick,
+	.device_id	= VIRTIO_ID_NET,
+	.name		= "mk_vnet",
+	.features	= MK_VNET_FEATURES,
+	.bind		= mk_vnet_bind,
+	.unbind		= mk_vnet_unbind,
+	.start		= mk_vnet_start,
+	.stop		= mk_vnet_stop,
+	.kick		= mk_vnet_kick,
 };
 
 static int __init mk_vnet_init(void)
