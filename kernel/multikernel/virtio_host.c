@@ -6,16 +6,23 @@
  * the status handshake with its drivers, and the backends that serve the
  * devices.
  */
+#include <linux/cleanup.h>
+#include <linux/container_of.h>
+#include <linux/err.h>
+#include <linux/export.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/irqdomain.h>
-#include <linux/kernel.h>
-#include <linux/module.h>
+#include <linux/list.h>
+#include <linux/log2.h>
+#include <linux/minmax.h>
+#include <linux/multikernel.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_ring.h>
-#include <linux/multikernel.h>
 #include <uapi/linux/multikernel_virtio.h>
 #include "internal.h"
 
@@ -58,14 +65,19 @@ static DEFINE_MUTEX(mk_virtio_mutex);
 static LIST_HEAD(mk_virtio_backends);
 static LIST_HEAD(mk_virtio_hosts);
 
+static struct mk_virtio_entry *mk_virtio_table_entry(struct mk_virtio_table *table,
+						     unsigned int i)
+{
+	return (void *)table + MK_VIRTIO_ENTRY_OFFSET(i);
+}
+
 static irqreturn_t mk_virtio_kick_irq(int irq, void *data)
 {
 	struct mk_virtio_kick *kick = data;
 
 	/* Backends keep what a kick looks at under RCU */
-	rcu_read_lock();
+	guard(rcu)();
 	kick->hdev->backend->kick(kick->hdev, kick->queue);
-	rcu_read_unlock();
 	return IRQ_HANDLED;
 }
 
@@ -159,9 +171,7 @@ static void mk_virtio_hdev_ctrl(struct mk_virtio_hdev *hdev)
 {
 	struct mk_virtio_entry *e = hdev->entry;
 	u32 seq = READ_ONCE(e->req_seq);
-	u32 status;
-
-	status = READ_ONCE(e->status);
+	u32 status = READ_ONCE(e->status);
 
 	if (xchg(&e->config_written, 0) && hdev->backend &&
 	    hdev->backend->config_written)
@@ -177,9 +187,8 @@ static void mk_virtio_hdev_ctrl(struct mk_virtio_hdev *hdev)
 			mk_virtio_hdev_start(hdev);
 	}
 
-	/* The driver reads status after it sees the ack */
-	smp_wmb();
-	WRITE_ONCE(e->ack_seq, seq);
+	/* Pairs with smp_rmb() in mk_virtio_sync(), which then reads status */
+	smp_store_release(&e->ack_seq, seq);
 }
 
 static irqreturn_t mk_virtio_ctrl_irq(int irq, void *data)
@@ -191,6 +200,11 @@ static irqreturn_t mk_virtio_ctrl_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/**
+ * mk_virtio_hdev_call() - Interrupt the driver for a queue
+ * @hdev: The device
+ * @queue: The queue with new used buffers
+ */
 void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue)
 {
 	if (queue < MK_VIRTIO_LINE_CTRL)
@@ -198,29 +212,33 @@ void mk_virtio_hdev_call(struct mk_virtio_hdev *hdev, unsigned int queue)
 }
 EXPORT_SYMBOL_GPL(mk_virtio_hdev_call);
 
+/**
+ * mk_virtio_hdev_config_call() - Tell the driver that config space changed
+ * @hdev: The device
+ */
 void mk_virtio_hdev_config_call(struct mk_virtio_hdev *hdev)
 {
 	mk_doorbell_ring(hdev->instance, hdev->line + MK_VIRTIO_LINE_CTRL);
 }
 EXPORT_SYMBOL_GPL(mk_virtio_hdev_config_call);
 
-static int mk_virtio_vring_part(struct mk_virtio_hdev *hdev,
-				struct mk_virtio_vring *ring, unsigned int i,
-				u64 addr, size_t len, void **va)
+static void *mk_virtio_vring_pin(struct mk_virtio_hdev *hdev,
+				 struct mk_virtio_vring *ring, unsigned int i,
+				 u64 addr, size_t len)
 {
 	struct mk_grant_pin *pin;
 
 	pin = mk_grant_pin(hdev->instance, addr, len);
 	if (IS_ERR(pin))
-		return PTR_ERR(pin);
+		return ERR_CAST(pin);
 	ring->pins[i] = pin;
-	scoped_guard(rcu)
-		*va = mk_grant_va(hdev->instance, addr, len);
-	return 0;
+
+	guard(rcu)();
+	return mk_grant_va(hdev->instance, addr, len);
 }
 
 /**
- * mk_virtio_vring_get - Find a queue's split ring in the instance's memory
+ * mk_virtio_vring_get() - Find a queue's split ring in the instance's memory
  * @hdev: The device
  * @queue: The queue
  * @ring: Filled with the ring's size and addresses here
@@ -230,40 +248,54 @@ static int mk_virtio_vring_part(struct mk_virtio_hdev *hdev,
  *
  * Return: 0, -ENXIO if the driver has not set the queue up, -EFAULT if
  * the ring is not in the instance's memory, or -EBUSY if that memory is
- * being taken back
+ * being taken back.
  */
 int mk_virtio_vring_get(struct mk_virtio_hdev *hdev, unsigned int queue,
 			struct mk_virtio_vring *ring)
 {
 	struct mk_virtio_queue *q = &hdev->entry->queues[queue];
 	u32 num = READ_ONCE(q->num);
-	struct vring *vr = &ring->vr;
-	int ret;
+	void *desc, *avail, *used;
 
 	memset(ring, 0, sizeof(*ring));
 	if (!READ_ONCE(q->enable) || !num || num > 32768 || !is_power_of_2(num))
 		return -ENXIO;
 
-	vr->num = num;
-	ret = mk_virtio_vring_part(hdev, ring, 0, READ_ONCE(q->desc),
-				   num * sizeof(struct vring_desc), (void **)&vr->desc);
-	if (!ret)
-		ret = mk_virtio_vring_part(hdev, ring, 1, READ_ONCE(q->avail),
-					   sizeof(struct vring_avail) +
-					   (num + 1) * sizeof(__virtio16),
-					   (void **)&vr->avail);
-	if (!ret)
-		ret = mk_virtio_vring_part(hdev, ring, 2, READ_ONCE(q->used),
-					   sizeof(struct vring_used) +
-					   num * sizeof(struct vring_used_elem) +
-					   sizeof(__virtio16),
-					   (void **)&vr->used);
-	if (ret)
+	/* Both rings end with an event index */
+	desc = mk_virtio_vring_pin(hdev, ring, 0, READ_ONCE(q->desc),
+				   num * sizeof(struct vring_desc));
+	if (IS_ERR(desc))
+		return PTR_ERR(desc);
+
+	avail = mk_virtio_vring_pin(hdev, ring, 1, READ_ONCE(q->avail),
+				    sizeof(struct vring_avail) +
+				    (num + 1) * sizeof(__virtio16));
+	if (IS_ERR(avail)) {
 		mk_virtio_vring_put(ring);
-	return ret;
+		return PTR_ERR(avail);
+	}
+
+	used = mk_virtio_vring_pin(hdev, ring, 2, READ_ONCE(q->used),
+				   sizeof(struct vring_used) +
+				   num * sizeof(struct vring_used_elem) +
+				   sizeof(__virtio16));
+	if (IS_ERR(used)) {
+		mk_virtio_vring_put(ring);
+		return PTR_ERR(used);
+	}
+
+	ring->vr.num = num;
+	ring->vr.desc = desc;
+	ring->vr.avail = avail;
+	ring->vr.used = used;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(mk_virtio_vring_get);
 
+/**
+ * mk_virtio_vring_put() - Let go of a ring from mk_virtio_vring_get()
+ * @ring: The ring, which may be empty
+ */
 void mk_virtio_vring_put(struct mk_virtio_vring *ring)
 {
 	unsigned int i;
@@ -284,68 +316,60 @@ static const struct mk_virtio_backend *mk_virtio_find_backend(u32 device_id)
 	return NULL;
 }
 
+/**
+ * mk_virtio_register_backend() - Serve every device of one virtio device id
+ * @backend: The backend, whose device_id is the id
+ *
+ * Binds the devices with that id that nothing serves yet, and those of
+ * instances to come.
+ *
+ * Return: 0, or -EEXIST if the id has a backend.
+ */
 int mk_virtio_register_backend(struct mk_virtio_backend *backend)
 {
 	struct mk_virtio_host *host;
 	unsigned int i;
 
-	mutex_lock(&mk_virtio_mutex);
-	if (mk_virtio_find_backend(backend->device_id)) {
-		mutex_unlock(&mk_virtio_mutex);
+	guard(mutex)(&mk_virtio_mutex);
+	if (mk_virtio_find_backend(backend->device_id))
 		return -EEXIST;
-	}
+
 	list_add_tail(&backend->list, &mk_virtio_backends);
 	list_for_each_entry(host, &mk_virtio_hosts, list) {
+		guard(mutex)(&host->lock);
 		for (i = 0; i < host->num_devs; i++) {
 			struct mk_virtio_hdev *hdev = &host->devs[i];
 
-			if (hdev->backend || hdev->device_id != backend->device_id)
-				continue;
-			mutex_lock(&host->lock);
-			mk_virtio_hdev_bind(hdev, backend);
-			mutex_unlock(&host->lock);
+			if (!hdev->backend && hdev->device_id == backend->device_id)
+				mk_virtio_hdev_bind(hdev, backend);
 		}
 	}
-	mutex_unlock(&mk_virtio_mutex);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mk_virtio_register_backend);
 
+/**
+ * mk_virtio_unregister_backend() - Undo mk_virtio_register_backend()
+ * @backend: The backend, unbound from all its devices on return
+ */
 void mk_virtio_unregister_backend(struct mk_virtio_backend *backend)
 {
 	struct mk_virtio_host *host;
 	unsigned int i;
 
-	mutex_lock(&mk_virtio_mutex);
+	guard(mutex)(&mk_virtio_mutex);
 	list_for_each_entry(host, &mk_virtio_hosts, list) {
-		mutex_lock(&host->lock);
+		guard(mutex)(&host->lock);
 		for (i = 0; i < host->num_devs; i++)
 			if (host->devs[i].backend == backend)
 				mk_virtio_hdev_unbind(&host->devs[i]);
-		mutex_unlock(&host->lock);
 	}
 	list_del(&backend->list);
-	mutex_unlock(&mk_virtio_mutex);
 }
 EXPORT_SYMBOL_GPL(mk_virtio_unregister_backend);
 
-/**
- * mk_virtio_claim() - Bind a backend to one named device of an instance
- * @instance: The instance the device belongs to
- * @name: The device's name in the instance's overlay
- * @backend: A backend outside the device id registry
- * @priv: What the backend's callbacks find in the device's priv
- *
- * The backend registered for the device's id gives way to the claim until
- * the driver has touched the device: claiming is how a device is chosen
- * to be served by something else.
- *
- * Returns: 0, -ENODEV if the instance has no such device, -EBUSY if
- * another claim holds it or its driver is already at work, or -EIO if the
- * backend's bind failed.
- */
-int mk_virtio_claim(struct mk_instance *instance, const char *name,
-		    const struct mk_virtio_backend *backend, void *priv)
+static int mk_virtio_claim(struct mk_instance *instance, const char *name,
+			   const struct mk_virtio_backend *backend, void *priv)
 {
 	struct mk_virtio_host *host;
 	unsigned int i;
@@ -354,6 +378,7 @@ int mk_virtio_claim(struct mk_instance *instance, const char *name,
 	host = instance->virtio_host;
 	if (!host)
 		return -ENODEV;
+
 	for (i = 0; i < host->num_devs; i++) {
 		struct mk_virtio_hdev *hdev = &host->devs[i];
 
@@ -380,7 +405,13 @@ int mk_virtio_claim(struct mk_instance *instance, const char *name,
  * @backend: A backend outside the device id registry
  * @priv: What the backend's callbacks find in the device's priv
  *
- * Returns: as mk_virtio_claim(), and -ENODEV if there is no such instance.
+ * The backend registered for the device's id gives way to the claim until
+ * the driver has touched the device: claiming is how a device is chosen
+ * to be served by something else.
+ *
+ * Return: 0, -ENODEV if there is no such instance or device, -EBUSY if
+ * another claim holds it or its driver is already at work, or -EIO if the
+ * backend's bind failed.
  */
 int mk_virtio_claim_by_name(const char *instance, const char *device,
 			    const struct mk_virtio_backend *backend, void *priv)
@@ -401,7 +432,7 @@ int mk_virtio_claim_by_name(const char *instance, const char *device,
 EXPORT_SYMBOL_GPL(mk_virtio_claim_by_name);
 
 /**
- * mk_virtio_unclaim() - Undo mk_virtio_claim()
+ * mk_virtio_unclaim() - Undo mk_virtio_claim_by_name()
  * @backend: The backend that claimed
  * @priv: The priv it claimed with
  *
@@ -428,62 +459,71 @@ void mk_virtio_unclaim(const struct mk_virtio_backend *backend, void *priv)
 }
 EXPORT_SYMBOL_GPL(mk_virtio_unclaim);
 
+static int mk_virtio_ctrl_irq_on(struct mk_virtio_host *host, unsigned int i)
+{
+	struct mk_virtio_hdev *hdev = &host->devs[i];
+	unsigned int irq;
+	int ret;
+
+	irq = mk_doorbell_irq(host->instance, hdev->line + MK_VIRTIO_LINE_CTRL, NULL);
+	if (!irq)
+		return -ENOMEM;
+
+	ret = request_threaded_irq(irq, NULL, mk_virtio_ctrl_irq, IRQF_ONESHOT,
+				   "mk-virtio-ctrl", hdev);
+	if (ret) {
+		irq_dispose_mapping(irq);
+		return ret;
+	}
+	host->ctrl_irqs[i] = irq;
+	return 0;
+}
+
+/* On failure, what is there goes with the instance */
 static int mk_virtio_host_create(struct mk_instance *instance)
 {
-	struct mk_virtio_table *table = instance->virtio_table;
+	const struct mk_virtio_backend *backend;
 	struct mk_virtio_host *host;
 	struct mk_virtio_dev *vdev;
 	unsigned int i;
+	int ret;
 
 	host = kzalloc_obj(*host, GFP_KERNEL);
 	if (!host)
 		return -ENOMEM;
-	mutex_init(&host->lock);
 
+	mutex_init(&host->lock);
 	host->instance = instance;
-	host->num_devs = instance->virtio_device_count;
-	for (i = 0; i < host->num_devs; i++) {
-		struct mk_virtio_hdev *hdev = &host->devs[i];
+	list_for_each_entry(vdev, &instance->virtio_devices, list) {
+		struct mk_virtio_hdev *hdev = &host->devs[host->num_devs];
 
 		hdev->instance = instance;
-		hdev->entry = (void *)table + MK_VIRTIO_ENTRY_OFFSET(i);
-		hdev->index = i;
-	}
-	i = 0;
-	list_for_each_entry(vdev, &instance->virtio_devices, list) {
-		host->devs[i].device_id = vdev->device_id;
-		host->devs[i].line = vdev->db_block * MK_DOORBELL_BLOCK;
-		host->devs[i].num_queues = min_t(u32, vdev->num_queues,
-						 MK_VIRTIO_MAX_QUEUES);
-		strscpy(host->devs[i++].name, vdev->name);
+		hdev->entry = mk_virtio_table_entry(instance->virtio_table,
+						    host->num_devs);
+		hdev->device_id = vdev->device_id;
+		hdev->index = host->num_devs;
+		hdev->line = vdev->db_block * MK_DOORBELL_BLOCK;
+		hdev->num_queues = min(vdev->num_queues, MK_VIRTIO_MAX_QUEUES);
+		strscpy(hdev->name, vdev->name);
+		host->num_devs++;
 	}
 
-	mutex_lock(&mk_virtio_mutex);
-	instance->virtio_host = host;
-	list_add_tail(&host->list, &mk_virtio_hosts);
-	mutex_lock(&host->lock);
-	for (i = 0; i < host->num_devs; i++) {
-		const struct mk_virtio_backend *backend =
-			mk_virtio_find_backend(host->devs[i].device_id);
+	scoped_guard(mutex, &mk_virtio_mutex) {
+		instance->virtio_host = host;
+		list_add_tail(&host->list, &mk_virtio_hosts);
 
-		if (backend)
-			mk_virtio_hdev_bind(&host->devs[i], backend);
-	}
-	mutex_unlock(&host->lock);
-	mutex_unlock(&mk_virtio_mutex);
-
-	for (i = 0; i < host->num_devs; i++) {
-		unsigned int irq = mk_doorbell_irq(instance, host->devs[i].line +
-						   MK_VIRTIO_LINE_CTRL, NULL);
-
-		if (!irq)
-			return -ENOMEM;
-		if (request_threaded_irq(irq, NULL, mk_virtio_ctrl_irq, IRQF_ONESHOT,
-					 "mk-virtio-ctrl", &host->devs[i])) {
-			irq_dispose_mapping(irq);
-			return -ENOMEM;
+		guard(mutex)(&host->lock);
+		for (i = 0; i < host->num_devs; i++) {
+			backend = mk_virtio_find_backend(host->devs[i].device_id);
+			if (backend)
+				mk_virtio_hdev_bind(&host->devs[i], backend);
 		}
-		host->ctrl_irqs[i] = irq;
+	}
+
+	for (i = 0; i < host->num_devs; i++) {
+		ret = mk_virtio_ctrl_irq_on(host, i);
+		if (ret)
+			return ret;
 	}
 	return 0;
 }
@@ -495,10 +535,10 @@ static void mk_virtio_host_stop_all(struct mk_instance *instance)
 
 	if (!host)
 		return;
-	mutex_lock(&host->lock);
+
+	guard(mutex)(&host->lock);
 	for (i = 0; i < host->num_devs; i++)
 		mk_virtio_hdev_stop(&host->devs[i]);
-	mutex_unlock(&host->lock);
 }
 
 /**
@@ -515,6 +555,7 @@ void mk_virtio_memory_added(struct mk_instance *instance, phys_addr_t start,
 
 	if (!host)
 		return;
+
 	guard(mutex)(&host->lock);
 	for (i = 0; i < host->num_devs; i++) {
 		struct mk_virtio_hdev *hdev = &host->devs[i];
@@ -540,6 +581,7 @@ void mk_virtio_memory_removing(struct mk_instance *instance, phys_addr_t start,
 
 	if (!host)
 		return;
+
 	guard(mutex)(&host->lock);
 	for (i = 0; i < host->num_devs; i++) {
 		struct mk_virtio_hdev *hdev = &host->devs[i];
@@ -556,6 +598,7 @@ static void mk_virtio_host_destroy(struct mk_instance *instance)
 
 	if (!host)
 		return;
+
 	/* Before the lock its handler takes */
 	for (i = 0; i < host->num_devs; i++) {
 		if (!host->ctrl_irqs[i])
@@ -564,14 +607,13 @@ static void mk_virtio_host_destroy(struct mk_instance *instance)
 		irq_dispose_mapping(host->ctrl_irqs[i]);
 	}
 
-	mutex_lock(&mk_virtio_mutex);
-	mutex_lock(&host->lock);
-	for (i = 0; i < host->num_devs; i++)
-		mk_virtio_hdev_unbind(&host->devs[i]);
-	mutex_unlock(&host->lock);
-	list_del(&host->list);
-	instance->virtio_host = NULL;
-	mutex_unlock(&mk_virtio_mutex);
+	scoped_guard(mutex, &mk_virtio_mutex) {
+		scoped_guard(mutex, &host->lock)
+			for (i = 0; i < host->num_devs; i++)
+				mk_virtio_hdev_unbind(&host->devs[i]);
+		list_del(&host->list);
+		instance->virtio_host = NULL;
+	}
 
 	kfree(host);
 }
@@ -582,9 +624,6 @@ int mk_virtio_table_alloc(struct mk_instance *instance)
 	struct mk_virtio_dev *vdev;
 	phys_addr_t phys;
 	int i = 0;
-
-	if (instance->virtio_table)
-		return 0;
 
 	list_for_each_entry(vdev, &instance->virtio_devices, list) {
 		int block = mk_doorbell_block_alloc(instance);
@@ -610,7 +649,7 @@ int mk_virtio_table_alloc(struct mk_instance *instance)
 	table->device_instance = mk_self->id;
 
 	list_for_each_entry(vdev, &instance->virtio_devices, list) {
-		struct mk_virtio_entry *e = (void *)table + MK_VIRTIO_ENTRY_OFFSET(i);
+		struct mk_virtio_entry *e = mk_virtio_table_entry(table, i);
 		int q;
 
 		e->device_id = vdev->device_id;
@@ -656,7 +695,7 @@ void mk_virtio_table_reset(struct mk_instance *instance)
 	mk_virtio_host_stop_all(instance);
 
 	for (i = 0; i < instance->virtio_device_count; i++) {
-		struct mk_virtio_entry *e = (void *)table + MK_VIRTIO_ENTRY_OFFSET(i);
+		struct mk_virtio_entry *e = mk_virtio_table_entry(table, i);
 
 		e->driver_features = 0;
 		e->status = 0;

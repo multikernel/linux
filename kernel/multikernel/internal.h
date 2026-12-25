@@ -610,8 +610,6 @@ void mk_grant_free(struct mk_instance *instance);
 int mk_virtio_table_alloc(struct mk_instance *instance);
 void mk_virtio_table_reset(struct mk_instance *instance);
 void mk_virtio_devices_free(struct mk_instance *instance);
-int mk_virtio_claim(struct mk_instance *instance, const char *name,
-		    const struct mk_virtio_backend *backend, void *priv);
 void mk_virtio_memory_added(struct mk_instance *instance, phys_addr_t start,
 			    size_t size);
 void mk_virtio_memory_removing(struct mk_instance *instance, phys_addr_t start,
