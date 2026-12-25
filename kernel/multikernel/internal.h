@@ -610,6 +610,7 @@ int mk_virtio_create(struct mk_instance *instance, const struct mk_dt_config *co
 void mk_virtio_destroy(struct mk_instance *instance);
 void mk_virtio_reset(struct mk_instance *instance);
 unsigned int mk_virtio_table_phys(struct mk_instance *instance, phys_addr_t *phys);
+void mk_remove_host_virtio(void);
 void mk_virtio_memory_changed(struct mk_instance *instance, phys_addr_t start,
 			      size_t size);
 

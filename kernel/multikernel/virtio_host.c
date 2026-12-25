@@ -17,6 +17,9 @@
 #include <linux/log2.h>
 #include <linux/multikernel.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -709,4 +712,25 @@ unsigned int mk_virtio_table_phys(struct mk_instance *instance, phys_addr_t *phy
 
 	*phys = virt_to_phys(host->table);
 	return host->num_devs;
+}
+
+/**
+ * mk_remove_host_virtio() - Remove the virtio devices the host served
+ *
+ * For a spawn that fenced its host. The host was their device side, and
+ * their table is in its memory, which this kernel may take over as soon as
+ * the fence is done.
+ */
+void mk_remove_host_virtio(void)
+{
+	struct platform_device *pdev;
+	struct device_node *np;
+
+	for_each_compatible_node(np, NULL, "multikernel,virtio") {
+		pdev = of_find_device_by_node(np);
+		if (!pdev)
+			continue;
+		of_platform_device_destroy(&pdev->dev, NULL);
+		platform_device_put(pdev);
+	}
 }
