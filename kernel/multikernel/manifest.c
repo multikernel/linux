@@ -273,6 +273,7 @@ static int mk_reserved_add(struct mk_reserved_ranges *r, u64 base, u64 size)
 static int mk_reserved_add_instances(struct mk_reserved_ranges *r)
 {
 	struct mk_instance *instance;
+	phys_addr_t virtio_phys;
 	int id, ret = 0;
 
 	guard(mutex)(&mk_instance_mutex);
@@ -280,8 +281,8 @@ static int mk_reserved_add_instances(struct mk_reserved_ranges *r)
 		if (instance->chan.phys)
 			ret = mk_reserved_add(r, instance->chan.phys,
 					      mk_channel_size(instance->chan.tx));
-		if (!ret && instance->virtio_table)
-			ret = mk_reserved_add(r, virt_to_phys(instance->virtio_table),
+		if (!ret && mk_virtio_table_phys(instance, &virtio_phys))
+			ret = mk_reserved_add(r, virtio_phys,
 					      PAGE_ALIGN(MK_VIRTIO_TABLE_SIZE));
 		if (!ret && instance->manifest_phys)
 			ret = mk_reserved_add(r, instance->manifest_phys,
@@ -409,7 +410,7 @@ int mk_manifest_finalize(struct kimage *image)
 	struct mk_instance *instance = image->mk_instance;
 	int ret;
 
-	mk_virtio_table_reset(instance);
+	mk_virtio_reset(instance);
 	ret = mk_dt_emit_tree(instance, phys_to_virt(instance->manifest_phys),
 			      MK_MANIFEST_SIZE, mk_manifest_chosen, instance);
 	return ret == -FDT_ERR_NOSPACE ? -ENOSPC : ret;

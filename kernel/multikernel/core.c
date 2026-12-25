@@ -101,7 +101,7 @@ static void mk_instance_release(struct kref *kref)
 	if (borrows) {
 		mk_cpus_move(&instance->res, &mk_pool, &instance->res.cpus);
 	}
-	mk_virtio_devices_free(instance);
+	mk_virtio_destroy(instance);
 	mk_instance_free_memory(instance);
 	mk_grant_free(instance);
 	if (borrows)
@@ -168,7 +168,6 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 	INIT_LIST_HEAD(&instance->children);
 	INIT_LIST_HEAD(&instance->list);
 	INIT_LIST_HEAD(&instance->grant_pins);
-	INIT_LIST_HEAD(&instance->virtio_devices);
 	INIT_WORK(&instance->halted_work, mk_halted_work_fn);
 	init_swait_queue_head(&instance->chan.tx_wait);
 	kref_init(&instance->refcount);
@@ -219,7 +218,7 @@ void mk_instance_free(struct mk_instance *instance)
 	if (!instance)
 		return;
 
-	mk_virtio_devices_free(instance);
+	mk_virtio_destroy(instance);
 	mk_instance_free_channel(instance);
 	kfree(instance->host_tree);
 	kfree(instance->framebuffer);
@@ -524,25 +523,6 @@ int mk_instance_take_cpu(struct mk_instance *instance, mk_phys_cpu_t cpu_id)
 	return ret == -ENOENT ? -EBUSY : ret;
 }
 
-static int mk_instance_reserve_virtio_devices(struct mk_instance *instance,
-					      const struct mk_dt_config *config)
-{
-	struct mk_virtio_dev *vdev;
-
-	list_for_each_entry(vdev, &config->virtio_devices, list) {
-		struct mk_virtio_dev *copy = kmemdup(vdev, sizeof(*vdev), GFP_KERNEL);
-
-		if (!copy)
-			return -ENOMEM;
-		INIT_LIST_HEAD(&copy->list);
-		list_add_tail(&copy->list, &instance->virtio_devices);
-		instance->virtio_device_count++;
-	}
-	if (!instance->virtio_device_count)
-		return 0;
-	return mk_virtio_table_alloc(instance);
-}
-
 /**
  * Memory management functions for instances
  */
@@ -607,7 +587,7 @@ int mk_instance_reserve_resources(struct mk_instance *instance,
 		pr_warn("Instance %d (%s): created without its PCI devices: %d\n",
 			instance->id, instance->name, ret);
 
-	return mk_instance_reserve_virtio_devices(instance, config);
+	return mk_virtio_create(instance, config);
 }
 
 /**
@@ -749,7 +729,7 @@ static void mk_instance_cut_off(struct mk_instance *instance)
 	mk_stop_ignore(instance);
 	mk_ipi_rx_del(instance);
 	/* Not at the next boot: a backend may set its device up again before then */
-	mk_virtio_table_reset(instance);
+	mk_virtio_reset(instance);
 	mk_instance_fence_devices(instance);
 }
 

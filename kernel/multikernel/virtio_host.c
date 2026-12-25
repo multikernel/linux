@@ -15,7 +15,6 @@
 #include <linux/irqdomain.h>
 #include <linux/list.h>
 #include <linux/log2.h>
-#include <linux/minmax.h>
 #include <linux/multikernel.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
@@ -42,6 +41,7 @@ struct mk_virtio_kick {
 
 struct mk_virtio_host {
 	struct mk_instance *instance;
+	struct mk_virtio_table *table;	/* pool memory, shared with the spawn */
 	struct mutex lock;		/* start, stop and the status handshake */
 	struct list_head list;
 	/* The table is the spawn's to write, so what it says is not used */
@@ -479,14 +479,81 @@ static int mk_virtio_ctrl_irq_on(struct mk_virtio_host *host, unsigned int i)
 	return 0;
 }
 
-/* On failure, what is there goes with the instance */
-static int mk_virtio_host_create(struct mk_instance *instance)
+static struct mk_virtio_table *mk_virtio_table_alloc(void)
+{
+	struct mk_virtio_table *table;
+	phys_addr_t phys;
+
+	phys = mk_pool_mem_zalloc(MK_VIRTIO_TABLE_SIZE);
+	if (!phys)
+		return NULL;
+
+	table = phys_to_virt(phys);
+	table->magic = MK_VIRTIO_TABLE_MAGIC;
+	table->version = MK_VIRTIO_TABLE_VERSION;
+	table->entry_size = MK_VIRTIO_ENTRY_SIZE;
+	table->config_offset = offsetof(struct mk_virtio_entry, config);
+	table->config_size = MK_VIRTIO_CONFIG_SIZE;
+	table->queues_offset = offsetof(struct mk_virtio_entry, queues);
+	table->queue_size = sizeof(struct mk_virtio_queue);
+	table->device_instance = mk_self->id;
+	return table;
+}
+
+static void mk_virtio_table_free(struct mk_virtio_table *table)
+{
+	mk_pool_mem_zfree(virt_to_phys(table), MK_VIRTIO_TABLE_SIZE);
+}
+
+static int mk_virtio_host_add_dev(struct mk_virtio_host *host,
+				  const struct mk_virtio_dev *vdev)
+{
+	struct mk_virtio_hdev *hdev = &host->devs[host->num_devs];
+	struct mk_virtio_entry *e = mk_virtio_table_entry(host->table, host->num_devs);
+	unsigned int q;
+	int block;
+
+	block = mk_doorbell_block_alloc(host->instance);
+	if (block < 0)
+		return block;
+
+	e->device_id = vdev->device_id;
+	e->vendor_id = MK_VIRTIO_TABLE_MAGIC;
+	e->num_queues = vdev->num_queues;
+	e->db_block = block;
+	for (q = 0; q < vdev->num_queues; q++)
+		e->queues[q].num_max = vdev->queue_size;
+
+	hdev->instance = host->instance;
+	hdev->entry = e;
+	hdev->device_id = vdev->device_id;
+	hdev->index = host->num_devs;
+	hdev->line = block * MK_DOORBELL_BLOCK;
+	hdev->num_queues = vdev->num_queues;
+	strscpy(hdev->name, vdev->name);
+
+	host->num_devs++;
+	return 0;
+}
+
+/**
+ * mk_virtio_create() - Make the virtio devices an instance was asked with
+ * @instance: The instance, which has its channel but has not run
+ * @config: What was asked for
+ *
+ * Return: 0, also if no device was asked for, or a negative error code.
+ * mk_virtio_destroy() cleans up in either case.
+ */
+int mk_virtio_create(struct mk_instance *instance, const struct mk_dt_config *config)
 {
 	const struct mk_virtio_backend *backend;
+	const struct mk_virtio_dev *vdev;
 	struct mk_virtio_host *host;
-	struct mk_virtio_dev *vdev;
 	unsigned int i;
 	int ret;
+
+	if (list_empty(&config->virtio_devices))
+		return 0;
 
 	host = kzalloc_obj(*host, GFP_KERNEL);
 	if (!host)
@@ -494,19 +561,18 @@ static int mk_virtio_host_create(struct mk_instance *instance)
 
 	mutex_init(&host->lock);
 	host->instance = instance;
-	list_for_each_entry(vdev, &instance->virtio_devices, list) {
-		struct mk_virtio_hdev *hdev = &host->devs[host->num_devs];
-
-		hdev->instance = instance;
-		hdev->entry = mk_virtio_table_entry(instance->virtio_table,
-						    host->num_devs);
-		hdev->device_id = vdev->device_id;
-		hdev->index = host->num_devs;
-		hdev->line = vdev->db_block * MK_DOORBELL_BLOCK;
-		hdev->num_queues = min(vdev->num_queues, MK_VIRTIO_MAX_QUEUES);
-		strscpy(hdev->name, vdev->name);
-		host->num_devs++;
+	host->table = mk_virtio_table_alloc();
+	if (!host->table) {
+		ret = -ENOMEM;
+		goto err_free_host;
 	}
+
+	list_for_each_entry(vdev, &config->virtio_devices, list) {
+		ret = mk_virtio_host_add_dev(host, vdev);
+		if (ret)
+			goto err_free_table;
+	}
+	host->table->num_devices = host->num_devs;
 
 	scoped_guard(mutex, &mk_virtio_mutex) {
 		instance->virtio_host = host;
@@ -526,19 +592,12 @@ static int mk_virtio_host_create(struct mk_instance *instance)
 			return ret;
 	}
 	return 0;
-}
 
-static void mk_virtio_host_stop_all(struct mk_instance *instance)
-{
-	struct mk_virtio_host *host = instance->virtio_host;
-	unsigned int i;
-
-	if (!host)
-		return;
-
-	guard(mutex)(&host->lock);
-	for (i = 0; i < host->num_devs; i++)
-		mk_virtio_hdev_stop(&host->devs[i]);
+err_free_table:
+	mk_virtio_table_free(host->table);
+err_free_host:
+	kfree(host);
+	return ret;
 }
 
 /**
@@ -568,7 +627,11 @@ void mk_virtio_memory_changed(struct mk_instance *instance, phys_addr_t start,
 	}
 }
 
-static void mk_virtio_host_destroy(struct mk_instance *instance)
+/**
+ * mk_virtio_destroy() - Undo mk_virtio_create()
+ * @instance: The instance, which may have no virtio devices
+ */
+void mk_virtio_destroy(struct mk_instance *instance)
 {
 	struct mk_virtio_host *host = instance->virtio_host;
 	unsigned int i;
@@ -592,87 +655,28 @@ static void mk_virtio_host_destroy(struct mk_instance *instance)
 		instance->virtio_host = NULL;
 	}
 
+	mk_virtio_table_free(host->table);
 	kfree(host);
 }
 
-int mk_virtio_table_alloc(struct mk_instance *instance)
+/**
+ * mk_virtio_reset() - Put the devices back to how a spawn first finds them
+ * @instance: The instance, whose kernel is gone or has not run yet
+ */
+void mk_virtio_reset(struct mk_instance *instance)
 {
-	struct mk_virtio_table *table;
-	struct mk_virtio_dev *vdev;
-	phys_addr_t phys;
-	int i = 0;
+	struct mk_virtio_host *host = instance->virtio_host;
+	unsigned int i, q;
 
-	list_for_each_entry(vdev, &instance->virtio_devices, list) {
-		int block = mk_doorbell_block_alloc(instance);
-
-		if (block < 0)
-			return block;
-		vdev->db_block = block;
-	}
-
-	phys = mk_pool_mem_zalloc(MK_VIRTIO_TABLE_SIZE);
-	if (!phys)
-		return -ENOMEM;
-
-	table = phys_to_virt(phys);
-	table->magic = MK_VIRTIO_TABLE_MAGIC;
-	table->version = MK_VIRTIO_TABLE_VERSION;
-	table->entry_size = MK_VIRTIO_ENTRY_SIZE;
-	table->config_offset = offsetof(struct mk_virtio_entry, config);
-	table->config_size = MK_VIRTIO_CONFIG_SIZE;
-	table->queues_offset = offsetof(struct mk_virtio_entry, queues);
-	table->queue_size = sizeof(struct mk_virtio_queue);
-	table->num_devices = instance->virtio_device_count;
-	table->device_instance = mk_self->id;
-
-	list_for_each_entry(vdev, &instance->virtio_devices, list) {
-		struct mk_virtio_entry *e = mk_virtio_table_entry(table, i);
-		int q;
-
-		e->device_id = vdev->device_id;
-		e->vendor_id = MK_VIRTIO_TABLE_MAGIC;
-		e->num_queues = vdev->num_queues;
-		e->db_block = vdev->db_block;
-		for (q = 0; q < vdev->num_queues; q++)
-			e->queues[q].num_max = vdev->queue_size;
-		i++;
-	}
-
-	instance->virtio_table = table;
-	return mk_virtio_host_create(instance);
-}
-
-void mk_virtio_devices_free(struct mk_instance *instance)
-{
-	struct mk_virtio_dev *vdev, *tmp;
-
-	mk_virtio_host_destroy(instance);
-	list_for_each_entry_safe(vdev, tmp, &instance->virtio_devices, list) {
-		list_del(&vdev->list);
-		kfree(vdev);
-	}
-	instance->virtio_device_count = 0;
-
-	if (instance->virtio_table) {
-		mk_pool_mem_zfree(virt_to_phys(instance->virtio_table),
-				  MK_VIRTIO_TABLE_SIZE);
-		instance->virtio_table = NULL;
-	}
-}
-
-void mk_virtio_table_reset(struct mk_instance *instance)
-{
-	struct mk_virtio_table *table = instance->virtio_table;
-	int i, q;
-
-	if (!table)
+	if (!host)
 		return;
 
-	/* The spawn that negotiated these is gone */
-	mk_virtio_host_stop_all(instance);
+	scoped_guard(mutex, &host->lock)
+		for (i = 0; i < host->num_devs; i++)
+			mk_virtio_hdev_stop(&host->devs[i]);
 
-	for (i = 0; i < instance->virtio_device_count; i++) {
-		struct mk_virtio_entry *e = mk_virtio_table_entry(table, i);
+	for (i = 0; i < host->num_devs; i++) {
+		struct mk_virtio_entry *e = host->devs[i].entry;
 
 		e->driver_features = 0;
 		e->status = 0;
@@ -687,4 +691,22 @@ void mk_virtio_table_reset(struct mk_instance *instance)
 			e->queues[q].enable = 0;
 		}
 	}
+}
+
+/**
+ * mk_virtio_table_phys() - Where an instance's device table is
+ * @instance: The instance
+ * @phys: Set to the physical address of the table, if there is one
+ *
+ * Return: the number of devices in the table, 0 if there is no table.
+ */
+unsigned int mk_virtio_table_phys(struct mk_instance *instance, phys_addr_t *phys)
+{
+	struct mk_virtio_host *host = instance->virtio_host;
+
+	if (!host)
+		return 0;
+
+	*phys = virt_to_phys(host->table);
+	return host->num_devs;
 }

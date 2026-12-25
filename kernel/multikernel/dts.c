@@ -832,15 +832,12 @@ static int mk_dt_emit_bridges(const struct mk_resources *res, void *fdt)
 
 static int mk_virtio_emit_nodes(struct mk_instance *instance, void *fdt)
 {
-	struct mk_virtio_table *table = instance->virtio_table;
+	unsigned int i, nr;
 	phys_addr_t base;
-	int i, ret;
+	int ret;
 
-	if (!table)
-		return 0;
-
-	base = virt_to_phys(table);
-	for (i = 0; i < instance->virtio_device_count; i++) {
+	nr = mk_virtio_table_phys(instance, &base);
+	for (i = 0; i < nr; i++) {
 		u64 phys = base + MK_VIRTIO_ENTRY_OFFSET(i);
 		fdt64_t reg[2] = { cpu_to_fdt64(phys), cpu_to_fdt64(MK_VIRTIO_ENTRY_SIZE) };
 		char name[32];

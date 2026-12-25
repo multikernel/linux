@@ -332,10 +332,7 @@ struct mk_instance {
 	struct mk_grant __rcu *grant;
 	struct list_head grant_pins;
 
-	struct list_head virtio_devices;	/* struct mk_virtio_dev, served by the host */
-	int virtio_device_count;
-	void *virtio_table;			/* struct mk_virtio_table, pool memory */
-	struct mk_virtio_host *virtio_host;	/* device model state, host side */
+	struct mk_virtio_host *virtio_host;	/* host side, see virtio_host.c */
 
 	/*
 	 * The channel to the kernel the record is of. It lives as long as the

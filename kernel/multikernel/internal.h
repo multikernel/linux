@@ -135,12 +135,11 @@ struct mk_lease {
 	unsigned int msi_vectors;	/* allocated for the holder */
 };
 
-/* A virtio device the host serves to an instance over shared memory */
+/* A virtio device asked for, which the host serves over shared memory */
 struct mk_virtio_dev {
 	u32 device_id;
 	u32 num_queues;
 	u32 queue_size;
-	u32 db_block;
 	char name[MK_VIRTIO_DEV_NAME_LEN];
 	struct list_head list;
 };
@@ -607,9 +606,10 @@ void mk_grant_remove(struct mk_instance *instance, phys_addr_t start, size_t siz
 void mk_grant_free(struct mk_instance *instance);
 
 /* virtio_host.c: the table shared with a spawn and the host-side device model */
-int mk_virtio_table_alloc(struct mk_instance *instance);
-void mk_virtio_table_reset(struct mk_instance *instance);
-void mk_virtio_devices_free(struct mk_instance *instance);
+int mk_virtio_create(struct mk_instance *instance, const struct mk_dt_config *config);
+void mk_virtio_destroy(struct mk_instance *instance);
+void mk_virtio_reset(struct mk_instance *instance);
+unsigned int mk_virtio_table_phys(struct mk_instance *instance, phys_addr_t *phys);
 void mk_virtio_memory_changed(struct mk_instance *instance, phys_addr_t start,
 			      size_t size);
 
