@@ -607,6 +607,7 @@ struct mk_virtio_backend {
 struct mk_virtio_hdev {
 	struct mk_instance *instance;
 	struct mk_virtio_entry *entry;
+	u32 device_id;
 	unsigned int index;
 	unsigned int line;	/* first doorbell line of the device's block */
 	unsigned int num_queues;

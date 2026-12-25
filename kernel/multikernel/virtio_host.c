@@ -35,9 +35,10 @@ struct mk_virtio_kick {
 
 struct mk_virtio_host {
 	struct mk_instance *instance;
-	struct mk_virtio_table *table;
 	struct mutex lock;		/* start, stop and the status handshake */
 	struct list_head list;
+	/* The table is the spawn's to write, so what it says is not used */
+	unsigned int num_devs;
 	struct mk_virtio_hdev devs[MK_VIRTIO_MAX_DEVICES];
 	unsigned int ctrl_irqs[MK_VIRTIO_MAX_DEVICES];
 	struct mk_virtio_kick kicks[MK_VIRTIO_MAX_DEVICES][MK_VIRTIO_MAX_QUEUES];
@@ -309,10 +310,10 @@ int mk_virtio_register_backend(struct mk_virtio_backend *backend)
 	}
 	list_add_tail(&backend->list, &mk_virtio_backends);
 	list_for_each_entry(host, &mk_virtio_hosts, list) {
-		for (i = 0; i < host->table->num_devices; i++) {
+		for (i = 0; i < host->num_devs; i++) {
 			struct mk_virtio_hdev *hdev = &host->devs[i];
 
-			if (hdev->backend || hdev->entry->device_id != backend->device_id)
+			if (hdev->backend || hdev->device_id != backend->device_id)
 				continue;
 			mutex_lock(&host->lock);
 			mk_virtio_hdev_bind(hdev, backend);
@@ -332,7 +333,7 @@ void mk_virtio_unregister_backend(struct mk_virtio_backend *backend)
 	mutex_lock(&mk_virtio_mutex);
 	list_for_each_entry(host, &mk_virtio_hosts, list) {
 		mutex_lock(&host->lock);
-		for (i = 0; i < host->table->num_devices; i++)
+		for (i = 0; i < host->num_devs; i++)
 			if (host->devs[i].backend == backend)
 				mk_virtio_hdev_unbind(&host->devs[i]);
 		mutex_unlock(&host->lock);
@@ -367,14 +368,14 @@ int mk_virtio_claim(struct mk_instance *instance, const char *name,
 	host = instance->virtio_host;
 	if (!host)
 		return -ENODEV;
-	for (i = 0; i < host->table->num_devices; i++) {
+	for (i = 0; i < host->num_devs; i++) {
 		struct mk_virtio_hdev *hdev = &host->devs[i];
 
 		if (strcmp(hdev->name, name))
 			continue;
 		guard(mutex)(&host->lock);
 		if (hdev->backend) {
-			if (hdev->backend != mk_virtio_find_backend(hdev->entry->device_id) ||
+			if (hdev->backend != mk_virtio_find_backend(hdev->device_id) ||
 			    hdev->started || READ_ONCE(hdev->entry->status))
 				return -EBUSY;
 			mk_virtio_hdev_unbind(hdev);
@@ -428,7 +429,7 @@ void mk_virtio_unclaim(const struct mk_virtio_backend *backend, void *priv)
 
 	guard(mutex)(&mk_virtio_mutex);
 	list_for_each_entry(host, &mk_virtio_hosts, list) {
-		for (i = 0; i < host->table->num_devices; i++) {
+		for (i = 0; i < host->num_devs; i++) {
 			struct mk_virtio_hdev *hdev = &host->devs[i];
 
 			if (hdev->backend != backend || hdev->priv != priv)
@@ -454,8 +455,8 @@ static int mk_virtio_host_create(struct mk_instance *instance)
 	mutex_init(&host->lock);
 
 	host->instance = instance;
-	host->table = table;
-	for (i = 0; i < table->num_devices; i++) {
+	host->num_devs = instance->virtio_device_count;
+	for (i = 0; i < host->num_devs; i++) {
 		struct mk_virtio_hdev *hdev = &host->devs[i];
 
 		hdev->instance = instance;
@@ -464,6 +465,7 @@ static int mk_virtio_host_create(struct mk_instance *instance)
 	}
 	i = 0;
 	list_for_each_entry(vdev, &instance->virtio_devices, list) {
+		host->devs[i].device_id = vdev->device_id;
 		host->devs[i].line = vdev->db_block * MK_DOORBELL_BLOCK;
 		host->devs[i].num_queues = min_t(u32, vdev->num_queues,
 						 MK_VIRTIO_MAX_QUEUES);
@@ -474,9 +476,9 @@ static int mk_virtio_host_create(struct mk_instance *instance)
 	instance->virtio_host = host;
 	list_add_tail(&host->list, &mk_virtio_hosts);
 	mutex_lock(&host->lock);
-	for (i = 0; i < table->num_devices; i++) {
+	for (i = 0; i < host->num_devs; i++) {
 		const struct mk_virtio_backend *backend =
-			mk_virtio_find_backend(host->devs[i].entry->device_id);
+			mk_virtio_find_backend(host->devs[i].device_id);
 
 		if (backend)
 			mk_virtio_hdev_bind(&host->devs[i], backend);
@@ -484,7 +486,7 @@ static int mk_virtio_host_create(struct mk_instance *instance)
 	mutex_unlock(&host->lock);
 	mutex_unlock(&mk_virtio_mutex);
 
-	for (i = 0; i < table->num_devices; i++) {
+	for (i = 0; i < host->num_devs; i++) {
 		unsigned int irq = mk_doorbell_irq(instance, host->devs[i].line +
 						   MK_VIRTIO_LINE_CTRL, NULL);
 
@@ -508,9 +510,9 @@ static void mk_virtio_host_stop_all(struct mk_instance *instance)
 	if (!host)
 		return;
 	mutex_lock(&host->lock);
-	for (i = 0; i < host->table->num_devices; i++)
+	for (i = 0; i < host->num_devs; i++)
 		mk_virtio_hdev_stop_prepare(&host->devs[i]);
-	for (i = 0; i < host->table->num_devices; i++)
+	for (i = 0; i < host->num_devs; i++)
 		mk_virtio_hdev_stop(&host->devs[i]);
 	mutex_unlock(&host->lock);
 }
@@ -530,7 +532,7 @@ void mk_virtio_memory_added(struct mk_instance *instance, phys_addr_t start,
 	if (!host)
 		return;
 	guard(mutex)(&host->lock);
-	for (i = 0; i < host->table->num_devices; i++) {
+	for (i = 0; i < host->num_devs; i++) {
 		struct mk_virtio_hdev *hdev = &host->devs[i];
 
 		if (hdev->started && hdev->backend->memory_added)
@@ -555,7 +557,7 @@ void mk_virtio_memory_removing(struct mk_instance *instance, phys_addr_t start,
 	if (!host)
 		return;
 	guard(mutex)(&host->lock);
-	for (i = 0; i < host->table->num_devices; i++) {
+	for (i = 0; i < host->num_devs; i++) {
 		struct mk_virtio_hdev *hdev = &host->devs[i];
 
 		if (hdev->started && hdev->backend->memory_removing)
@@ -571,7 +573,7 @@ static void mk_virtio_host_destroy(struct mk_instance *instance)
 	if (!host)
 		return;
 	/* Before the lock its handler takes */
-	for (i = 0; i < host->table->num_devices; i++) {
+	for (i = 0; i < host->num_devs; i++) {
 		if (!host->ctrl_irqs[i])
 			continue;
 		free_irq(host->ctrl_irqs[i], &host->devs[i]);
@@ -580,9 +582,9 @@ static void mk_virtio_host_destroy(struct mk_instance *instance)
 
 	mutex_lock(&mk_virtio_mutex);
 	mutex_lock(&host->lock);
-	for (i = 0; i < host->table->num_devices; i++)
+	for (i = 0; i < host->num_devs; i++)
 		mk_virtio_hdev_stop_prepare(&host->devs[i]);
-	for (i = 0; i < host->table->num_devices; i++)
+	for (i = 0; i < host->num_devs; i++)
 		mk_virtio_hdev_unbind(&host->devs[i]);
 	mutex_unlock(&host->lock);
 	list_del(&host->list);
@@ -671,7 +673,7 @@ void mk_virtio_table_reset(struct mk_instance *instance)
 	/* The spawn that negotiated these is gone */
 	mk_virtio_host_stop_all(instance);
 
-	for (i = 0; i < table->num_devices; i++) {
+	for (i = 0; i < instance->virtio_device_count; i++) {
 		struct mk_virtio_entry *e = (void *)table + MK_VIRTIO_ENTRY_OFFSET(i);
 
 		e->driver_features = 0;

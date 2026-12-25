@@ -840,7 +840,7 @@ static int mk_virtio_emit_nodes(struct mk_instance *instance, void *fdt)
 		return 0;
 
 	base = virt_to_phys(table);
-	for (i = 0; i < table->num_devices; i++) {
+	for (i = 0; i < instance->virtio_device_count; i++) {
 		u64 phys = base + MK_VIRTIO_ENTRY_OFFSET(i);
 		fdt64_t reg[2] = { cpu_to_fdt64(phys), cpu_to_fdt64(MK_VIRTIO_ENTRY_SIZE) };
 		char name[32];
