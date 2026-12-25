@@ -101,6 +101,9 @@ static int mk_vnet_next(struct mk_vnet_queue *q, bool writable, u16 *head)
 	ret = vringh_getdesc_kern_range(&q->vrh, writable ? NULL : &q->iov,
 					writable ? &q->iov : NULL, head,
 					mk_vnet_getrange, GFP_ATOMIC);
+	/* vringh trusts the driver not to post more chains than the ring holds */
+	if (ret > 0 && q->nused == q->vrh.vring.num)
+		ret = -EINVAL;
 	if (ret < 0) {
 		pr_warn_ratelimited("mk_vnet: bad descriptor chain, ring broken\n");
 		q->broken = true;
@@ -704,7 +707,7 @@ static struct sk_buff *mk_vnet_pull_skb(struct mk_vnet *vn,
 	return skb;
 }
 
-static bool mk_vnet_poll_one(struct mk_vnet *vn, struct vringh_kiov *iov)
+static void mk_vnet_poll_one(struct mk_vnet *vn, struct vringh_kiov *iov)
 {
 	struct net_device *ndev = vn->ndev;
 	struct virtio_net_hdr_mrg_rxbuf hdr;
@@ -714,7 +717,7 @@ static bool mk_vnet_poll_one(struct mk_vnet *vn, struct vringh_kiov *iov)
 
 	if (total < MK_VNET_HDR_LEN + ETH_HLEN || total > MK_VNET_HDR_LEN + vn->max_frame) {
 		ndev->stats.rx_length_errors++;
-		return false;
+		return;
 	}
 	len = total - MK_VNET_HDR_LEN;
 	mk_vnet_copy_from(iov, 0, &hdr, MK_VNET_HDR_LEN);
@@ -725,7 +728,6 @@ static bool mk_vnet_poll_one(struct mk_vnet *vn, struct vringh_kiov *iov)
 		mk_vnet_receive(vn, skb, &hdr.hdr);
 	else
 		ndev->stats.rx_dropped++;
-	return true;
 }
 
 static int mk_vnet_poll(struct napi_struct *napi, int budget)
@@ -739,8 +741,8 @@ static int mk_vnet_poll(struct napi_struct *napi, int budget)
 		if (mk_vnet_next(&vn->tx, false, &head) <= 0)
 			break;
 		mk_vnet_add_used(&vn->tx, head, 0);
-		if (mk_vnet_poll_one(vn, &vn->tx.iov))
-			done++;
+		mk_vnet_poll_one(vn, &vn->tx.iov);
+		done++;
 	}
 
 	mk_vnet_complete(vn, &vn->tx, MK_VNET_TXQ);
