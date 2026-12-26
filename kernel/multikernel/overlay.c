@@ -104,6 +104,8 @@ struct mk_journal_entry {
 	int instance_id;
 	u64 instance_serial;
 	u32 mem_type;
+	struct mk_holder from;         /* holder before the move */
+	struct mk_holder to;           /* holder the move went to */
 	const char *label;             /* pool device label, into tx->dtbo_data */
 	const char *name;              /* instance name, into tx->dtbo_data */
 	const char *driver;            /* instance device driver, into tx->dtbo_data */
@@ -148,6 +150,110 @@ static void mk_journal_free(struct mk_overlay_tx *tx)
 		kfree(e);
 
 	INIT_LIST_HEAD(&tx->journal);
+}
+
+static struct mk_holder mk_holder_self(void)
+{
+	struct mk_holder h = { .kind = MK_HOLDER_SELF };
+
+	return h;
+}
+
+static struct mk_holder mk_holder_pool(void)
+{
+	struct mk_holder h = { .kind = MK_HOLDER_POOL };
+
+	return h;
+}
+
+static struct mk_holder mk_holder_instance(const struct mk_instance *instance)
+{
+	struct mk_holder h;
+
+	h.kind = MK_HOLDER_INSTANCE;
+	h.instance_id = instance->id;
+	h.instance_serial = instance->serial;
+	return h;
+}
+
+static bool mk_range_covers(const struct mk_range *range, u64 base, u64 size)
+{
+	return range->res.start <= base && range->res.end >= base + size - 1;
+}
+
+/*
+ * Who holds a resource right now. The pool and the instances account for
+ * what they own, so there is no second truth here to disagree with.
+ */
+static struct mk_holder mk_who_holds_cpu(mk_phys_cpu_t cpu_id)
+{
+	struct mk_instance *instance;
+	struct mk_holder h;
+
+	if (mk_cpus_held(&mk_pool, cpu_id))
+		return mk_holder_pool();
+
+	mutex_lock(&mk_instance_mutex);
+	list_for_each_entry(instance, &mk_self->children, list) {
+		if (mk_cpu_set_contains(&instance->res.cpus, cpu_id)) {
+			h = mk_holder_instance(instance);
+			mutex_unlock(&mk_instance_mutex);
+			return h;
+		}
+	}
+	mutex_unlock(&mk_instance_mutex);
+
+	return mk_holder_self();
+}
+
+static struct mk_holder mk_who_holds_mem(u64 base, u64 size)
+{
+	struct mk_instance *instance;
+	struct mk_range *range;
+	struct mk_holder h;
+
+	mutex_lock(&mk_instance_mutex);
+	list_for_each_entry(instance, &mk_self->children, list) {
+		range = mk_range_find(&instance->res.memory, base);
+		if (range && mk_range_covers(range, base, size)) {
+			h = mk_holder_instance(instance);
+			mutex_unlock(&mk_instance_mutex);
+			return h;
+		}
+	}
+	mutex_unlock(&mk_instance_mutex);
+
+	guard(mutex)(&mk_resources_lock);
+	range = mk_range_find(&mk_pool.memory, base);
+	if (range && mk_range_covers(range, base, size)) {
+		struct mk_chunk *chunk = container_of(range, struct mk_chunk, range);
+
+		if (gen_pool_has_addr(chunk->range.alloc, base, size))
+			return mk_holder_pool();
+	}
+
+	return mk_holder_self();
+}
+
+static struct mk_holder mk_who_holds_dev(u16 domain, u8 bus, u8 devfn)
+{
+	struct mk_instance *instance;
+	struct mk_holder h;
+
+	if (mk_pci_held(&mk_pool, domain, bus, devfn))
+		return mk_holder_pool();
+
+	mutex_lock(&mk_instance_mutex);
+	list_for_each_entry(instance, &mk_self->children, list) {
+		if (mk_pci_held(&instance->res, domain, bus, devfn)) {
+			h = mk_holder_instance(instance);
+			mutex_unlock(&mk_instance_mutex);
+			return h;
+		}
+	}
+	mutex_unlock(&mk_instance_mutex);
+
+	return mk_holder_self();
 }
 
 struct kernfs_node *mk_overlay_root_kn;          /* /sys/fs/multikernel/overlays */
@@ -614,6 +720,8 @@ static int mk_overlay_pool_memory_add(struct mk_overlay_tx *tx, const void *fdt,
 		return -ENOMEM;
 	e->size = ALIGN(size, MHP_SUBSECTIONS_ALIGN);
 	e->node = node;
+	e->from = mk_holder_self();
+	e->to = mk_holder_pool();
 
 	ret = mk_pool_mem_grow(size, node, &e->base, &moved);
 	if (!moved) {
@@ -644,6 +752,8 @@ static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
 	e->base = base;
 	e->size = size;
 	e->node = node;
+	e->from = mk_who_holds_mem(base, size);
+	e->to = mk_holder_self();
 
 	ret = mk_pool_mem_shrink(base, size, &moved);
 	if (!moved) {
@@ -719,6 +829,9 @@ static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
 		e->instance_id = target->instance->id;
 		e->instance_serial = target->instance->serial;
 		e->mem_type = mem_type;
+		e->from = mk_who_holds_mem(base, size);
+		e->to = add ? mk_holder_instance(target->instance) :
+			      mk_holder_pool();
 
 		if (add)
 			ret = mk_send_mem_add(target->instance->id,
@@ -795,9 +908,14 @@ static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 		e->cpu = cpu_id;
 		e->node = node;
 		e->flags = flags;
-		if (target->kind != MK_OVERLAY_TARGET_POOL) {
+		e->from = mk_who_holds_cpu(cpu_id);
+		if (target->kind == MK_OVERLAY_TARGET_POOL)
+			e->to = give ? mk_holder_pool() : mk_holder_self();
+		else {
 			e->instance_id = target->instance->id;
 			e->instance_serial = target->instance->serial;
+			e->to = give ? mk_holder_instance(target->instance) :
+				       mk_holder_pool();
 		}
 
 		if (target->kind == MK_OVERLAY_TARGET_POOL)
@@ -887,9 +1005,14 @@ static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 		e->flags = flags;
 		e->label = label;
 		e->driver = driver;
-		if (target->kind != MK_OVERLAY_TARGET_POOL) {
+		e->from = mk_who_holds_dev(domain, bus, devfn);
+		if (target->kind == MK_OVERLAY_TARGET_POOL)
+			e->to = give ? mk_holder_pool() : mk_holder_self();
+		else {
 			e->instance_id = target->instance->id;
 			e->instance_serial = target->instance->serial;
+			e->to = give ? mk_holder_instance(target->instance) :
+				       mk_holder_pool();
 		}
 
 		if (target->kind == MK_OVERLAY_TARGET_POOL)

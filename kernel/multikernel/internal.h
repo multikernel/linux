@@ -169,6 +169,19 @@ struct mk_dt_config {
 	int virtio_device_count;
 };
 
+/* Who holds a resource: this kernel, the pool it manages, or an instance */
+enum mk_holder_kind {
+	MK_HOLDER_SELF,
+	MK_HOLDER_POOL,
+	MK_HOLDER_INSTANCE,
+};
+
+struct mk_holder {
+	enum mk_holder_kind kind;
+	int instance_id;		/* MK_HOLDER_INSTANCE only */
+	u64 instance_serial;
+};
+
 extern struct mutex mk_instance_mutex;
 extern struct idr mk_instance_idr;
 
