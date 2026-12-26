@@ -232,6 +232,7 @@ static int mk_pool_chunk_unlink(struct mk_chunk *chunk)
  * @size: chunk size in bytes, page aligned; rounded up to MHP_SUBSECTIONS_ALIGN
  * @node: NUMA node to allocate from, or NUMA_NO_NODE for any node
  * @out_base: optional output for the physical base of the new chunk
+ * @moved: set when a chunk joined the pool
  *
  * The chunk is hot-removed until mk_pool_mem_shrink() returns it: spawn
  * kernels execute out of it, and this kernel keeps no mapping of it
@@ -239,10 +240,13 @@ static int mk_pool_chunk_unlink(struct mk_chunk *chunk)
  *
  * Return: 0 on success, negative error code on failure.
  */
-int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base)
+int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base,
+		     bool *moved)
 {
 	struct mk_chunk *chunk;
 	int ret;
+
+	*moved = false;
 
 	chunk = mk_chunk_take(size, node, MK_POOL_CHUNK_NAME);
 	if (IS_ERR(chunk))
@@ -255,6 +259,7 @@ int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base)
 	}
 	if (out_base)
 		*out_base = chunk->range.res.start;
+	*moved = true;
 	return 0;
 }
 
@@ -359,19 +364,23 @@ static struct mk_chunk *mk_pool_chunk_del(phys_addr_t start, size_t size)
  * mk_pool_mem_shrink() - Remove a pool chunk and return it to the kernel
  * @start: physical base of the chunk, exactly as reported by the grow
  * @size: chunk size in bytes
+ * @moved: set when a chunk left the pool
  *
  * Return: 0 on success, -ENOENT when no chunk matches @start and @size,
  * -EBUSY when the chunk still has outstanding allocations.
  */
-int mk_pool_mem_shrink(phys_addr_t start, size_t size)
+int mk_pool_mem_shrink(phys_addr_t start, size_t size, bool *moved)
 {
 	struct mk_chunk *chunk;
+
+	*moved = false;
 
 	chunk = mk_pool_chunk_del(start, size);
 	if (IS_ERR(chunk))
 		return PTR_ERR(chunk);
 
 	mk_chunk_return(chunk);
+	*moved = true;
 	return 0;
 }
 

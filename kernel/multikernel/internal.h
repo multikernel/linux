@@ -282,14 +282,17 @@ int mk_stop_accept(struct mk_instance *from);
 /* hotplug.c: these wait for a running instance to do its part */
 int mk_hotplug_init(void);
 void mk_hotplug_cleanup(void);
-int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags);
-int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id);
+int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node,
+		    u32 flags, bool *moved);
+int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id, bool *moved);
 int mk_send_mem_add(int instance_id, u64 start_pfn, u64 nr_pages,
-		    u32 numa_node, u32 mem_type);
-int mk_send_mem_remove(int instance_id, u64 start_pfn, u64 nr_pages);
+		    u32 numa_node, u32 mem_type, bool *moved);
+int mk_send_mem_remove(int instance_id, u64 start_pfn, u64 nr_pages,
+		       bool *moved);
 int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
-		       const char *driver_override, u32 flags);
-int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn);
+		       const char *driver_override, u32 flags, bool *moved);
+int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn,
+			  bool *moved);
 
 /* Give a range its page allocator */
 static inline int mk_range_open(struct mk_range *range, int node)
@@ -363,10 +366,11 @@ struct mk_chunk *mk_chunk_claim(phys_addr_t start, size_t size, int node,
 void mk_chunk_drop(struct mk_chunk *chunk);
 
 /* pool.c */
-int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base);
+int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base,
+		     bool *moved);
 int mk_pool_mem_grow_at(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
-int mk_pool_mem_shrink(phys_addr_t start, size_t size);
+int mk_pool_mem_shrink(phys_addr_t start, size_t size, bool *moved);
 int mk_pool_mem_undo(void);
 phys_addr_t mk_pool_mem_alloc(size_t size, int node);
 void mk_pool_mem_free(phys_addr_t addr, size_t size);
@@ -379,12 +383,17 @@ bool mk_pool_empty(void);
 /*
  * Move primitives between this kernel and the pool it manages. Valid
  * only in a kernel that manages one, see mk_pool_empty().
+ *
+ * Each reports into @moved whether the accounting recorded the move, so
+ * a caller's journal records only what happened.
  */
-int mk_pool_cpu_add(mk_phys_cpu_t cpu_id);
-int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags);
-int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label);
+int mk_pool_cpu_add(mk_phys_cpu_t cpu_id, bool *moved);
+int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags,
+		       bool *moved);
+int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label,
+		       bool *moved);
 int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
-			  const char *driver_override, u32 flags);
+			  const char *driver_override, u32 flags, bool *moved);
 
 /* baseline.c */
 int mk_baseline_apply(const void *fdt);

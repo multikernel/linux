@@ -253,6 +253,7 @@ static int mk_baseline_parse_devices(const void *fdt, int resources_node,
 
 static int mk_baseline_grow_pool(const struct mk_mem_request *reqs, int n)
 {
+	bool moved;
 	int i, ret;
 
 	for (i = 0; i < n; i++) {
@@ -260,7 +261,7 @@ static int mk_baseline_grow_pool(const struct mk_mem_request *reqs, int n)
 			ret = mk_pool_mem_claim(reqs[i].base, reqs[i].size,
 						reqs[i].node);
 		else
-			ret = mk_pool_mem_grow(reqs[i].size, reqs[i].node, NULL);
+			ret = mk_pool_mem_grow(reqs[i].size, reqs[i].node, NULL, &moved);
 		if (ret) {
 			pr_err("Baseline: failed to %s %llu MB on node %d: %d\n",
 			       reqs[i].claim ? "claim" : "allocate",
@@ -275,11 +276,12 @@ static int mk_baseline_grow_pool(const struct mk_mem_request *reqs, int n)
 static int mk_baseline_initialize_cpus(const struct mk_cpu_set *requested)
 {
 	mk_phys_cpu_t phys_cpu_id;
+	bool moved;
 	unsigned int i;
 	int ret, failed = 0;
 
 	mk_cpu_set_for_each(i, phys_cpu_id, requested) {
-		ret = mk_pool_cpu_add(phys_cpu_id);
+		ret = mk_pool_cpu_add(phys_cpu_id, &moved);
 		if (ret) {
 			pr_err("Failed to move CPU %llu into the pool: %d\n",
 			       phys_cpu_id, ret);
@@ -340,11 +342,12 @@ static void mk_baseline_discover_cpus(void)
 static void mk_baseline_initialize_devices(struct list_head *requests)
 {
 	struct mk_pci_request *req;
+	bool moved;
 	int ret;
 
 	list_for_each_entry(req, requests, list) {
 		ret = mk_pool_device_add(req->domain, req->bus, req->devfn,
-					 req->label);
+						 req->label, &moved);
 		if (ret)
 			pr_warn("PCI device %04x:%04x@%04x:%02x:%02x.%x not moved into the pool: %d\n",
 				req->vendor, req->device, req->domain, req->bus,
@@ -400,11 +403,12 @@ static int mk_baseline_parse(const void *fdt, int resources_node,
 static void mk_baseline_undo(const struct mk_cpu_set *requested)
 {
 	mk_phys_cpu_t cpu_id;
+	bool moved;
 	unsigned int i;
 
 	mk_cpu_set_for_each(i, cpu_id, requested) {
 		if (mk_cpus_held(&mk_pool, cpu_id))
-			mk_pool_cpu_remove(cpu_id, NUMA_NO_NODE, 0);
+			mk_pool_cpu_remove(cpu_id, NUMA_NO_NODE, 0, &moved);
 	}
 	mk_pool_mem_undo();
 

@@ -596,6 +596,7 @@ static int mk_overlay_pool_memory_add(struct mk_overlay_tx *tx, const void *fdt,
 {
 	struct mk_journal_entry *e;
 	u64 size;
+	bool moved;
 	int ret;
 
 	if (fdt_getprop(fdt, item_node, "reg", NULL)) {
@@ -614,11 +615,12 @@ static int mk_overlay_pool_memory_add(struct mk_overlay_tx *tx, const void *fdt,
 	e->size = ALIGN(size, MHP_SUBSECTIONS_ALIGN);
 	e->node = node;
 
-	ret = mk_pool_mem_grow(size, node, &e->base);
-	if (ret) {
+	ret = mk_pool_mem_grow(size, node, &e->base, &moved);
+	if (!moved) {
 		mk_journal_del(e);
-		pr_err("Overlay tx%d: cannot grow the pool by %llu MB: %d\n",
-		       tx->id, size >> 20, ret);
+		if (ret)
+			pr_err("Overlay tx%d: cannot grow the pool by %llu MB: %d\n",
+			       tx->id, size >> 20, ret);
 	}
 	return ret;
 }
@@ -629,6 +631,7 @@ static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
 {
 	struct mk_journal_entry *e;
 	u64 base, size;
+	bool moved;
 	int ret;
 
 	ret = mk_overlay_parse_mem_reg(fdt, item_node, name, &base, &size);
@@ -642,11 +645,12 @@ static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
 	e->size = size;
 	e->node = node;
 
-	ret = mk_pool_mem_shrink(base, size);
-	if (ret) {
+	ret = mk_pool_mem_shrink(base, size, &moved);
+	if (!moved) {
 		mk_journal_del(e);
-		pr_err("Overlay tx%d: cannot take 0x%llx+0x%llx out of the pool: %d\n",
-		       tx->id, base, size, ret);
+		if (ret)
+			pr_err("Overlay tx%d: cannot take 0x%llx+0x%llx out of the pool: %d\n",
+			       tx->id, base, size, ret);
 	}
 	return ret;
 }
@@ -675,6 +679,7 @@ static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
 		const char *name = fdt_get_name(fdt, item_node, NULL);
 		u64 base, size;
 		u32 mem_type;
+		bool moved;
 		int node;
 
 		if (!name || strncmp(name, "memory@", 7))
@@ -719,20 +724,25 @@ static int mk_overlay_op_memory(struct mk_overlay_tx *tx, const void *fdt,
 			ret = mk_send_mem_add(target->instance->id,
 					      base >> PAGE_SHIFT,
 					      size >> PAGE_SHIFT, (u32)node,
-					      mem_type);
+					      mem_type, &moved);
 		else
 			ret = mk_send_mem_remove(target->instance->id,
 						 base >> PAGE_SHIFT,
-						 size >> PAGE_SHIFT);
+						 size >> PAGE_SHIFT, &moved);
+		if (!moved) {
+			mk_journal_del(e);
+			if (ret < 0) {
+				pr_err("Overlay tx%d: cannot move memory 0x%llx-0x%llx %s %s: %d\n",
+				       tx->id, base, base + size - 1,
+				       add ? "to" : "from",
+				       target->instance->name, ret);
+			}
+			return ret;
+		}
 		if (ret < 0) {
-			pr_err("Overlay tx%d: cannot move memory 0x%llx-0x%llx %s %s: %d\n",
+			pr_err("Overlay tx%d: move of memory 0x%llx-0x%llx %s %s partly done: %d\n",
 			       tx->id, base, base + size - 1,
 			       add ? "to" : "from", target->instance->name, ret);
-			/* A timed-out add leaves the range with the instance,
-			 * for the journal to hand back; any other failure
-			 * leaves the range where it was */
-			if (!add || ret != -ETIMEDOUT)
-				mk_journal_del(e);
 			return ret;
 		}
 	}
@@ -758,6 +768,7 @@ static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 		struct mk_journal_entry *e;
 		const char *name = fdt_get_name(fdt, item_node, NULL);
 		mk_phys_cpu_t cpu_id;
+		bool moved;
 		int node;
 		u32 flags;
 
@@ -790,22 +801,29 @@ static int mk_overlay_op_cpu(struct mk_overlay_tx *tx, const void *fdt,
 		}
 
 		if (target->kind == MK_OVERLAY_TARGET_POOL)
-			ret = give ? mk_pool_cpu_add(cpu_id) :
-				     mk_pool_cpu_remove(cpu_id, (u32)node, flags);
+			ret = give ? mk_pool_cpu_add(cpu_id, &moved) :
+				     mk_pool_cpu_remove(cpu_id, (u32)node, flags,
+							&moved);
 		else if (give)
 			ret = mk_send_cpu_add(target->instance->id, cpu_id,
-					      (u32)node, flags);
+					      (u32)node, flags, &moved);
 		else
-			ret = mk_send_cpu_remove(target->instance->id, cpu_id);
+			ret = mk_send_cpu_remove(target->instance->id, cpu_id,
+						  &moved);
 
+		if (!moved) {
+			mk_journal_del(e);
+			if (ret < 0) {
+				pr_err("Overlay tx%d: cannot move CPU %llu %s %s: %d\n",
+				       tx->id, cpu_id, give ? "to" : "from",
+				       mk_overlay_target_name(target), ret);
+			}
+			return ret;
+		}
 		if (ret < 0) {
-			pr_err("Overlay tx%d: cannot move CPU %llu %s %s: %d\n",
+			pr_err("Overlay tx%d: move of CPU %llu %s %s partly done: %d\n",
 			       tx->id, cpu_id, give ? "to" : "from",
 			       mk_overlay_target_name(target), ret);
-			if (target->kind == MK_OVERLAY_TARGET_POOL ||
-			    !give ||
-			    !mk_cpus_held(&target->instance->res, cpu_id))
-				mk_journal_del(e);
 			return ret;
 		}
 	}
@@ -834,6 +852,7 @@ static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 		const char *driver, *label;
 		u16 domain;
 		u8 bus, devfn;
+		bool moved;
 		u32 flags;
 		int len;
 
@@ -875,22 +894,32 @@ static int mk_overlay_op_device(struct mk_overlay_tx *tx, const void *fdt,
 
 		if (target->kind == MK_OVERLAY_TARGET_POOL)
 			ret = give ? mk_pool_device_add(domain, bus, devfn,
-							label) :
+							label, &moved) :
 				     mk_pool_device_remove(domain, bus, devfn,
-							   NULL, 0);
+							   NULL, 0, &moved);
 		else if (give)
 			ret = mk_send_device_add(target->instance->id, domain,
-						 bus, devfn, driver, flags);
+						 bus, devfn, driver, flags,
+						 &moved);
 		else
 			ret = mk_send_device_remove(target->instance->id,
-						    domain, bus, devfn);
+						    domain, bus, devfn,
+						    &moved);
 
+		if (!moved) {
+			mk_journal_del(e);
+			if (ret < 0)
+				pr_err("Overlay tx%d: cannot move device %04x:%02x:%02x.%x %s %s: %d\n",
+				       tx->id, domain, bus, PCI_SLOT(devfn),
+				       PCI_FUNC(devfn), give ? "to" : "from",
+				       mk_overlay_target_name(target), ret);
+			return ret;
+		}
 		if (ret < 0) {
-			pr_err("Overlay tx%d: cannot move device %04x:%02x:%02x.%x %s %s: %d\n",
+			pr_err("Overlay tx%d: move of device %04x:%02x:%02x.%x %s %s partly done: %d\n",
 			       tx->id, domain, bus, PCI_SLOT(devfn),
 			       PCI_FUNC(devfn), give ? "to" : "from",
 			       mk_overlay_target_name(target), ret);
-			mk_journal_del(e);
 			return ret;
 		}
 	}
@@ -1291,6 +1320,8 @@ static bool mk_journal_instance_gone(struct mk_journal_entry *e)
 static int mk_journal_revert_one(struct mk_overlay_tx *tx,
 				 struct mk_journal_entry *e)
 {
+	bool moved;
+
 	if (e->kind >= MK_JOURNAL_INST_MEM_ADDED &&
 	    e->kind <= MK_JOURNAL_INST_DEV_REMOVED &&
 	    mk_journal_instance_gone(e)) {
@@ -1301,37 +1332,38 @@ static int mk_journal_revert_one(struct mk_overlay_tx *tx,
 
 	switch (e->kind) {
 	case MK_JOURNAL_POOL_MEM_ADDED:
-		return mk_pool_mem_shrink(e->base, e->size);
+		return mk_pool_mem_shrink(e->base, e->size, &moved);
 	case MK_JOURNAL_POOL_MEM_REMOVED:
 		return mk_pool_mem_grow_at(e->base, e->size, e->node);
 	case MK_JOURNAL_POOL_CPU_ADDED:
-		return mk_pool_cpu_remove(e->cpu, (u32)e->node, e->flags);
+		return mk_pool_cpu_remove(e->cpu, (u32)e->node, e->flags, &moved);
 	case MK_JOURNAL_POOL_CPU_REMOVED:
-		return mk_pool_cpu_add(e->cpu);
+		return mk_pool_cpu_add(e->cpu, &moved);
 	case MK_JOURNAL_POOL_DEV_ADDED:
 		return mk_pool_device_remove(e->domain, e->bus, e->devfn,
-					     NULL, 0);
+					     NULL, 0, &moved);
 	case MK_JOURNAL_POOL_DEV_REMOVED:
 		return mk_pool_device_add(e->domain, e->bus, e->devfn,
-					  e->label);
+					  e->label, &moved);
 	case MK_JOURNAL_INST_MEM_ADDED:
 		return mk_send_mem_remove(e->instance_id, e->base >> PAGE_SHIFT,
-					  e->size >> PAGE_SHIFT);
+					  e->size >> PAGE_SHIFT, &moved);
 	case MK_JOURNAL_INST_MEM_REMOVED:
 		return mk_send_mem_add(e->instance_id, e->base >> PAGE_SHIFT,
 				       e->size >> PAGE_SHIFT, (u32)e->node,
-				       e->mem_type);
+				       e->mem_type, &moved);
 	case MK_JOURNAL_INST_CPU_ADDED:
-		return mk_send_cpu_remove(e->instance_id, e->cpu);
+		return mk_send_cpu_remove(e->instance_id, e->cpu, &moved);
 	case MK_JOURNAL_INST_CPU_REMOVED:
 		return mk_send_cpu_add(e->instance_id, e->cpu, (u32)e->node,
-				       e->flags);
+				       e->flags, &moved);
 	case MK_JOURNAL_INST_DEV_ADDED:
 		return mk_send_device_remove(e->instance_id, e->domain,
-					     e->bus, e->devfn);
+					     e->bus, e->devfn, &moved);
 	case MK_JOURNAL_INST_DEV_REMOVED:
 		return mk_send_device_add(e->instance_id, e->domain, e->bus,
-					  e->devfn, e->driver, e->flags);
+					  e->devfn, e->driver, e->flags,
+					  &moved);
 	case MK_JOURNAL_INSTANCE_CREATED:
 		return mk_journal_destroy_created_instance(tx, e);
 	case MK_JOURNAL_INSTANCE_REMOVED:
