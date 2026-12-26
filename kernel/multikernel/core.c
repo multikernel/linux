@@ -136,6 +136,8 @@ void mk_instance_put(struct mk_instance *instance)
 
 static void mk_halted_work_fn(struct work_struct *work);
 
+static atomic64_t mk_instance_serials;
+
 /**
  * mk_instance_alloc - Construct an unpublished instance record
  * @id: Instance ID to record (a later publish may reassign it)
@@ -157,6 +159,7 @@ struct mk_instance *mk_instance_alloc(int id, const char *name)
 		return NULL;
 
 	instance->id = id;
+	instance->serial = atomic64_inc_return(&mk_instance_serials);
 	instance->name = kstrdup(name, GFP_KERNEL);
 	if (!instance->name)
 		goto err_free_instance;
