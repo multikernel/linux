@@ -62,10 +62,6 @@ static int mk_vdpa_bind(struct mk_virtio_hdev *hdev)
 	struct mk_virtio_entry *entry = hdev->entry;
 	u16 num_max = ops->get_vq_num_max(vdpa);
 	size_t len = ops->get_config_size(vdpa);
-	struct vdpa_callback cb = {
-		.callback = mk_vdpa_config_changed,
-		.private = mdev,
-	};
 	unsigned int q;
 
 	if (ops->get_device_id(vdpa) != entry->device_id ||
@@ -82,7 +78,6 @@ static int mk_vdpa_bind(struct mk_virtio_hdev *hdev)
 	entry->device_features = mdev->device_features & ~BIT_ULL(VIRTIO_F_ACCESS_PLATFORM);
 	vdpa_get_config(vdpa, 0, mdev->shadow, len);
 	memcpy(entry->config, mdev->shadow, len);
-	ops->set_config_cb(vdpa, &cb);
 	return 0;
 }
 
@@ -155,6 +150,10 @@ static int mk_vdpa_start(struct mk_virtio_hdev *hdev)
 	struct vdpa_device *vdpa = mdev->vdpa;
 	const struct vdpa_config_ops *ops = vdpa->config;
 	struct mk_virtio_entry *entry = hdev->entry;
+	struct vdpa_callback config_cb = {
+		.callback = mk_vdpa_config_changed,
+		.private = mdev,
+	};
 	u8 status = READ_ONCE(entry->status);
 	unsigned int q;
 	int ret;
@@ -185,6 +184,8 @@ static int mk_vdpa_start(struct mk_virtio_hdev *hdev)
 		ops->set_vq_cb(vdpa, q, &cb);
 		ops->set_vq_ready(vdpa, q, true);
 	}
+	/* Each reset of the device forgets it, as it does the queues' */
+	ops->set_config_cb(vdpa, &config_cb);
 	vdpa_set_status(vdpa, status);
 	if (ops->get_status(vdpa) != status) {
 		ret = -EIO;
