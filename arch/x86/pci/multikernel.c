@@ -15,6 +15,7 @@
  */
 #include <linux/pci.h>
 #include <linux/init.h>
+#include <linux/interrupt.h>
 #include <linux/slab.h>
 #include <linux/multikernel.h>
 
@@ -75,10 +76,27 @@ int __init pci_multikernel_arch_init(void)
 }
 
 /*
+ * Nothing raises INTx here: the IO-APIC and the 8259 are the host's. The
+ * Interrupt Line register may name another device's IRQ, and an IRQ of 0
+ * has some drivers run on without an interrupt.
+ */
+static int mk_pci_enable_irq(struct pci_dev *dev)
+{
+	u8 pin = 0;
+
+	pci_read_config_byte(dev, PCI_INTERRUPT_PIN, &pin);
+	if (pin)
+		dev->irq = IRQ_NOTCONNECTED;
+	return 0;
+}
+
+/*
  * The root buses are the tree's, created by the front end at an earlier
  * initcall, so never fall back to probing bus 0.
  */
 int __init pci_multikernel_init(void)
 {
+	pcibios_enable_irq = mk_pci_enable_irq;
+	pcibios_disable_irq = NULL;
 	return 0;
 }
