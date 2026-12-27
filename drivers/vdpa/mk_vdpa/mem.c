@@ -9,9 +9,13 @@
  * revokes its mappings without touching the spawn's other devices, and
  * the revocation does not depend on the process.
  */
-#include <linux/anon_inodes.h>
+#include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/fs_context.h>
 #include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mount.h>
+#include <linux/pseudo_fs.h>
 #include <linux/slab.h>
 #include <linux/vdpa.h>
 #include <linux/vhost_iotlb.h>
@@ -61,9 +65,25 @@ static int mk_vdpa_mem_mmap(struct file *file, struct vm_area_struct *vma)
 	return 0;
 }
 
+static struct vfsmount *mk_vdpa_mnt;
+static int mk_vdpa_mnt_count;
+
+static int mk_vdpa_init_fs_context(struct fs_context *fc)
+{
+	return init_pseudo(fc, 0x6d6b7664) ? 0 : -ENOMEM;
+}
+
+static struct file_system_type mk_vdpa_fs_type = {
+	.name = "mk_vdpa",
+	.owner = THIS_MODULE,
+	.init_fs_context = mk_vdpa_init_fs_context,
+	.kill_sb = kill_anon_super,
+};
+
 static int mk_vdpa_mem_release(struct inode *inode, struct file *file)
 {
 	mk_vdpa_put(file->private_data);
+	simple_release_fs(&mk_vdpa_mnt, &mk_vdpa_mnt_count);
 	return 0;
 }
 
@@ -76,18 +96,41 @@ static const struct file_operations mk_vdpa_mem_fops = {
 /*
  * The file keeps @mdev until the last of VDUSE and the process lets go of
  * it. Its inode is its own, so zapping its mappings touches no other file.
+ * It comes from a mount of ours, as one of anon_inode_create_getfile() is
+ * subject to the LSM, whose policy would have to know this driver.
  */
 int mk_vdpa_mem_create(struct mk_vdpa *mdev)
 {
+	struct inode *inode;
 	struct file *file;
+	int ret;
 
-	file = anon_inode_create_getfile("[mk_vdpa]", &mk_vdpa_mem_fops, mdev,
-					 O_RDWR, NULL);
-	if (IS_ERR(file))
-		return PTR_ERR(file);
+	ret = simple_pin_fs(&mk_vdpa_fs_type, &mk_vdpa_mnt, &mk_vdpa_mnt_count);
+	if (ret)
+		return ret;
+	inode = alloc_anon_inode(mk_vdpa_mnt->mnt_sb);
+	if (IS_ERR(inode)) {
+		ret = PTR_ERR(inode);
+		goto err_release;
+	}
+	file = alloc_file_pseudo(inode, mk_vdpa_mnt, "[mk_vdpa]", O_RDWR,
+				 &mk_vdpa_mem_fops);
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		goto err_iput;
+	}
+	/* Dropped with the file */
+	__module_get(THIS_MODULE);
+	file->private_data = mdev;
 	kref_get(&mdev->ref);
 	mdev->mem = file;
 	return 0;
+
+err_iput:
+	iput(inode);
+err_release:
+	simple_release_fs(&mk_vdpa_mnt, &mk_vdpa_mnt_count);
+	return ret;
 }
 
 /* What the device may reach: the instance's memory, or with NULL nothing */
