@@ -176,6 +176,16 @@ static struct mk_holder mk_holder_instance(const struct mk_instance *instance)
 	return h;
 }
 
+/* An instance survives its id only while its serial does */
+static bool mk_holder_eq(const struct mk_holder *a, const struct mk_holder *b)
+{
+	if (a->kind != b->kind)
+		return false;
+	return a->kind != MK_HOLDER_INSTANCE ||
+	       (a->instance_id == b->instance_id &&
+		a->instance_serial == b->instance_serial);
+}
+
 static bool mk_range_covers(const struct mk_range *range, u64 base, u64 size)
 {
 	return range->res.start <= base && range->res.end >= base + size - 1;
@@ -1204,6 +1214,10 @@ static int mk_overlay_op_instance_create(struct mk_overlay_tx *tx,
 	return ret;
 }
 
+static bool mk_journal_instance_referenced(const struct mk_journal_entry *skip,
+					   int instance_id,
+					   u64 instance_serial);
+
 /*
  * Destroy the instance an instance-remove names.
  */
@@ -1220,6 +1234,13 @@ static int mk_overlay_destroy_instance(struct mk_overlay_tx *tx,
 		pr_err("Overlay tx%d: instance '%s' not found\n", tx->id,
 		       instance_name);
 		return -ENOENT;
+	}
+
+	if (mk_journal_instance_referenced(NULL, instance->id,
+						  instance->serial)) {
+		pr_err("Overlay tx%d: instance '%s' is still in a transaction's records\n", tx->id,
+		       instance_name);
+		return -EBUSY;
 	}
 
 	ret = mk_instance_destroy(instance);
@@ -1401,6 +1422,31 @@ static int mk_overlay_walk(struct mk_overlay_tx *tx, const void *fdt)
 }
 
 /* Undo of instance-create: destroy what the transaction created */
+/*
+ * True while a journal other than @skip still records an effect of the
+ * instance: destroying it would strand that record's effect with a
+ * holder that no longer exists. Callers hold mk_overlay_mutex.
+ */
+static bool mk_journal_instance_referenced(const struct mk_journal_entry *skip,
+					   int instance_id,
+					   u64 instance_serial)
+{
+	struct mk_overlay_tx *tx;
+	struct mk_journal_entry *e;
+
+	list_for_each_entry(tx, &mk_overlay_tx_list, list)
+		list_for_each_entry(e, &tx->journal, list) {
+			if (e == skip || e->kind < MK_JOURNAL_INST_MEM_ADDED ||
+			    e->kind > MK_JOURNAL_INST_DEV_REMOVED)
+				continue;
+			if (e->instance_id == instance_id &&
+			    e->instance_serial == instance_serial)
+				return true;
+		}
+
+	return false;
+}
+
 static int mk_journal_destroy_created_instance(struct mk_overlay_tx *tx,
 					       struct mk_journal_entry *e)
 {
@@ -1414,6 +1460,13 @@ static int mk_journal_destroy_created_instance(struct mk_overlay_tx *tx,
 		pr_warn("Rollback tx%d: instance '%s' is already gone\n",
 			tx->id, e->name);
 		return 0;
+	}
+
+	if (mk_journal_instance_referenced(e, instance->id, instance->serial)) {
+		pr_warn("Rollback tx%d: instance '%s' is still in another transaction's records\n",
+			tx->id, e->name);
+		mk_instance_put(instance);
+		return -EBUSY;
 	}
 
 	mutex_lock(&mk_instance_mutex);
@@ -1440,18 +1493,10 @@ static bool mk_journal_instance_gone(struct mk_journal_entry *e)
 	return gone;
 }
 
-static int mk_journal_revert_one(struct mk_overlay_tx *tx,
-				 struct mk_journal_entry *e)
+static int mk_journal_undo(struct mk_overlay_tx *tx,
+			   struct mk_journal_entry *e)
 {
 	bool moved;
-
-	if (e->kind >= MK_JOURNAL_INST_MEM_ADDED &&
-	    e->kind <= MK_JOURNAL_INST_DEV_REMOVED &&
-	    mk_journal_instance_gone(e)) {
-		pr_warn("Rollback tx%d: instance %d is already gone\n",
-			tx->id, e->instance_id);
-		return 0;
-	}
 
 	switch (e->kind) {
 	case MK_JOURNAL_POOL_MEM_ADDED:
@@ -1507,6 +1552,65 @@ static int mk_journal_revert_one(struct mk_overlay_tx *tx,
 	}
 
 	return -EINVAL;
+}
+
+static struct mk_holder mk_journal_who_holds(const struct mk_journal_entry *e)
+{
+	switch (e->kind) {
+	case MK_JOURNAL_POOL_MEM_ADDED:
+	case MK_JOURNAL_POOL_MEM_REMOVED:
+	case MK_JOURNAL_INST_MEM_ADDED:
+	case MK_JOURNAL_INST_MEM_REMOVED:
+		return mk_who_holds_mem(e->base, e->size);
+	case MK_JOURNAL_POOL_CPU_ADDED:
+	case MK_JOURNAL_POOL_CPU_REMOVED:
+	case MK_JOURNAL_INST_CPU_ADDED:
+	case MK_JOURNAL_INST_CPU_REMOVED:
+		return mk_who_holds_cpu(e->cpu);
+	case MK_JOURNAL_POOL_DEV_ADDED:
+	case MK_JOURNAL_POOL_DEV_REMOVED:
+	case MK_JOURNAL_INST_DEV_ADDED:
+	case MK_JOURNAL_INST_DEV_REMOVED:
+		return mk_who_holds_dev(e->domain, e->bus, e->devfn);
+	default:
+		return mk_holder_self();
+	}
+}
+
+/*
+ * Undo one recorded effect. Three states tell what undoing means:
+ * the resource is where the move left it (undo the move), where the
+ * move found it (nothing of it is left to undo, whatever undid it),
+ * or elsewhere - an effect no entry describes, the entry stays.
+ */
+static int mk_journal_revert_one(struct mk_overlay_tx *tx,
+				 struct mk_journal_entry *e)
+{
+	struct mk_holder now;
+
+	if (e->kind < MK_JOURNAL_POOL_MEM_REMOVED ||
+	    e->kind > MK_JOURNAL_INST_DEV_REMOVED)
+		return mk_journal_undo(tx, e);
+
+	if (e->kind >= MK_JOURNAL_INST_MEM_ADDED &&
+	    mk_journal_instance_gone(e)) {
+		pr_warn("Rollback tx%d: instance %d is already gone\n",
+			tx->id, e->instance_id);
+		return 0;
+	}
+
+	now = mk_journal_who_holds(e);
+
+	if (mk_holder_eq(&now, &e->from))
+		return 0;
+
+	if (!mk_holder_eq(&now, &e->to)) {
+		pr_warn("Rollback tx%d: resource held by neither end of its "
+			"recorded move, entry kept\n", tx->id);
+		return -EBUSY;
+	}
+
+	return mk_journal_undo(tx, e);
 }
 
 /**
