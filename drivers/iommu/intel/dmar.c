@@ -2355,9 +2355,7 @@ int dmar_hotplug_add_units(void *start, size_t len)
 	struct pci_dev *dev = NULL;
 	int count = 0, ret;
 
-	ret = intel_iommu_hotplug_start();
-	if (ret)
-		return ret;
+	intel_iommu_hotplug_start();
 
 	down_write(&dmar_global_lock);
 	ret = dmar_walk_drhds(start, len, dmar_validate_one_drhd, (void *)1);

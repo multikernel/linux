@@ -146,7 +146,7 @@ extern int dmar_parse_one_satc(struct acpi_dmar_header *hdr, void *arg);
 extern int dmar_release_one_atsr(struct acpi_dmar_header *hdr, void *arg);
 extern int dmar_iommu_hotplug(struct dmar_drhd_unit *dmaru, bool insert);
 extern int dmar_iommu_notify_scope_dev(struct dmar_pci_notify_info *info);
-extern int intel_iommu_hotplug_start(void);
+extern void intel_iommu_hotplug_start(void);
 #else /* !CONFIG_INTEL_IOMMU: */
 static inline int intel_iommu_init(void) { return -ENODEV; }
 static inline void intel_iommu_shutdown(void) { }
@@ -167,10 +167,7 @@ static inline int dmar_iommu_hotplug(struct dmar_drhd_unit *dmaru, bool insert)
 	return 0;
 }
 
-static inline int intel_iommu_hotplug_start(void)
-{
-	return 0;
-}
+static inline void intel_iommu_hotplug_start(void) { }
 #endif /* CONFIG_INTEL_IOMMU */
 
 #ifdef CONFIG_IRQ_REMAP

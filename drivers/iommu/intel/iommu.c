@@ -2691,24 +2691,24 @@ out_free_dmar:
  * intel_iommu_hotplug_start - Start the driver for units added after boot
  *
  * In a kernel that found none at boot, what intel_iommu_init() sets up
- * for all units, before the first is added.
- *
- * Return: 0, or -ENODEV if the driver is turned off
+ * for all units, before the first is added. With DMA remapping turned off
+ * the units may still remap interrupts, so that is no error.
  */
-int intel_iommu_hotplug_start(void)
+void intel_iommu_hotplug_start(void)
 {
 	static DEFINE_MUTEX(start_lock);
+	static bool started;
 
 	guard(mutex)(&start_lock);
-	if (intel_iommu_enabled)
-		return 0;
-	if (no_iommu || dmar_disabled)
-		return -ENODEV;
+	if (started || intel_iommu_enabled)
+		return;
+	started = true;
 
 	dmar_register_bus_notifier();
+	if (no_iommu || dmar_disabled)
+		return;
 	init_iommu_pm_ops();
 	intel_iommu_enabled = 1;
-	return 0;
 }
 
 static int domain_context_clear_one_cb(struct pci_dev *pdev, u16 alias, void *opaque)
