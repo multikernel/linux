@@ -135,6 +135,11 @@ static void mk_journal_del(struct mk_journal_entry *e)
 	kfree(e);
 }
 
+static int mk_journal_count(struct mk_overlay_tx *tx)
+{
+	return list_count_nodes(&tx->journal);
+}
+
 static void mk_journal_free(struct mk_overlay_tx *tx)
 {
 	struct mk_journal_entry *e, *tmp;
@@ -1427,8 +1432,15 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 
 	ret = mk_overlay_walk(tx, tx->dtbo_data);
 	if (ret < 0) {
+		int rret;
+
 		pr_err("Overlay tx%d: not applied to %s: %d\n", tx->id,
 		       tx->target_path, ret);
+		rret = mk_journal_revert(tx);
+		if (rret)
+			pr_err("Rollback tx%d: %d effect(s) of the failed transaction "
+			       "could not be reverted (%d); removing the directory retries\n",
+			       tx->id, mk_journal_count(tx), rret);
 		/* It still gets a directory, where the failure can be read */
 		tx->status = MK_OVERLAY_TX_FAILED;
 	} else {
@@ -1443,6 +1455,10 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 		ret = PTR_ERR(tx->dir_kn);
 		pr_err("Failed to create kernfs directory for transaction %d: %d\n",
 		       tx->id, ret);
+		if (mk_journal_revert(tx))
+			pr_err("Rollback tx%d: %d effect(s) of the transaction could not "
+			       "be reverted; the effects stay in place\n",
+			       tx->id, mk_journal_count(tx));
 		mk_overlay_tx_free(tx);
 		return ret;
 	}
@@ -1452,6 +1468,10 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 		pr_err("Failed to create attribute files for transaction %d: %d\n",
 		       tx->id, ret);
 		kernfs_remove(tx->dir_kn);
+		if (mk_journal_revert(tx))
+			pr_err("Rollback tx%d: %d effect(s) of the transaction could not "
+			       "be reverted; the effects stay in place\n",
+			       tx->id, mk_journal_count(tx));
 		mk_overlay_tx_free(tx);
 		return ret;
 	}
