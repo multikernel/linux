@@ -5969,11 +5969,15 @@ int __init its_init(struct fwnode_handle *handle, struct rdists *rdists,
 #ifdef CONFIG_MULTIKERNEL_ITS
 /*
  * A multikernel tenant leaves the ITSes to the kernel that spawned it,
- * but knows the GIC they belong to, in case it takes them over.
+ * but knows the GIC they belong to, in case it takes them over. Direct
+ * injection needs vPE tables that kernel keeps to itself, and KVM is told
+ * at boot whether there is any.
  */
 int __init its_init_tenant(struct rdists *rdists,
 			   struct irq_domain *parent_domain, u8 irq_prio)
 {
+	rdists->has_vlpis = false;
+	rdists->has_rvpeid = false;
 	return its_init_gic(rdists, parent_domain, irq_prio);
 }
 
@@ -6013,10 +6017,6 @@ int its_claim(struct fwnode_handle *handle, phys_addr_t base, u64 size,
 	}
 
 	if (first) {
-		/* Direct injection needs vPE tables the other kernel took along */
-		gic_rdists->has_vlpis = false;
-		gic_rdists->has_rvpeid = false;
-
 		migrate_disable();
 		err = allocate_lpi_tables();
 		migrate_enable();
