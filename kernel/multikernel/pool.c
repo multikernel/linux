@@ -259,6 +259,51 @@ int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base)
 }
 
 /**
+ * mk_pool_mem_grow_at() - Grow the pool with exactly this range
+ * @start: physical base, MHP_SUBSECTIONS_ALIGN aligned
+ * @size: bytes, MHP_SUBSECTIONS_ALIGN aligned
+ * @node: NUMA node of the range, or NUMA_NO_NODE to look it up
+ *
+ * What a shrink took out at these endpoints an undo puts back at the
+ * same ones: nothing is scanned for, the caller (the journal of a
+ * removed chunk) knows where the pool lost the range. A memory of
+ * that size somewhere else would strand the ranges its instance
+ * journal still names.
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+int mk_pool_mem_grow_at(phys_addr_t start, size_t size, int node)
+{
+	phys_addr_t end = start + size - 1;
+	struct mk_chunk *chunk;
+	int ret;
+
+	if (!size || !IS_ALIGNED(start | size, MHP_SUBSECTIONS_ALIGN))
+		return -EINVAL;
+	if (node == NUMA_NO_NODE)
+		node = memory_add_physaddr_to_nid(start);
+	if (node < 0 || node >= MAX_NUMNODES || !node_online(node))
+		return -EINVAL;
+
+	if (offline_and_remove_subsections(start, size))
+		return -EBUSY;
+
+	chunk = mk_chunk_claim(start, size, node, MK_POOL_CHUNK_NAME);
+	if (IS_ERR(chunk)) {
+		pr_err("%pa-%pa could not be put in the pool: %ld\n",
+		       &start, &end, PTR_ERR(chunk));
+		add_and_online_subsections(node, start, size, MMOP_ONLINE_KERNEL,
+					   "System RAM");
+		return PTR_ERR(chunk);
+	}
+
+	ret = mk_pool_chunk_add(chunk);
+	if (ret)
+		mk_chunk_drop(chunk);
+	return ret;
+}
+
+/**
  * mk_pool_mem_claim() - Put memory no kernel runs on into the pool
  * @start: physical base, MHP_SUBSECTIONS_ALIGN aligned
  * @size: bytes, MHP_SUBSECTIONS_ALIGN aligned

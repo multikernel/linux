@@ -364,6 +364,7 @@ void mk_chunk_drop(struct mk_chunk *chunk);
 
 /* pool.c */
 int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base);
+int mk_pool_mem_grow_at(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_shrink(phys_addr_t start, size_t size);
 int mk_pool_mem_undo(void);
