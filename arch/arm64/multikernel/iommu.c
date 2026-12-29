@@ -35,20 +35,74 @@
 #define pr_fmt(fmt) "mk_iommu: " fmt
 
 #include <linux/cleanup.h>
+#include <linux/irqchip/arm-gic-v3.h>
+#include <linux/irqdomain.h>
 #include <linux/msi.h>
 #include <linux/multikernel.h>
 #include <linux/of.h>
 #include <linux/pci.h>
+#include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 
 #include "internal.h"
-#include "iommu.h"
+
+#define MK_ITS_COMPATIBLE	"arm,gic-v3-its"
+#define MK_SMMU_COMPATIBLE	"arm,smmu-v3"
+#define MK_SMMU_DRIVER		"arm-smmu-v3"
 
 struct mk_iommu_type {
 	const char *compatible;
 	bool (*claimed)(struct device_node *np);
 	int (*claim)(struct device_node *np, u64 base, u64 size);
 };
+
+/* Its node is the fwnode of the domain of an ITS this kernel claimed */
+static bool mk_its_claimed(struct device_node *np)
+{
+	return irq_find_matching_fwnode(of_fwnode_handle(np), DOMAIN_BUS_ANY);
+}
+
+static int mk_its_claim(struct device_node *np, u64 base, u64 size)
+{
+	return its_claim(of_fwnode_handle(np), base, size);
+}
+
+/*
+ * The SMMUv3 driver finds a claimed one as it would at boot, and resets it
+ * to a stream table of this kernel's.
+ */
+static bool mk_smmu_claimed(struct device_node *np)
+{
+	struct device *dev = bus_find_device_by_of_node(&platform_bus_type, np);
+
+	put_device(dev);
+	return dev;
+}
+
+static int mk_smmu_claim(struct device_node *np, u64 base, u64 size)
+{
+	struct resource res = DEFINE_RES_MEM(base, size);
+	struct platform_device *pdev;
+	int ret;
+
+	pdev = platform_device_alloc(MK_SMMU_DRIVER, PLATFORM_DEVID_AUTO);
+	if (!pdev)
+		return -ENOMEM;
+	device_set_node(&pdev->dev, of_fwnode_handle(of_node_get(np)));
+	ret = platform_device_add_resources(pdev, &res, 1);
+	if (!ret)
+		ret = platform_device_add(pdev);
+	if (ret) {
+		platform_device_put(pdev);
+		return ret;
+	}
+	if (!device_is_bound(&pdev->dev)) {
+		platform_device_unregister(pdev);
+		return -ENODEV;
+	}
+	return 0;
+}
 
 /* In the order to claim them: an SMMU maps the doorbells of the ITSes */
 static const struct mk_iommu_type mk_iommu_types[] = {
@@ -216,4 +270,18 @@ int mk_arch_iommu_claim(u64 base)
 			return mk_smmu_claimed(np) ? 0 : mk_iommu_take_over();
 	}
 	return -ENODEV;
+}
+
+int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t phys_cpu, u32 vector, u32 *hwirq)
+{
+	int cpu = arch_cpu_from_physical_id(phys_cpu);
+	int lpi;
+
+	if (cpu < 0)
+		return -EINVAL;
+	lpi = its_irq_retarget(irq, cpu);
+	if (lpi < 0)
+		return lpi;
+	*hwirq = lpi;
+	return 0;
 }
