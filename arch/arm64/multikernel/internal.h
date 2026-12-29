@@ -29,6 +29,14 @@ static inline int mk_dtb_add_platform_acpi(void *fdt)
 }
 #endif
 
+#ifdef CONFIG_MULTIKERNEL_ITS
+void mk_iommu_promote(void);
+#else
+static inline void mk_iommu_promote(void)
+{
+}
+#endif
+
 /* Force halt through SDEI, where firmware has it */
 #ifdef CONFIG_ARM_SDE_INTERFACE
 int mk_dtb_add_sdei(void *fdt);

@@ -3859,37 +3859,6 @@ int its_irq_retarget(unsigned int irq, unsigned int cpu)
 	its_send_inv(its_dev, event);
 	return d->hwirq;
 }
-
-/*
- * The doorbell of the ITS behind a device with MSI domain @domain, or 0 if
- * no ITS is behind it
- */
-phys_addr_t its_msi_doorbell(struct irq_domain *domain)
-{
-	struct its_node *its;
-
-	if (!domain || domain->ops != &its_domain_ops)
-		return 0;
-	its = msi_get_domain_info(domain)->data;
-	return its->phys_base + GITS_TRANSLATER;
-}
-
-/* The @i-th ITS, or -ENOENT past the last */
-int its_unit_get(int i, struct its_unit_desc *desc)
-{
-	struct its_node *its;
-
-	guard(raw_spinlock)(&its_lock);
-	list_for_each_entry(its, &its_nodes, entry) {
-		if (i--)
-			continue;
-		desc->base = its->phys_base;
-		desc->size = SZ_128K;
-		desc->node = its->numa_node;
-		return 0;
-	}
-	return -ENOENT;
-}
 #endif
 
 /*

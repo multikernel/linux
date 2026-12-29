@@ -43,6 +43,11 @@ int __weak mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 	return 0;
 }
 
+int __weak mk_arch_pci_bus_msi(struct of_changeset *cs, struct device_node *np, u32 domain)
+{
+	return 0;
+}
+
 int __weak mk_arch_iommu_claim(u64 base)
 {
 	return -EOPNOTSUPP;

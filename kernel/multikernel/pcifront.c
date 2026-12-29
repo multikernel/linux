@@ -474,7 +474,9 @@ mk_pcifront_new_bus_node(struct of_changeset *cs, u16 domain, u8 busnr,
 	if (!ret && (desc->flags & MK_PCI_BUS_COHERENT))
 		ret = of_changeset_add_prop_bool(cs, np, "dma-coherent");
 	/* The host's routes end with the host */
-	if (!ret && (desc->flags & MK_PCI_BUS_MSI) && !mk_host_fenced())
+	if (!ret && mk_host_fenced())
+		ret = mk_arch_pci_bus_msi(cs, np, domain);
+	else if (!ret && (desc->flags & MK_PCI_BUS_MSI))
 		ret = mk_pcifront_bus_msi(cs, np);
 	return ret ? ERR_PTR(ret) : np;
 }

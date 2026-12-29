@@ -30,10 +30,12 @@ struct mk_instance_arch {
 };
 #endif
 
+struct device_node;
 struct irq_affinity_desc;
 struct kimage;
 struct mk_instance;
 struct notifier_block;
+struct of_changeset;
 struct pci_bus;
 struct pci_dev;
 struct pci_host_bridge;
@@ -817,6 +819,9 @@ void mk_arch_stop_in_changed(void);
 
 /* Arch properties of a spawn's /chosen; returns a libfdt error code */
 int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance);
+
+/* Properties for the MSIs of a new root bus at @np, of functions of the fenced host */
+int mk_arch_pci_bus_msi(struct of_changeset *cs, struct device_node *np, u32 domain);
 
 /* Take over an IOMMU unit of this kernel's fenced host, by its register base */
 int mk_arch_iommu_claim(u64 base);

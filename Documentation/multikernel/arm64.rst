@@ -123,6 +123,10 @@ that nobody drives any more. A level-triggered one would otherwise be
 taken again as soon as it was deactivated, for ever, by whichever CPU it
 is routed to, in that kernel or in a spawn that runs there later.
 
+The ITSes are the host's too. A tenant finds them in its host tree, where
+``status = "reserved"`` makes it leave them alone. One that has fenced its
+host takes them over at once, or with the SMMUs where the host has any.
+
 The **doorbell** of the message ring is SGI 7. All eight non-secure SGIs
 are in use on arm64, so with ``CONFIG_MULTIKERNEL`` it takes the place of
 the KGDB roundup IPI, and KGDB falls back to its generic roundup.
@@ -153,10 +157,10 @@ IOMMU
     follows memory that is added or removed at run time. A device without
     an IOMMU has unrestricted DMA.
 
-    A spawn that has fenced its host takes over the SMMUv3s along with the
-    ITSes, from their nodes in ``/chosen/multikernel,iommus``: a function's
-    MSIs pass the SMMU on the way to the ITS, so claiming one of the units
-    claims them all. The SMMUv3 driver then runs in the spawn with tables of
+    A spawn that has fenced its host takes over the SMMUv3s, from their
+    nodes in the host tree, along with the ITSes: a
+    function's MSIs pass the SMMU on the way to the ITS, so claiming one
+    SMMU claims them all. The SMMUv3 driver then runs in the spawn with tables of
     its own, but without the SMMU's event interrupts, as the spawn maps no
     SPIs: a device's DMA faults are blocked and not reported. No other kind
     of SMMU can be taken over.

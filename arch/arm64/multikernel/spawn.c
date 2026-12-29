@@ -123,10 +123,11 @@ int mk_arch_fence_cpu(struct mk_instance *instance, mk_phys_cpu_t phys_cpu)
 	return ret;
 }
 
-/* A fenced host's SPIs are nobody's: see gic_v3_disable_spis() */
+/* A fenced host's SPIs are nobody's, and its ITSes are this kernel's */
 void mk_arch_promote(void)
 {
 	gic_v3_disable_spis();
+	mk_iommu_promote();
 }
 
 /*

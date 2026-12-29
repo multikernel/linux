@@ -642,14 +642,6 @@ int gic_v3_send_sgi_to_mpidr(u64 mpidr, unsigned int sgi);
 void gic_v3_cpu_leave(void);
 void gic_v3_disable_spis(void);
 
-struct its_unit_desc {
-	u64	base;			/* ITS_base frame */
-	u64	size;			/* ITS_base and translation frames */
-	int	node;			/* NUMA node, or NUMA_NO_NODE */
-};
-
-int its_unit_get(int i, struct its_unit_desc *desc);
-phys_addr_t its_msi_doorbell(struct irq_domain *domain);
 #ifdef CONFIG_MULTIKERNEL_ITS
 int its_irq_retarget(unsigned int irq, unsigned int cpu);
 int its_init_tenant(struct rdists *rdists, struct irq_domain *parent_domain,

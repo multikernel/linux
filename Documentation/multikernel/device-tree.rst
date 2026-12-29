@@ -229,25 +229,36 @@ only the boot handoff knows::
                 multikernel,ivrs = [49 56 52 53 ...]; /* the firmware's IVRS table */
             };
         };
-        multikernel,iommus {                        /* or, on arm64 */
-            #address-cells = <2>;
-            #size-cells = <2>;
-            iommu@8080000 {
-                compatible = "multikernel,its";
-                reg = <0x0 0x8080000  0x0 0x20000>;
-                phandle = <0x6d6b0100>;
-                multikernel,msi-map = <0x0 0x0 0x0 0x5>; /* domain, rid, DeviceID, count */
-            };
-            iommu@9050000 {
-                compatible = "arm,smmu-v3";
-                reg = <0x0 0x9050000  0x0 0x20000>;
-                phandle = <0x6d6b0200>;
-                multikernel,iommu-map = <0x0 0x0 0x0 0x5>; /* domain, rid, StreamID, count */
-                #iommu-cells = <1>;
-                dma-coherent;
-            };
+    };
+
+On arm64 it is user space that describes the IOMMUs, and the ITSes with
+them, in the host tree of ``instance-create``::
+
+    multikernel,host-tree {
+        iommu@9050000 {
+            compatible = "arm,smmu-v3";
+            reg = <0x0 0x9050000  0x0 0x20000>;
+            #iommu-cells = <1>;
+            dma-coherent;
+            phandle = <0x6d6b0200>;
+        };
+        msi-controller@8080000 {
+            compatible = "arm,gic-v3-its";
+            status = "reserved";                    /* the host's until it is fenced */
+            reg = <0x0 0x8080000  0x0 0x20000>;
+            msi-controller;
+            #msi-cells = <1>;
+            phandle = <0x6d6b0100>;
+        };
+        pci@0 {
+            linux,pci-domain = <0>;
+            iommu-map = <0x0 0x6d6b0200 0x0 0x10000>; /* rid, SMMU, StreamID, count */
+            msi-map = <0x0 0x6d6b0100 0x0 0x10000>;   /* rid, ITS, DeviceID, count */
         };
     };
+
+The maps, with ``iommu-map-mask`` and ``msi-map-mask`` where needed, mean
+what they do on a host bridge, for every bus of the PCI domain.
 
 ``multikernel,flags`` in that ``chosen`` is what the host allows the run,
 and it is there only when a bit is set. The host makes it, and
