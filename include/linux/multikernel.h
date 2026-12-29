@@ -541,6 +541,7 @@ struct mk_pci_held {
 	struct pci_dev *pdevs[];
 };
 
+struct device_node *mk_host_pci_domain(u32 domain);
 struct mk_pci_held *mk_pci_hold(bool (*behind)(struct pci_dev *pdev, void *arg), void *arg);
 void mk_pci_unhold(struct mk_pci_held *held);
 

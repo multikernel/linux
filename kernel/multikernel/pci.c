@@ -202,6 +202,25 @@ void mk_pci_bus_describe(struct pci_bus *bus, struct mk_pci_bus_desc *desc)
 }
 
 /**
+ * mk_host_pci_domain - The IOMMU maps user space gave this kernel for a domain
+ * @domain: PCI domain number
+ *
+ * Return: the domain's node in the host tree for the caller to put, or NULL
+ */
+struct device_node *mk_host_pci_domain(u32 domain)
+{
+	struct device_node *tree __free(device_node) =
+		of_find_node_by_path("/chosen/multikernel,host-tree");
+	u32 nr;
+
+	for_each_child_of_node_scoped(tree, np) {
+		if (!of_property_read_u32(np, "linux,pci-domain", &nr) && nr == domain)
+			return of_node_get(np);
+	}
+	return NULL;
+}
+
+/**
  * mk_pci_hold - Stop the functions behind an IOMMU this kernel takes over
  * @behind: Whether a function is behind it
  * @arg: For @behind

@@ -209,21 +209,11 @@ only the boot handoff knows::
         multikernel,ipi-pages = <65>;
         multikernel,host-ipi-buffer = <...>;        /* the host's ring */
         multikernel,host-ipi-pages = <...>;
-
-        multikernel,iommus {                        /* the host's IOMMUs, on Intel */
-            #address-cells = <2>;
-            #size-cells = <2>;
-            iommu@fed90000 {
-                compatible = "multikernel,vtd";
-                reg = <0x0 0xfed90000  0x0 0x1000>;
-                linux,pci-domain = <0>;
-                multikernel,functions = <0x0 0x8>, <0x900 0x1>; /* rid, count */
-            };
-        };
     };
 
-On arm64 it is user space that describes the IOMMUs, and the ITSes with
-them, in the host tree of ``instance-create``::
+For a spawn that is to take over from its host, user space describes the
+IOMMUs in the host tree of ``instance-create``, and on arm64 the ITSes with
+them::
 
     multikernel,host-tree {
         iommu@9050000 {
@@ -251,7 +241,23 @@ them, in the host tree of ``instance-create``::
 The maps, with ``iommu-map-mask`` and ``msi-map-mask`` where needed, mean
 what they do on a host bridge, for every bus of the PCI domain.
 
-So it is on an AMD machine, where the firmware's own table has it all::
+So it is on an Intel machine, where a function's ID at its unit is its
+requester ID. The map also has the virtual functions not enabled yet::
+
+    multikernel,host-tree {
+        iommu@fed90000 {
+            compatible = "multikernel,vtd";
+            reg = <0x0 0xfed90000  0x0 0x1000>;
+            #iommu-cells = <1>;
+            phandle = <0x6d6b0200>;
+        };
+        pci@0 {
+            linux,pci-domain = <0>;
+            iommu-map = <0x8 0x6d6b0200 0x8 0x1>;   /* rid, unit, rid, count */
+        };
+    };
+
+On an AMD machine the firmware's own table has it all::
 
     multikernel,host-tree {
         iommu@fedc0000 {                            /* the first, for all of them */
@@ -306,13 +312,7 @@ What a spawn does with its tree:
   which admits nothing else on the shared fabric;
 * binds every bus and device to its node, so ``dev->of_node`` is set as on
   any devicetree platform;
-* names network devices from their node's ``label``;
-* on x86, registers each ``multikernel,vtd`` unit as driven by the host,
-  and composes the interrupt remapping entries of its devices in the
-  unit's ``multikernel,irte-block``, which the host checks against the
-  lease and writes. ``multikernel,functions`` says which functions sit
-  behind the unit, by requester ID. It passes that on to its own spawns
-  unchanged.
+* names network devices from their node's ``label``.
 
 The pool-CPUs list registers every CPU the instance might be handed later,
 because a kernel can only online a CPU whose physical id it enumerated at

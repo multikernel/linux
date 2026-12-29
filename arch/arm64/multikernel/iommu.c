@@ -44,8 +44,6 @@
 #include "internal.h"
 #include "iommu.h"
 
-#define MK_HOST_TREE_PATH	"/chosen/multikernel,host-tree"
-
 struct mk_iommu_type {
 	const char *compatible;
 	bool (*claimed)(struct device_node *np);
@@ -60,20 +58,6 @@ static const struct mk_iommu_type mk_iommu_types[] = {
 
 static const char * const mk_msi_maps[] = { "msi-map", "msi-map-mask", NULL };
 static const char * const mk_iommu_maps[] = { "iommu-map", "iommu-map-mask", NULL };
-
-/* The host tree's node of a PCI domain, or NULL */
-static struct device_node *mk_host_pci_domain(u32 domain)
-{
-	struct device_node *tree __free(device_node) =
-		of_find_node_by_path(MK_HOST_TREE_PATH);
-	u32 nr;
-
-	for_each_child_of_node_scoped(tree, np) {
-		if (!of_property_read_u32(np, "linux,pci-domain", &nr) && nr == domain)
-			return of_node_get(np);
-	}
-	return NULL;
-}
 
 static bool mk_iommu_behind(struct pci_dev *pdev, void *unused)
 {
