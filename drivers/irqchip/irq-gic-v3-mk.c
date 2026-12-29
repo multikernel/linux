@@ -39,10 +39,6 @@ static int mk_its_route(struct mk_its_irq *irq, unsigned int cpu, u32 *lpi)
 			    &irq->msg, lpi);
 }
 
-static void mk_its_nop(struct irq_data *d)
-{
-}
-
 /* Done when this returns: the host has moved the event, pending or not */
 static int mk_its_set_affinity(struct irq_data *d, const struct cpumask *mask, bool force)
 {
@@ -74,15 +70,13 @@ static void mk_its_compose_msi_msg(struct irq_data *d, struct msi_msg *msg)
 
 static struct irq_chip mk_its_chip = {
 	.name			= "MK-ITS",
-	.irq_mask		= mk_its_nop,
-	.irq_unmask		= mk_its_nop,
 	.irq_eoi		= irq_chip_eoi_parent,
 	.irq_set_affinity	= mk_its_set_affinity,
 	.irq_compose_msi_msg	= mk_its_compose_msi_msg,
 };
 
-static int mk_its_alloc_one(struct irq_domain *domain, unsigned int virq,
-			    struct pci_dev *pdev, u32 index)
+static int mk_its_alloc(struct irq_domain *domain, unsigned int virq,
+			unsigned int nr_irqs, void *args)
 {
 	struct irq_fwspec fwspec = {
 		.fwnode = domain->parent->fwnode,
@@ -90,16 +84,20 @@ static int mk_its_alloc_one(struct irq_domain *domain, unsigned int virq,
 		.param = { GIC_IRQ_TYPE_LPI, 0, IRQ_TYPE_EDGE_RISING },
 	};
 	unsigned int cpu = cpumask_first(cpu_online_mask);
+	msi_alloc_info_t *info = args;
 	struct mk_its_irq *irq;
 	struct irq_data *d;
 	u32 lpi;
 	int ret;
 
+	if (nr_irqs != 1)
+		return -EINVAL;
+
 	irq = kzalloc_obj(*irq);
 	if (!irq)
 		return -ENOMEM;
-	irq->pdev = pdev;
-	irq->index = index;
+	irq->pdev = to_pci_dev(msi_desc_to_dev(info->desc));
+	irq->index = info->desc->msi_index;
 
 	ret = mk_its_route(irq, cpu, &lpi);
 	if (!ret) {
@@ -121,37 +119,8 @@ static int mk_its_alloc_one(struct irq_domain *domain, unsigned int virq,
 /* The host keeps the event mapped until the lease ends */
 static void mk_its_free(struct irq_domain *domain, unsigned int virq, unsigned int nr_irqs)
 {
-	unsigned int i;
-
-	for (i = 0; i < nr_irqs; i++) {
-		struct irq_data *d = irq_domain_get_irq_data(domain, virq + i);
-
-		kfree(d->chip_data);
-		irq_domain_reset_irq_data(d);
-	}
-	irq_domain_free_irqs_parent(domain, virq, nr_irqs);
-}
-
-static int mk_its_alloc(struct irq_domain *domain, unsigned int virq,
-			unsigned int nr_irqs, void *args)
-{
-	msi_alloc_info_t *info = args;
-	struct device *dev = msi_desc_to_dev(info->desc);
-	unsigned int i;
-	int ret;
-
-	if (!dev_is_pci(dev))
-		return -EINVAL;
-
-	for (i = 0; i < nr_irqs; i++) {
-		ret = mk_its_alloc_one(domain, virq + i, to_pci_dev(dev),
-				       info->desc->msi_index + i);
-		if (ret) {
-			mk_its_free(domain, virq, i);
-			return ret;
-		}
-	}
-	return 0;
+	kfree(irq_domain_get_irq_data(domain, virq)->chip_data);
+	irq_domain_free_irqs_common(domain, virq, nr_irqs);
 }
 
 static const struct irq_domain_ops mk_its_domain_ops = {
