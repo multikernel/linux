@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * The host's IOMMUs, as a spawn sees them:
+ * The host's Intel IOMMUs, as a spawn sees them:
  *
  *   /chosen/multikernel,iommus {
  *       #address-cells = <2>; #size-cells = <2>;
  *       iommu@fed90000 { ... };
  *   };
  *
- * for a spawn that takes over from its host. What a unit's node says is
- * the vendor's: VT-d in dmar.c, AMD-Vi in amd_vi.c.
+ * for a spawn that takes over from its host. What a unit's node says is in
+ * dmar.c. AMD's come from user space instead, see amd_vi.c.
  *
  * The MSIs of the functions lent to a spawn stay in the host's remapping
  * units, which point them at the spawn's CPUs (kernel/multikernel/msi.c).
@@ -99,7 +99,7 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 		if (ret)
 			return ret;
 	}
-	if (!mk_dmar_units() && !mk_amd_vi_units())
+	if (!mk_dmar_units())
 		return 0;
 	ret = fdt_begin_node(fdt, "multikernel,iommus");
 	if (!ret)
@@ -108,8 +108,6 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 		ret = fdt_property_u32(fdt, "#size-cells", 2);
 	if (!ret)
 		ret = mk_dmar_emit_units(fdt);
-	if (!ret)
-		ret = mk_amd_vi_emit(fdt);
 	return ret ? ret : fdt_end_node(fdt);
 }
 

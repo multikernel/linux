@@ -3592,25 +3592,6 @@ static int __ref amd_iommu_init(void)
 
 #ifdef CONFIG_MULTIKERNEL
 /**
- * amd_iommu_first_unit - Where the registers of the first IOMMU are
- * @base: Filled with their physical address
- * @size: Filled with their size
- *
- * Return: false if the driver runs none
- */
-bool amd_iommu_first_unit(u64 *base, u64 *size)
-{
-	struct amd_iommu *iommu;
-
-	if (init_state != IOMMU_INITIALIZED)
-		return false;
-	iommu = list_first_entry(&amd_iommu_list, struct amd_iommu, list);
-	*base = iommu->mmio_phys;
-	*size = iommu->mmio_phys_end;
-	return true;
-}
-
-/**
  * amd_iommu_take_over - Start the IOMMUs of a kernel that is gone
  * @ivrs: The IVRS table of the machine
  *

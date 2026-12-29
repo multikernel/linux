@@ -19,7 +19,6 @@ struct task_struct;
 struct pci_dev;
 
 extern void amd_iommu_detect(void);
-bool amd_iommu_first_unit(u64 *base, u64 *size);
 int amd_iommu_take_over(struct acpi_table_header *ivrs);
 void amd_iommu_shutdown(void);
 

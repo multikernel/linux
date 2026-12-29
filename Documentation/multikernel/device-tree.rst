@@ -220,15 +220,6 @@ only the boot handoff knows::
                 multikernel,functions = <0x0 0x8>, <0x900 0x1>; /* rid, count */
             };
         };
-        multikernel,iommus {                        /* or, on AMD */
-            #address-cells = <2>;
-            #size-cells = <2>;
-            iommu@fedc0000 {                        /* the first, for all of them */
-                compatible = "multikernel,amd-vi";
-                reg = <0x0 0xfedc0000  0x0 0x4000>;
-                multikernel,ivrs = [49 56 52 53 ...]; /* the firmware's IVRS table */
-            };
-        };
     };
 
 On arm64 it is user space that describes the IOMMUs, and the ITSes with
@@ -259,6 +250,16 @@ them, in the host tree of ``instance-create``::
 
 The maps, with ``iommu-map-mask`` and ``msi-map-mask`` where needed, mean
 what they do on a host bridge, for every bus of the PCI domain.
+
+So it is on an AMD machine, where the firmware's own table has it all::
+
+    multikernel,host-tree {
+        iommu@fedc0000 {                            /* the first, for all of them */
+            compatible = "multikernel,amd-vi";
+            reg = <0x0 0xfedc0000  0x0 0x4000>;
+            multikernel,ivrs = [49 56 52 53 ...];   /* the firmware's IVRS table */
+        };
+    };
 
 ``multikernel,flags`` in that ``chosen`` is what the host allows the run,
 and it is there only when a bit is set. The host makes it, and
@@ -311,13 +312,7 @@ What a spawn does with its tree:
   unit's ``multikernel,irte-block``, which the host checks against the
   lease and writes. ``multikernel,functions`` says which functions sit
   behind the unit, by requester ID. It passes that on to its own spawns
-  unchanged;
-* on x86, registers each ``multikernel,amd-vi`` unit as driven by the host,
-  with what ``multikernel,msi-map`` says of the functions behind it, and
-  remaps the interrupts of its devices in tables of its own. The host
-  writes each entry into the table the unit has loaded, once it has checked
-  the lease and the CPU. A spawn that takes over has the unit load its
-  tables. It passes the node on to its own spawns unchanged.
+  unchanged.
 
 The pool-CPUs list registers every CPU the instance might be handed later,
 because a kernel can only online a CPU whose physical id it enumerated at

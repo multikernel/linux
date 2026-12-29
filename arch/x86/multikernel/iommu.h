@@ -43,18 +43,8 @@ static inline int mk_dmar_claim(u64 base)
 #endif
 
 #ifdef CONFIG_AMD_IOMMU
-bool mk_amd_vi_units(void);
-int mk_amd_vi_emit(void *fdt);
 int mk_amd_vi_claim(u64 base);
 #else
-static inline bool mk_amd_vi_units(void)
-{
-	return false;
-}
-static inline int mk_amd_vi_emit(void *fdt)
-{
-	return 0;
-}
 static inline int mk_amd_vi_claim(u64 base)
 {
 	return -ENODEV;
