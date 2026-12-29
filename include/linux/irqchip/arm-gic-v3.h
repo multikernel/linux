@@ -646,8 +646,7 @@ void gic_v3_disable_spis(void);
 int its_irq_retarget(unsigned int irq, unsigned int cpu);
 int its_init_tenant(struct rdists *rdists, struct irq_domain *parent_domain,
 		    u8 irq_prio);
-int its_claim(struct fwnode_handle *handle, phys_addr_t base, u64 size,
-	      int numa_node);
+int its_claim(struct fwnode_handle *handle, phys_addr_t base, u64 size);
 #else
 static inline int its_irq_retarget(unsigned int irq, unsigned int cpu)
 {

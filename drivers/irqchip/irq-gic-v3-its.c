@@ -5991,30 +5991,21 @@ static void its_claim_cpu(void *unused)
  * @handle: fwnode of the ITS's MSI domain
  * @base: physical base of the ITS
  * @size: size of its register frames
- * @numa_node: NUMA node of the ITS, or NUMA_NO_NODE
  *
  * Probed the way a kernel kexec booted probes it: the ITS is quiesced and
  * reset, and gets tables of this kernel's own. Whatever the other kernel
  * mapped is gone. The LPI tables of the redistributors stay where they are,
  * as they cannot be moved.
  */
-int its_claim(struct fwnode_handle *handle, phys_addr_t base, u64 size,
-	      int numa_node)
+int its_claim(struct fwnode_handle *handle, phys_addr_t base, u64 size)
 {
 	struct resource res = DEFINE_RES_MEM(base, size);
+	bool first = list_empty(&its_nodes);
 	struct its_node *its;
-	bool first;
 	int err;
 
 	if (!gic_rdists)
 		return -ENODEV;
-
-	scoped_guard(raw_spinlock, &its_lock) {
-		list_for_each_entry(its, &its_nodes, entry)
-			if (its->phys_base == base)
-				return 0;
-		first = list_empty(&its_nodes);
-	}
 
 	if (first) {
 		migrate_disable();
@@ -6027,7 +6018,7 @@ int its_claim(struct fwnode_handle *handle, phys_addr_t base, u64 size,
 	err = its_reset_one(&res);
 	if (err)
 		return err;
-	its = its_node_init(&res, handle, numa_node);
+	its = its_node_init(&res, handle, NUMA_NO_NODE);
 	if (!its)
 		return -ENOMEM;
 	err = its_probe_one(its);

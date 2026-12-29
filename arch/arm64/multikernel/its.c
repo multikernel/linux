@@ -7,7 +7,6 @@
 #include <linux/irqchip/arm-gic-v3.h>
 #include <linux/irqdomain.h>
 #include <linux/multikernel.h>
-#include <linux/numa.h>
 #include <linux/of.h>
 
 #include "iommu.h"
@@ -20,7 +19,7 @@ bool mk_its_claimed(struct device_node *np)
 
 int mk_its_claim(struct device_node *np, u64 base, u64 size)
 {
-	return its_claim(of_fwnode_handle(np), base, size, NUMA_NO_NODE);
+	return its_claim(of_fwnode_handle(np), base, size);
 }
 
 int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t phys_cpu, u32 vector, u32 *hwirq)
