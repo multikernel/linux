@@ -75,46 +75,34 @@ static struct irq_chip mk_irq_chip = {
 	.irq_compose_msi_msg	= mk_irq_compose_msi_msg,
 };
 
-static void mk_irq_free(struct irq_domain *domain, unsigned int virq, unsigned int nr_irqs)
-{
-	unsigned int i;
-
-	for (i = 0; i < nr_irqs; i++)
-		kfree(irq_domain_get_irq_data(domain, virq + i)->chip_data);
-	irq_domain_free_irqs_common(domain, virq, nr_irqs);
-}
-
 static int mk_irq_alloc(struct irq_domain *domain, unsigned int virq,
 			unsigned int nr_irqs, void *arg)
 {
 	struct irq_alloc_info *info = arg;
-	struct irq_data *d;
 	struct mk_irq *irq;
-	unsigned int i;
 	int ret;
 
-	if (!info || (info->type != X86_IRQ_ALLOC_TYPE_PCI_MSI &&
-		      info->type != X86_IRQ_ALLOC_TYPE_PCI_MSIX))
+	if (nr_irqs != 1)
 		return -EINVAL;
 
-	ret = irq_domain_alloc_irqs_parent(domain, virq, nr_irqs, arg);
-	if (ret < 0)
-		return ret;
+	irq = kzalloc_obj(*irq);
+	if (!irq)
+		return -ENOMEM;
+	irq->pdev = to_pci_dev(msi_desc_to_dev(info->desc));
+	irq->index = info->desc->msi_index;
 
-	for (i = 0; i < nr_irqs; i++) {
-		irq = kzalloc_obj(*irq);
-		if (!irq) {
-			mk_irq_free(domain, virq, nr_irqs);
-			return -ENOMEM;
-		}
-		irq->pdev = to_pci_dev(msi_desc_to_dev(info->desc));
-		irq->index = info->desc->msi_index + i;
-		d = irq_domain_get_irq_data(domain, virq + i);
-		d->hwirq = virq + i;
-		d->chip = &mk_irq_chip;
-		d->chip_data = irq;
+	ret = irq_domain_alloc_irqs_parent(domain, virq, nr_irqs, arg);
+	if (ret) {
+		kfree(irq);
+		return ret;
 	}
-	return 0;
+	return irq_domain_set_hwirq_and_chip(domain, virq, virq, &mk_irq_chip, irq);
+}
+
+static void mk_irq_free(struct irq_domain *domain, unsigned int virq, unsigned int nr_irqs)
+{
+	kfree(irq_domain_get_irq_data(domain, virq)->chip_data);
+	irq_domain_free_irqs_common(domain, virq, nr_irqs);
 }
 
 static int mk_irq_activate(struct irq_domain *domain, struct irq_data *d, bool reserve)
