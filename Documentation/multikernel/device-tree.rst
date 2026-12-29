@@ -210,7 +210,7 @@ only the boot handoff knows::
         multikernel,host-ipi-buffer = <...>;        /* the host's ring */
         multikernel,host-ipi-pages = <...>;
 
-        multikernel,iommus {                        /* the host's IOMMUs, on x86 */
+        multikernel,iommus {                        /* the host's IOMMUs, on Intel */
             #address-cells = <2>;
             #size-cells = <2>;
             iommu@fed90000 {
@@ -227,6 +227,24 @@ only the boot handoff knows::
                 compatible = "multikernel,amd-vi";
                 reg = <0x0 0xfedc0000  0x0 0x4000>;
                 multikernel,ivrs = [49 56 52 53 ...]; /* the firmware's IVRS table */
+            };
+        };
+        multikernel,iommus {                        /* or, on arm64 */
+            #address-cells = <2>;
+            #size-cells = <2>;
+            iommu@8080000 {
+                compatible = "multikernel,its";
+                reg = <0x0 0x8080000  0x0 0x20000>;
+                phandle = <0x6d6b0100>;
+                multikernel,msi-map = <0x0 0x0 0x0 0x5>; /* domain, rid, DeviceID, count */
+            };
+            iommu@9050000 {
+                compatible = "arm,smmu-v3";
+                reg = <0x0 0x9050000  0x0 0x20000>;
+                phandle = <0x6d6b0200>;
+                multikernel,iommu-map = <0x0 0x0 0x0 0x5>; /* domain, rid, StreamID, count */
+                #iommu-cells = <1>;
+                dma-coherent;
             };
         };
     };

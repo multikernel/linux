@@ -145,13 +145,21 @@ PCI devices
     again once the instance is stopped if the host should use the device.
 
 IOMMU
-    The SMMU stays with the host and is not described to a spawn, which
-    hands physical addresses to its devices. While an instance runs, each
+    The SMMU stays with the host, and a spawn hands physical addresses to
+    its devices. While an instance runs, each
     of its PCI devices behind an SMMU is attached to a domain that maps
     exactly the instance's memory, and the doorbell of the ITS behind that
     device, onto itself. It
     follows memory that is added or removed at run time. A device without
     an IOMMU has unrestricted DMA.
+
+    A spawn that has fenced its host takes over the SMMUv3s along with the
+    ITSes, from their nodes in ``/chosen/multikernel,iommus``: a function's
+    MSIs pass the SMMU on the way to the ITS, so claiming one of the units
+    claims them all. The SMMUv3 driver then runs in the spawn with tables of
+    its own, but without the SMMU's event interrupts, as the spawn maps no
+    SPIs: a device's DMA faults are blocked and not reported. No other kind
+    of SMMU can be taken over.
 
 Testing under QEMU
 ==================
