@@ -38,19 +38,25 @@ static const char mk_mem_resource_name[] = "System RAM (multikernel)";
  * is the set of CPUs this kernel owns, in the host and in spawn kernels
  * alike. A CPU comes from, or goes to, the pool this kernel manages, or
  * another kernel, for which the holder is NULL.
+ *
+ * Each call site reports the accounting into @moved: the caller's
+ * journal only records a move the bookkeeping confirms.
  */
 static void mk_account_cpu_online(mk_phys_cpu_t cpu_id,
-				  struct mk_resources *from)
+				  struct mk_resources *from, bool *moved)
 {
+	*moved = true;
 
 	if (mk_cpus_move_one(from, &mk_self->res, cpu_id))
 		pr_warn("Failed to track CPU %llu\n", cpu_id);
 }
 
 static void mk_account_cpu_offline(mk_phys_cpu_t cpu_id,
-				   struct mk_resources *to)
+				   struct mk_resources *to, bool *moved)
 {
 	struct mk_resources *self = &mk_self->res;
+
+	*moved = true;
 
 	/* The set does not see a CPU that sysfs brought online */
 	if (mk_cpus_move_one(mk_cpus_held(self, cpu_id) ? self : NULL, to,
@@ -76,10 +82,12 @@ static int mk_cpu_to_logical(mk_phys_cpu_t cpu_id)
 }
 
 static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags,
-			 struct mk_resources *from)
+			 struct mk_resources *from, bool *moved)
 {
 	int logical_cpu;
 	int ret;
+
+	*moved = false;
 
 	logical_cpu = mk_cpu_to_logical(cpu_id);
 	if (logical_cpu < 0) {
@@ -101,7 +109,7 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags,
 	if (cpu_online(logical_cpu)) {
 		pr_warn("CPU %d (phys %llu) already online\n",
 			logical_cpu, cpu_id);
-		mk_account_cpu_online(cpu_id, from);
+		mk_account_cpu_online(cpu_id, from, moved);
 		return 0;
 	}
 
@@ -129,16 +137,19 @@ static int mk_do_cpu_add(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags,
 		return ret;
 	}
 
-	mk_account_cpu_online(cpu_id, from);
+	mk_account_cpu_online(cpu_id, from, moved);
 
 	pr_info("Successfully added CPU %d (phys %llu)\n", logical_cpu, cpu_id);
 	return 0;
 }
 
-static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id, struct mk_resources *to)
+static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id, struct mk_resources *to,
+			    bool *moved)
 {
 	int logical_cpu;
 	int ret;
+
+	*moved = false;
 
 	logical_cpu = mk_cpu_to_logical(cpu_id);
 	if (logical_cpu < 0) {
@@ -149,7 +160,7 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id, struct mk_resources *to)
 	if (!cpu_online(logical_cpu)) {
 		pr_warn("CPU %d (phys %llu) already offline\n",
 			logical_cpu, cpu_id);
-		mk_account_cpu_offline(cpu_id, to);
+		mk_account_cpu_offline(cpu_id, to, moved);
 		return 0;
 	}
 
@@ -165,7 +176,7 @@ static int mk_do_cpu_remove(mk_phys_cpu_t cpu_id, struct mk_resources *to)
 		return ret;
 	}
 
-	mk_account_cpu_offline(cpu_id, to);
+	mk_account_cpu_offline(cpu_id, to, moved);
 
 	/*
 	 * Clear CPU from present mask to prevent host kernel from trying
@@ -288,13 +299,16 @@ static int mk_mem_node(u32 numa_node)
 	return nid;
 }
 
-static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_type)
+static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node,
+			 u32 mem_type, bool *moved)
 {
 	struct mk_mem_piece piece[3];
 	int ret, i, n;
 	int nid, online_type;
 	u64 phys_addr;
 	u64 size;
+
+	*moved = false;
 
 	phys_addr = PFN_PHYS(start_pfn);
 	size = PFN_PHYS(nr_pages);
@@ -320,16 +334,19 @@ static int mk_do_mem_add(u64 start_pfn, u64 nr_pages, u32 numa_node, u32 mem_typ
 		}
 	}
 
+	*moved = true;
 	return 0;
 }
 
-static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages)
+static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages, bool *moved)
 {
 	struct mk_mem_piece piece[3];
 	struct page *page;
 	int ret, i, n, nid, online_type;
 	u64 phys_addr;
 	u64 size;
+
+	*moved = false;
 
 	phys_addr = PFN_PHYS(start_pfn);
 	size = PFN_PHYS(nr_pages);
@@ -358,6 +375,7 @@ static int mk_do_mem_remove(u64 start_pfn, u64 nr_pages)
 		}
 	}
 
+	*moved = true;
 	return 0;
 }
 
@@ -413,10 +431,12 @@ static int mk_device_bind_default(struct pci_dev *pdev)
 }
 
 static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
-			    const char *driver_override, u32 flags)
+			    const char *driver_override, u32 flags, bool *moved)
 {
 	struct pci_dev *pdev;
 	int ret;
+
+	*moved = false;
 
 	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
 	if (!pdev) {
@@ -436,18 +456,23 @@ static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
 		ret = mk_device_bind_to(pdev, driver_override);
 	else
 		ret = mk_device_bind_default(pdev);
-	if (ret)
+	if (ret) {
 		pci_err(pdev, "not bound in this kernel: %d\n",
 			ret);
+		goto out;
+	}
+	*moved = true;
 out:
 	pci_dev_put(pdev);
 	return ret;
 }
 
-static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
+static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn, bool *moved)
 {
 	struct pci_dev *pdev;
 	int ret = 0;
+
+	*moved = false;
 
 	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
 	if (!pdev) {
@@ -478,19 +503,21 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 	if (ret) {
 		pci_err(pdev, "not held for instances: %d\n", ret);
 		mk_device_bind_default(pdev);
+		goto out;
 	}
+	*moved = true;
 out:
 	pci_dev_put(pdev);
 	return ret;
 }
 #else
 static int mk_do_device_add(u16 domain, u8 bus, u8 devfn,
-			    const char *driver_override, u32 flags)
+			    const char *driver_override, u32 flags, bool *moved)
 {
 	return -EOPNOTSUPP;
 }
 
-static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
+static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn, bool *moved)
 {
 	return -EOPNOTSUPP;
 }
@@ -502,6 +529,7 @@ static int mk_do_device_remove(u16 domain, u8 bus, u8 devfn)
 
 static int mk_hotplug_device_add(struct mk_device_resource_payload *dev)
 {
+	bool moved;
 	int ret;
 
 	/* The sender is another kernel: its strings end where this one says */
@@ -517,7 +545,7 @@ static int mk_hotplug_device_add(struct mk_device_resource_payload *dev)
 	}
 
 	return mk_do_device_add(dev->domain, dev->bus, dev->devfn,
-				dev->driver_override, dev->flags);
+				dev->driver_override, dev->flags, &moved);
 }
 
 static int mk_hotplug_run(u32 operation, void *payload, u32 payload_len)
@@ -526,6 +554,7 @@ static int mk_hotplug_run(u32 operation, void *payload, u32 payload_len)
 	struct mk_mem_resource_payload *mem = payload;
 	struct mk_device_resource_payload *dev = payload;
 	size_t size;
+	bool moved;
 
 	switch (operation) {
 	case MK_RES_CPU_ADD:
@@ -549,18 +578,21 @@ static int mk_hotplug_run(u32 operation, void *payload, u32 payload_len)
 	switch (operation) {
 	case MK_RES_CPU_ADD:
 		return mk_do_cpu_add(cpu->cpu_id, cpu->numa_node, cpu->flags,
-				     NULL);
+				     NULL, &moved);
 	case MK_RES_CPU_REMOVE:
-		return mk_do_cpu_remove(cpu->cpu_id, NULL);
+		return mk_do_cpu_remove(cpu->cpu_id, NULL, &moved);
 	case MK_RES_MEM_ADD:
 		return mk_do_mem_add(mem->start_pfn, mem->nr_pages,
-				     mem->numa_node, mem->mem_type);
+				     mem->numa_node, mem->mem_type, &moved);
 	case MK_RES_MEM_REMOVE:
-		return mk_do_mem_remove(mem->start_pfn, mem->nr_pages);
+		return mk_do_mem_remove(mem->start_pfn, mem->nr_pages, &moved);
 	case MK_RES_DEVICE_ADD:
 		return mk_hotplug_device_add(dev);
+	case MK_RES_DEVICE_REMOVE:
+		return mk_do_device_remove(dev->domain, dev->bus, dev->devfn,
+					   &moved);
 	default:
-		return mk_do_device_remove(dev->domain, dev->bus, dev->devfn);
+		return -EINVAL;
 	}
 }
 
@@ -612,15 +644,18 @@ void mk_hotplug_cleanup(void)
 /**
  * mk_pool_cpu_add - Move a CPU of this kernel into its assignable pool
  * @cpu_id: Physical CPU ID
+ * @moved: Set when the accounting recorded the CPU moving into the pool
  *
  * Only meaningful in a kernel that manages a pool.
  *
  * Returns: 0 on success, negative error code on failure
  */
-int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
+int mk_pool_cpu_add(mk_phys_cpu_t cpu_id, bool *moved)
 {
 	int logical_cpu;
 	int ret;
+
+	*moved = false;
 
 	/* Already there, and never this kernel's to give */
 	if (mk_arch_cpu_unclaimed(cpu_id))
@@ -647,7 +682,27 @@ int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
 		return ret;
 
 	/* Once parked, the CPU is assignable again */
-	return mk_do_cpu_remove(cpu_id, &mk_pool);
+	return mk_do_cpu_remove(cpu_id, &mk_pool, moved);
+}
+
+static bool mk_instance_holds_cpu(mk_phys_cpu_t cpu_id)
+{
+	struct mk_instance *instance;
+	int id;
+	bool held = false;
+
+	mutex_lock(&mk_instance_mutex);
+	idr_for_each_entry(&mk_instance_idr, instance, id) {
+		if (instance == mk_self)
+			continue;
+		if (mk_cpus_held(&instance->res, cpu_id)) {
+			held = true;
+			break;
+		}
+	}
+	mutex_unlock(&mk_instance_mutex);
+
+	return held;
 }
 
 /**
@@ -655,14 +710,19 @@ int mk_pool_cpu_add(mk_phys_cpu_t cpu_id)
  * @cpu_id: Physical CPU ID
  * @numa_node: NUMA node to online the CPU on
  * @flags: Additional flags
+ * @moved: Set when the accounting recorded the CPU leaving the pool
  *
  * Returns: 0 on success, negative error code on failure
  */
-int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
+int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags,
+		       bool *moved)
 {
+	*moved = false;
 
 	if (!mk_cpus_held(&mk_pool, cpu_id)) {
-		pr_err("CPU %llu is not free in the pool\n",
+		if (!mk_instance_holds_cpu(cpu_id))
+			return -ENOENT;
+		pr_err("CPU %llu is lent to an instance\n",
 		       cpu_id);
 		return -EBUSY;
 	}
@@ -674,7 +734,7 @@ int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
 	}
 
 	/* Once online, it is an ordinary CPU of this kernel */
-	return mk_do_cpu_add(cpu_id, numa_node, flags, &mk_pool);
+	return mk_do_cpu_add(cpu_id, numa_node, flags, &mk_pool, moved);
 }
 
 /**
@@ -683,13 +743,17 @@ int mk_pool_cpu_remove(mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
  * @bus: PCI bus
  * @devfn: PCI device and function (combined)
  * @label: Name the device had in this kernel, NULL for none
+ * @moved: Set when the device is the pool's on return
  *
  * Returns: 0 on success, negative error code on failure
  */
-int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
+int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label,
+		       bool *moved)
 {
 	struct pci_dev *pdev;
 	int ret;
+
+	*moved = false;
 
 	/* Already free in the pool */
 	if (mk_pci_held(&mk_pool, domain, bus, devfn))
@@ -704,7 +768,7 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 		goto out;
 	}
 
-	ret = mk_do_device_remove(domain, bus, devfn);
+	ret = mk_do_device_remove(domain, bus, devfn, moved);
 	if (ret)
 		goto out;
 
@@ -718,13 +782,37 @@ int mk_pool_device_add(u16 domain, u8 bus, u8 devfn, const char *label)
 		/* Untracked, the device would belong to neither side */
 		pr_err("device %04x:%02x:%02x.%x not taken into the pool: %d\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn), ret);
-		if (mk_do_device_add(domain, bus, devfn, NULL, 0))
+		if (!mk_do_device_add(domain, bus, devfn, NULL, 0, moved))
+			*moved = false;
+		else
 			pr_err("device %04x:%02x:%02x.%x could not be rebound to this kernel\n",
 			       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
+	} else {
+		*moved = true;
 	}
 out:
 	pci_dev_put(pdev);
 	return ret;
+}
+
+static bool mk_instance_holds_device(u16 domain, u8 bus, u8 devfn)
+{
+	struct mk_instance *instance;
+	int id;
+	bool held = false;
+
+	mutex_lock(&mk_instance_mutex);
+	idr_for_each_entry(&mk_instance_idr, instance, id) {
+		if (instance == mk_self)
+			continue;
+		if (mk_pci_held(&instance->res, domain, bus, devfn)) {
+			held = true;
+			break;
+		}
+	}
+	mutex_unlock(&mk_instance_mutex);
+
+	return held;
 }
 
 /**
@@ -734,20 +822,26 @@ out:
  * @devfn: PCI device and function (combined)
  * @driver_override: Target driver name for binding (can be NULL)
  * @flags: Additional flags
+ * @moved: Set when the accounting no longer holds the device in the pool
  *
  * Returns: 0 on success, negative error code on failure
  */
 int mk_pool_device_remove(u16 domain, u8 bus, u8 devfn,
-			  const char *driver_override, u32 flags)
+			  const char *driver_override, u32 flags, bool *moved)
 {
+	*moved = false;
+
 	if (!mk_pci_held(&mk_pool, domain, bus, devfn)) {
-		pr_err("device %04x:%02x:%02x.%x is not free in the pool\n",
+		if (!mk_instance_holds_device(domain, bus, devfn))
+			return -ENOENT;
+		pr_err("device %04x:%02x:%02x.%x is lent to an instance\n",
 		       domain, bus, PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return -EBUSY;
 	}
 
 	/* Released, it leaves the pool by itself */
-	return mk_do_device_add(domain, bus, devfn, driver_override, flags);
+	return mk_do_device_add(domain, bus, devfn, driver_override, flags,
+				moved);
 }
 
 /*
@@ -780,9 +874,11 @@ static int mk_hotplug_request(struct mk_instance *instance, u32 operation,
 }
 
 static int mk_stopped_cpu_remove(struct mk_instance *instance,
-				 mk_phys_cpu_t cpu_id)
+				 mk_phys_cpu_t cpu_id, bool *moved)
 {
 	int ret;
+
+	*moved = false;
 
 	/* The instance may have been started since its state was read */
 	ret = mk_arch_confirm_parked(cpu_id);
@@ -792,16 +888,20 @@ static int mk_stopped_cpu_remove(struct mk_instance *instance,
 		return ret;
 	}
 
-	return mk_cpus_move_one(&instance->res, &mk_pool, cpu_id);
+	ret = mk_cpus_move_one(&instance->res, &mk_pool, cpu_id);
+	*moved = !ret;
+	return ret;
 }
 
 static int mk_running_cpu_remove(struct mk_instance *instance,
-				 mk_phys_cpu_t cpu_id)
+				 mk_phys_cpu_t cpu_id, bool *moved)
 {
 	struct mk_cpu_resource_payload payload = {
 		.cpu_id = cpu_id,
 	};
 	int ret;
+
+	*moved = false;
 
 	/* The pool set must be able to take the CPU once it parks */
 	ret = mk_cpus_reserve(&mk_pool, 1);
@@ -810,8 +910,16 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 
 	ret = mk_hotplug_request(instance, MK_RES_CPU_REMOVE, &payload,
 				 sizeof(payload));
-	if (ret < 0)
+	if (ret < 0) {
+		/*
+		 * No answer is not no removal: its kernel may still be
+		 * working on it, so the caller records the CPU as moved
+		 * and the rollback finds where it ended up.
+		 */
+		if (ret == -ETIMEDOUT)
+			*moved = true;
 		return ret;
+	}
 
 	/* Offline in its kernel before it has parked; until then it stays */
 	ret = mk_arch_confirm_parked(cpu_id);
@@ -822,40 +930,45 @@ static int mk_running_cpu_remove(struct mk_instance *instance,
 	}
 
 	mk_instance_forbid_cpu_msi(instance, cpu_id);
-	return mk_cpus_move_one(&instance->res, &mk_pool, cpu_id);
+	ret = mk_cpus_move_one(&instance->res, &mk_pool, cpu_id);
+	*moved = !ret;
+	return ret;
 }
 
 /**
  * mk_send_cpu_remove - Take a CPU from an instance
  * @instance_id: Target instance ID
  * @cpu_id: Physical CPU ID to remove
+ * @moved: Set when the CPU is recorded as leaving the instance
  *
  * Returns: 0 on success, negative error code on failure or timeout
  */
-int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id)
+int mk_send_cpu_remove(int instance_id, mk_phys_cpu_t cpu_id, bool *moved)
 {
 	struct mk_instance *instance;
 	int ret;
 
+	*moved = false;
+
 	if (instance_id == mk_self->id)
-		return !mk_pool_empty() ? mk_pool_cpu_add(cpu_id) :
-					  mk_do_cpu_remove(cpu_id, NULL);
+		return !mk_pool_empty() ? mk_pool_cpu_add(cpu_id, moved) :
+					  mk_do_cpu_remove(cpu_id, NULL, moved);
 
 	instance = mk_instance_find(instance_id);
 	if (!instance)
 		return -ENODEV;
 
 	if (instance->state == MK_STATE_ACTIVE)
-		ret = mk_running_cpu_remove(instance, cpu_id);
+		ret = mk_running_cpu_remove(instance, cpu_id, moved);
 	else
-		ret = mk_stopped_cpu_remove(instance, cpu_id);
+		ret = mk_stopped_cpu_remove(instance, cpu_id, moved);
 
 	mk_instance_put(instance);
 	return ret;
 }
 
 static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id,
-			      u32 numa_node, u32 flags)
+			      u32 numa_node, u32 flags, bool *moved)
 {
 	struct mk_cpu_resource_payload payload = {
 		.cpu_id = cpu_id,
@@ -863,6 +976,8 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 		.flags = flags,
 	};
 	int ret;
+
+	*moved = false;
 
 	if (!mk_cpus_held(&mk_pool, cpu_id)) {
 		pr_err("CPU %llu is not in this kernel's pool\n",
@@ -892,6 +1007,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 	ret = mk_instance_take_cpu(instance, cpu_id);
 	if (ret)
 		goto forbid;
+	*moved = true;
 
 	ret = mk_hotplug_request(instance, MK_RES_CPU_ADD, &payload,
 				 sizeof(payload));
@@ -905,6 +1021,7 @@ static int mk_running_cpu_add(struct mk_instance *instance, mk_phys_cpu_t cpu_id
 		return ret;
 	}
 	mk_cpus_move_one(&instance->res, &mk_pool, cpu_id);
+	*moved = false;
 
 forbid:
 	mk_instance_forbid_cpu_msi(instance, cpu_id);
@@ -917,28 +1034,36 @@ forbid:
  * @cpu_id: Physical CPU ID to add
  * @numa_node: NUMA node for the CPU
  * @flags: Additional flags
+ * @moved: Set when the CPU is recorded as the instance's
  *
  * Returns: 0 on success, negative error code on failure or timeout
  */
-int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node, u32 flags)
+int mk_send_cpu_add(int instance_id, mk_phys_cpu_t cpu_id, u32 numa_node,
+		    u32 flags, bool *moved)
 {
 	struct mk_instance *instance;
 	int ret;
 
+	*moved = false;
+
 	if (instance_id == mk_self->id) {
 		if (!mk_pool_empty())
-			return mk_pool_cpu_remove(cpu_id, numa_node, flags);
-		return mk_do_cpu_add(cpu_id, numa_node, flags, NULL);
+			return mk_pool_cpu_remove(cpu_id, numa_node, flags,
+						  moved);
+		return mk_do_cpu_add(cpu_id, numa_node, flags, NULL, moved);
 	}
 
 	instance = mk_instance_find(instance_id);
 	if (!instance)
 		return -ENODEV;
 
-	if (instance->state == MK_STATE_ACTIVE)
-		ret = mk_running_cpu_add(instance, cpu_id, numa_node, flags);
-	else
+	if (instance->state == MK_STATE_ACTIVE) {
+		ret = mk_running_cpu_add(instance, cpu_id, numa_node, flags,
+					 moved);
+	} else {
 		ret = mk_instance_take_cpu(instance, cpu_id);
+		*moved = !ret;
+	}
 
 	mk_instance_put(instance);
 	return ret;
@@ -955,7 +1080,8 @@ static void mk_instance_unreach_memory(struct mk_instance *instance,
 
 /* The range is already the instance's; on failure it is not any more */
 static int mk_running_mem_add(struct mk_instance *instance,
-			      struct mk_mem_resource_payload *payload)
+			      struct mk_mem_resource_payload *payload,
+			      bool *moved)
 {
 	phys_addr_t start = PFN_PHYS(payload->start_pfn);
 	size_t size = PFN_PHYS(payload->nr_pages);
@@ -976,6 +1102,7 @@ static int mk_running_mem_add(struct mk_instance *instance,
 	mk_instance_unreach_memory(instance, start, size);
 remove:
 	mk_instance_remove_memory_region(instance, start, size);
+	*moved = false;
 	return ret;
 }
 
@@ -986,6 +1113,7 @@ remove:
  * @nr_pages: Number of pages
  * @numa_node: NUMA node ID
  * @mem_type: Memory type
+ * @moved: Set when the range is recorded as the instance's
  *
  * The range is taken from the pool for the instance first, so that it
  * must be free pool memory and no other instance can be given it; for an
@@ -994,7 +1122,7 @@ remove:
  * Returns: 0 on success, negative error code on failure
  */
 int mk_send_mem_add(int instance_id, u64 start_pfn, u64 nr_pages,
-		    u32 numa_node, u32 mem_type)
+		    u32 numa_node, u32 mem_type, bool *moved)
 {
 	struct mk_mem_resource_payload payload = {
 		.start_pfn = start_pfn,
@@ -1005,8 +1133,11 @@ int mk_send_mem_add(int instance_id, u64 start_pfn, u64 nr_pages,
 	struct mk_instance *instance;
 	int ret;
 
+	*moved = false;
+
 	if (instance_id == mk_self->id)
-		return mk_do_mem_add(start_pfn, nr_pages, numa_node, mem_type);
+		return mk_do_mem_add(start_pfn, nr_pages, numa_node, mem_type,
+				     moved);
 
 	instance = mk_instance_find(instance_id);
 	if (!instance)
@@ -1015,15 +1146,18 @@ int mk_send_mem_add(int instance_id, u64 start_pfn, u64 nr_pages,
 	/* Before the running kernel takes the memory on, not after */
 	ret = mk_instance_add_memory_region(instance, PFN_PHYS(start_pfn),
 					    PFN_PHYS(nr_pages));
-	if (!ret && instance->state == MK_STATE_ACTIVE)
-		ret = mk_running_mem_add(instance, &payload);
+	if (!ret) {
+		*moved = true;
+		if (instance->state == MK_STATE_ACTIVE)
+			ret = mk_running_mem_add(instance, &payload, moved);
+	}
 
 	mk_instance_put(instance);
 	return ret;
 }
 
 static int mk_running_mem_remove(struct mk_instance *instance, u64 start_pfn,
-				 u64 nr_pages)
+				 u64 nr_pages, bool *moved)
 {
 	struct mk_mem_resource_payload payload = {
 		.start_pfn = start_pfn,
@@ -1032,6 +1166,8 @@ static int mk_running_mem_remove(struct mk_instance *instance, u64 start_pfn,
 	phys_addr_t start = PFN_PHYS(start_pfn);
 	size_t size = PFN_PHYS(nr_pages);
 	int ret;
+
+	*moved = false;
 
 	/* Before the running kernel gives the memory up, not after */
 	ret = mk_instance_begin_memory_removal(instance, start, size);
@@ -1047,6 +1183,7 @@ static int mk_running_mem_remove(struct mk_instance *instance, u64 start_pfn,
 
 	mk_instance_unreach_memory(instance, start, size);
 	mk_instance_finish_memory_removal(instance, start, size);
+	*moved = true;
 	return ret;
 }
 
@@ -1055,40 +1192,47 @@ static int mk_running_mem_remove(struct mk_instance *instance, u64 start_pfn,
  * @instance_id: Target instance ID
  * @start_pfn: Starting page frame number
  * @nr_pages: Number of pages
+ * @moved: Set when the range is back with the pool on record
  *
  * Returns: 0 on success, negative error code on failure
  */
-int mk_send_mem_remove(int instance_id, u64 start_pfn, u64 nr_pages)
+int mk_send_mem_remove(int instance_id, u64 start_pfn, u64 nr_pages,
+		       bool *moved)
 {
 	struct mk_instance *instance;
 	int ret;
 
+	*moved = false;
+
 	if (instance_id == mk_self->id)
-		return mk_do_mem_remove(start_pfn, nr_pages);
+		return mk_do_mem_remove(start_pfn, nr_pages, moved);
 
 	instance = mk_instance_find(instance_id);
 	if (!instance)
 		return -ENODEV;
 
-	if (instance->state == MK_STATE_ACTIVE)
-		ret = mk_running_mem_remove(instance, start_pfn, nr_pages);
-	else
+	if (instance->state == MK_STATE_ACTIVE) {
+		ret = mk_running_mem_remove(instance, start_pfn, nr_pages, moved);
+	} else {
 		ret = mk_instance_remove_memory_region(instance,
 						       PFN_PHYS(start_pfn),
 						       PFN_PHYS(nr_pages));
+		*moved = !ret;
+	}
 
 	mk_instance_put(instance);
 	return ret;
 }
 
 static int mk_self_device_add(u16 domain, u8 bus, u8 devfn,
-			      const char *driver_override, u32 flags)
+			      const char *driver_override, u32 flags,
+			      bool *moved)
 {
 	int ret;
 
 	if (!mk_pool_empty())
 		return mk_pool_device_remove(domain, bus, devfn, driver_override,
-					     flags);
+					     flags, moved);
 
 	if (mk_parent()) {
 		ret = mk_pcifront_adopt_function(domain, bus, devfn);
@@ -1096,12 +1240,14 @@ static int mk_self_device_add(u16 domain, u8 bus, u8 devfn,
 			return ret;
 	}
 
-	return mk_do_device_add(domain, bus, devfn, driver_override, flags);
+	return mk_do_device_add(domain, bus, devfn, driver_override, flags,
+				moved);
 }
 
 static int mk_running_device_add(struct mk_instance *instance,
 				 struct pci_dev *pdev,
-				 const char *driver_override, u32 flags)
+				 const char *driver_override, u32 flags,
+				 bool *moved)
 {
 	struct mk_device_resource_payload payload = {
 		.domain = pci_domain_nr(pdev->bus),
@@ -1114,6 +1260,8 @@ static int mk_running_device_add(struct mk_instance *instance,
 	};
 	const char *label;
 	int ret;
+
+	*moved = false;
 
 	if (mk_iommu_group_shared(pdev)) {
 		pci_err(pdev, "shares an IOMMU group, which an instance has from its start or not at all\n");
@@ -1140,6 +1288,7 @@ static int mk_running_device_add(struct mk_instance *instance,
 		mk_lease_fence(instance, pdev);
 		return ret;
 	}
+	*moved = true;
 
 	ret = mk_pci_move_one(&mk_pool, &instance->res, payload.domain,
 			      payload.bus, payload.devfn);
@@ -1157,19 +1306,22 @@ static int mk_running_device_add(struct mk_instance *instance,
  * @devfn: PCI device and function (combined)
  * @driver_override: Target driver name for binding (can be NULL)
  * @flags: Additional flags
+ * @moved: Set when the device is lent to the instance
  *
  * Returns: 0 on success, negative error code on failure
  */
 int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
-		       const char *driver_override, u32 flags)
+		       const char *driver_override, u32 flags, bool *moved)
 {
 	struct mk_instance *instance;
 	struct pci_dev *pdev;
 	int ret;
 
+	*moved = false;
+
 	if (instance_id == mk_self->id)
 		return mk_self_device_add(domain, bus, devfn, driver_override,
-					  flags);
+					  flags, moved);
 
 	instance = mk_instance_find(instance_id);
 	if (!instance)
@@ -1177,6 +1329,7 @@ int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 
 	if (instance->state != MK_STATE_ACTIVE) {
 		ret = mk_pci_move_one(&mk_pool, &instance->res, domain, bus, devfn);
+		*moved = !ret;
 		goto out;
 	}
 
@@ -1194,7 +1347,7 @@ int mk_send_device_add(int instance_id, u16 domain, u8 bus, u8 devfn,
 		goto out;
 	}
 
-	ret = mk_running_device_add(instance, pdev, driver_override, flags);
+	ret = mk_running_device_add(instance, pdev, driver_override, flags, moved);
 	pci_dev_put(pdev);
 out:
 	mk_instance_put(instance);
@@ -1202,7 +1355,7 @@ out:
 }
 
 static int mk_running_device_remove(struct mk_instance *instance, u16 domain,
-				    u8 bus, u8 devfn)
+				    u8 bus, u8 devfn, bool *moved)
 {
 	struct mk_device_resource_payload payload = {
 		.domain = domain,
@@ -1211,6 +1364,8 @@ static int mk_running_device_remove(struct mk_instance *instance, u16 domain,
 	};
 	struct pci_dev *pdev;
 	int ret;
+
+	*moved = false;
 
 	pdev = pci_get_domain_bus_and_slot(domain, bus, devfn);
 
@@ -1229,6 +1384,7 @@ static int mk_running_device_remove(struct mk_instance *instance, u16 domain,
 
 	if (pdev)
 		mk_lease_fence(instance, pdev);
+	*moved = true;
 
 	ret = mk_pci_move_one(&instance->res, &mk_pool, domain, bus,
 			      devfn);
@@ -1248,29 +1404,37 @@ out:
  * @domain: PCI domain
  * @bus: PCI bus
  * @devfn: PCI device and function (combined)
+ * @moved: Set when the device is no longer lent to the instance
  *
  * Returns: 0 on success, negative error code on failure
  */
-int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn)
+int mk_send_device_remove(int instance_id, u16 domain, u8 bus, u8 devfn,
+			  bool *moved)
 {
 	struct mk_instance *instance;
 	int ret;
 
+	*moved = false;
+
 	if (instance_id == mk_self->id) {
 		if (!mk_pool_empty())
-			return mk_pool_device_add(domain, bus, devfn, NULL);
-		return mk_do_device_remove(domain, bus, devfn);
+			return mk_pool_device_add(domain, bus, devfn, NULL,
+						  moved);
+		return mk_do_device_remove(domain, bus, devfn, moved);
 	}
 
 	instance = mk_instance_find(instance_id);
 	if (!instance)
 		return -ENODEV;
 
-	if (instance->state == MK_STATE_ACTIVE)
-		ret = mk_running_device_remove(instance, domain, bus, devfn);
-	else
+	if (instance->state == MK_STATE_ACTIVE) {
+		ret = mk_running_device_remove(instance, domain, bus, devfn,
+					       moved);
+	} else {
 		ret = mk_pci_move_one(&instance->res, &mk_pool,
 				      domain, bus, devfn);
+		*moved = !ret;
+	}
 
 	mk_instance_put(instance);
 	return ret;

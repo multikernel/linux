@@ -323,6 +323,7 @@ enum mk_instance_state {
 
 struct mk_instance {
 	int id;
+	u64 serial;			/* Never reused, unlike the ID */
 	char *name;
 	enum mk_instance_state state;
 
