@@ -416,6 +416,8 @@ void mk_arch_promote(void)
 
 	machine_ops = mk_native_ops;
 	machine_ops.emergency_restart = mk_machine_reset;
+	/* A parked CPU spins where it has no MWAIT, a halted one does not */
+	smp_ops.stop_this_cpu = NULL;
 }
 
 /*
