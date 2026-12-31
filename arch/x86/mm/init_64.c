@@ -1452,6 +1452,9 @@ void mark_rodata_ro(void)
 	 */
 	all_end = roundup((unsigned long)_brk_end, PMD_SIZE);
 	set_memory_nx(text_end, (all_end - text_end) >> PAGE_SHIFT);
+	if (retain_initmem)
+		set_memory_rox((unsigned long)__init_begin,
+			       (__inittext_end - __init_begin) >> PAGE_SHIFT);
 
 	set_ftrace_ops_ro();
 

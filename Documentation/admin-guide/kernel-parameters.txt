@@ -6640,6 +6640,10 @@ Kernel parameters
 			Useful for devices that are detected asynchronously
 			(e.g. USB and MMC devices).
 
+	retain_initmem	[X86] Do not free the memory of init code and data after
+			boot. A multikernel spawn that may take the machine
+			over from its host needs it to start ACPI then.
+
 	retain_initrd	[RAM] Keep initrd memory after extraction. After boot, it will
 			be accessible via /sys/firmware/initrd.
 

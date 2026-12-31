@@ -1000,11 +1000,25 @@ void free_kernel_image_pages(const char *what, void *begin, void *end)
 		set_memory_np_noalias(begin_ul, len_pages);
 }
 
+bool retain_initmem __ro_after_init;
+
+static int __init retain_initmem_param(char *str)
+{
+	if (*str)
+		return 0;
+	retain_initmem = true;
+	return 1;
+}
+__setup("retain_initmem", retain_initmem_param);
+
 void __ref free_initmem(void)
 {
 	e820__reallocate_tables();
 
 	mem_encrypt_free_decrypted_mem();
+
+	if (retain_initmem)
+		return;
 
 	free_kernel_image_pages("unused kernel image (initmem)",
 				&__init_begin, &__init_end);

@@ -17,4 +17,7 @@ int kernel_ident_mapping_init(struct x86_mapping_info *info, pgd_t *pgd_page,
 
 void kernel_ident_mapping_free(struct x86_mapping_info *info, pgd_t *pgd);
 
+/* The init memory stays after boot, for init code to be called */
+extern bool retain_initmem;
+
 #endif /* _ASM_X86_INIT_H */
