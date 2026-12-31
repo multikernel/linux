@@ -77,25 +77,8 @@ phys_addr_t mk_pool_mem_alloc(size_t size, int node)
 	return 0;
 }
 
-static unsigned long mk_pool_algo_at(unsigned long *map, unsigned long size,
-				     unsigned long start, unsigned int nr,
-				     void *data, struct gen_pool *pool,
-				     unsigned long start_addr)
-{
-	unsigned long addr = *(unsigned long *)data;
-	unsigned long bit;
-
-	if (addr < start_addr)
-		return size;
-	bit = (addr - start_addr) >> pool->min_alloc_order;
-	if (bit >= size || bitmap_find_next_zero_area(map, size, bit, nr, 0) != bit)
-		return size;
-	return bit;
-}
-
 int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size)
 {
-	unsigned long start = addr;
 	struct mk_chunk *chunk;
 
 	if (!size || !PAGE_ALIGNED(addr) || !PAGE_ALIGNED(size))
@@ -103,8 +86,8 @@ int mk_pool_mem_alloc_at(phys_addr_t addr, size_t size)
 
 	guard(mutex)(&mk_resources_lock);
 	chunk = mk_pool_chunk_find(addr);
-	if (!chunk || gen_pool_alloc_algo(chunk->range.alloc, size, mk_pool_algo_at,
-					  &start) != start)
+	if (!chunk || !mk_range_alloc(&chunk->range, size, PAGE_SIZE, addr,
+				      addr + size - 1))
 		return -EBUSY;
 	return chunk->node;
 }

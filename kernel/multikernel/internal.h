@@ -198,6 +198,8 @@ int mk_instance_destroy(struct mk_instance *instance);
 void mk_instance_remove_dir(struct mk_instance *instance, struct kernfs_node *kn);
 
 /* mem.c: the regions of an instance */
+phys_addr_t mk_range_alloc(struct mk_range *range, size_t size, size_t align,
+			   phys_addr_t min, phys_addr_t max);
 int mk_instance_alloc_memory(struct mk_instance *instance, size_t size, int node);
 void mk_instance_free_regions(struct mk_instance *instance);
 phys_addr_t mk_instance_pool_alloc(struct mk_instance *instance, size_t size,

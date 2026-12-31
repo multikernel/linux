@@ -21,17 +21,17 @@
 
 #include "internal.h"
 
-struct mk_region_range {
+struct mk_alloc_bounds {
 	unsigned long min, max, align;
 };
 
 /* First fit like gen_pool_first_fit_align(), kept inside [min, max] */
-static unsigned long mk_region_algo_range(unsigned long *map, unsigned long size,
-					unsigned long start, unsigned int nr,
-					void *data, struct gen_pool *pool,
-					unsigned long start_addr)
+static unsigned long mk_range_algo(unsigned long *map, unsigned long size,
+				   unsigned long start, unsigned int nr,
+				   void *data, struct gen_pool *pool,
+				   unsigned long start_addr)
 {
-	struct mk_region_range *r = data;
+	struct mk_alloc_bounds *r = data;
 	int order = pool->min_alloc_order;
 	unsigned long align_mask = (r->align >> order) - 1;
 	unsigned long align_off = (start_addr & (r->align - 1)) >> order;
@@ -49,6 +49,27 @@ static unsigned long mk_region_algo_range(unsigned long *map, unsigned long size
 }
 
 /**
+ * mk_range_alloc() - Allocate from a range
+ * @range: the range, which may have its allocator taken away
+ * @size: bytes
+ * @align: alignment, a power of 2 of at least PAGE_SIZE
+ * @min: Lowest physical address the allocation may start at
+ * @max: Highest physical address the allocation may end at
+ *
+ * Return: physical address of the allocated memory, or 0 on failure.
+ */
+phys_addr_t mk_range_alloc(struct mk_range *range, size_t size, size_t align,
+			   phys_addr_t min, phys_addr_t max)
+{
+	struct mk_alloc_bounds bounds = { .min = min, .max = max, .align = align };
+
+	lockdep_assert_held(&mk_resources_lock);
+	if (!range->alloc || range->res.end < min || range->res.start > max)
+		return 0;
+	return gen_pool_alloc_algo(range->alloc, size, mk_range_algo, &bounds);
+}
+
+/**
  * mk_instance_pool_alloc() - Allocate from an instance's memory
  * @instance: Instance to allocate from
  * @size: Size to allocate
@@ -62,19 +83,14 @@ phys_addr_t mk_instance_pool_alloc(struct mk_instance *instance, size_t size,
 				   size_t align, phys_addr_t min,
 				   phys_addr_t max)
 {
-	struct mk_region_range r = { .min = min, .max = max };
 	struct mk_range *region;
-	unsigned long addr;
+	phys_addr_t addr;
 
-	r.align = roundup_pow_of_two(max_t(size_t, align, PAGE_SIZE));
+	align = roundup_pow_of_two(max_t(size_t, align, PAGE_SIZE));
 
 	guard(mutex)(&mk_resources_lock);
 	list_for_each_entry(region, &instance->res.memory, list) {
-		if (!region->alloc || region->res.end < min ||
-		    region->res.start > max)
-			continue;
-		addr = gen_pool_alloc_algo(region->alloc, size,
-					   mk_region_algo_range, &r);
+		addr = mk_range_alloc(region, size, align, min, max);
 		if (addr)
 			return addr;
 	}
