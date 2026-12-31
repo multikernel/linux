@@ -202,17 +202,38 @@ void mk_pool_mem_zfree(phys_addr_t phys, size_t size)
 	mk_pool_mem_free(phys, size);
 }
 
-/* On failure @chunk is still the caller's; on success it is the pool's. */
+/*
+ * On failure @chunk is still the caller's; on success it is the pool's.
+ * Chunks are kept largest first, so that an allocation that does not name
+ * its address leaves alone a small one that was claimed for where it is.
+ */
 static int mk_pool_chunk_add(struct mk_chunk *chunk)
 {
+	struct mk_chunk *pos;
 	int ret = mk_range_open(&chunk->range, chunk->node);
 
 	if (ret)
 		return ret;
 
 	guard(mutex)(&mk_resources_lock);
-	list_add_tail(&chunk->range.list, &mk_pool.memory);
+	list_for_each_entry(pos, &mk_pool.memory, range.list) {
+		if (resource_size(&pos->range.res) < resource_size(&chunk->range.res))
+			break;
+	}
+	list_add_tail(&chunk->range.list, &pos->range.list);
 	return 0;
+}
+
+/*
+ * As if the chunk had never been taken: claimed memory was never this
+ * kernel's, so it is only let go, and can be claimed again.
+ */
+static void mk_pool_chunk_undo(struct mk_chunk *chunk)
+{
+	if (chunk->claimed)
+		mk_chunk_drop(chunk);
+	else
+		mk_chunk_return(chunk);
 }
 
 /* Out of the pool, unless something is allocated from it */
@@ -228,10 +249,10 @@ static int mk_pool_chunk_unlink(struct mk_chunk *chunk)
 }
 
 /**
- * mk_pool_mem_grow() - Take a contiguous chunk out of this kernel for the pool
- * @size: chunk size in bytes, page aligned; rounded up to MHP_SUBSECTIONS_ALIGN
+ * mk_pool_mem_grow() - Take a contiguous chunk for the pool
+ * @start: physical base, or MK_ANYWHERE; see mk_chunk_take()
+ * @size: chunk size in bytes
  * @node: NUMA node to allocate from, or NUMA_NO_NODE for any node
- * @out_base: optional output for the physical base of the new chunk
  *
  * The chunk is hot-removed until mk_pool_mem_shrink() returns it: spawn
  * kernels execute out of it, and this kernel keeps no mapping of it
@@ -239,58 +260,18 @@ static int mk_pool_chunk_unlink(struct mk_chunk *chunk)
  *
  * Return: 0 on success, negative error code on failure.
  */
-int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base)
+int mk_pool_mem_grow(phys_addr_t start, size_t size, int node)
 {
 	struct mk_chunk *chunk;
 	int ret;
 
-	chunk = mk_chunk_take(size, node, MK_POOL_CHUNK_NAME);
-	if (IS_ERR(chunk))
-		return PTR_ERR(chunk);
-
-	ret = mk_pool_chunk_add(chunk);
-	if (ret) {
-		mk_chunk_return(chunk);
-		return ret;
-	}
-	if (out_base)
-		*out_base = chunk->range.res.start;
-	return 0;
-}
-
-/**
- * mk_pool_mem_claim() - Put memory no kernel runs on into the pool
- * @start: physical base, MHP_SUBSECTIONS_ALIGN aligned
- * @size: bytes, MHP_SUBSECTIONS_ALIGN aligned
- * @node: NUMA node of the range, or NUMA_NO_NODE to look it up
- *
- * For RAM of a fenced predecessor that this kernel took over but never
- * added: it is out of every zone already, as a grown chunk is, and a
- * shrink adds it to this kernel like any other chunk. The caller vouches
- * that the range is RAM; anything this kernel knows at that address,
- * RAM, a device window or another chunk, makes the claim fail.
- *
- * Return: 0 on success, negative error code on failure.
- */
-int mk_pool_mem_claim(phys_addr_t start, size_t size, int node)
-{
-	struct mk_chunk *chunk;
-	int ret;
-
-	if (!size || !IS_ALIGNED(start | size, MHP_SUBSECTIONS_ALIGN))
-		return -EINVAL;
-	if (node == NUMA_NO_NODE)
-		node = memory_add_physaddr_to_nid(start);
-	if (node < 0 || node >= MAX_NUMNODES || !node_online(node))
-		return -EINVAL;
-
-	chunk = mk_chunk_claim(start, size, node, MK_POOL_CHUNK_NAME);
+	chunk = mk_chunk_take(start, size, node, MK_POOL_CHUNK_NAME);
 	if (IS_ERR(chunk))
 		return PTR_ERR(chunk);
 
 	ret = mk_pool_chunk_add(chunk);
 	if (ret)
-		mk_chunk_drop(chunk);
+		mk_pool_chunk_undo(chunk);
 	return ret;
 }
 
@@ -333,9 +314,7 @@ int mk_pool_mem_shrink(phys_addr_t start, size_t size)
 /**
  * mk_pool_mem_undo() - Take every chunk out of the pool the way it came
  *
- * For a baseline that failed. A grown chunk goes back to this kernel. A
- * claimed one was never this kernel's, so it is only let go, and can be
- * claimed again.
+ * For a baseline that failed.
  *
  * Return: 0 when the pool is empty, -EBUSY when a chunk holds an
  * allocation and stays.
@@ -357,10 +336,7 @@ int mk_pool_mem_undo(void)
 
 	list_for_each_entry_safe(chunk, tmp, &gone, range.list) {
 		list_del(&chunk->range.list);
-		if (chunk->claimed)
-			mk_chunk_drop(chunk);
-		else
-			mk_chunk_return(chunk);
+		mk_pool_chunk_undo(chunk);
 	}
 	return ret;
 }

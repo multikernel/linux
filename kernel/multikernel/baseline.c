@@ -25,7 +25,8 @@
 
 #include "internal.h"
 
-#define MK_BASELINE_MAX_MEM_REQS MAX_NUMNODES
+/* One for each node, and a few ranges named beside them */
+#define MK_BASELINE_MAX_MEM_REQS (MAX_NUMNODES + 4)
 
 /* What a baseline asks for, parsed and checked before any of it is moved */
 struct mk_baseline {
@@ -84,7 +85,6 @@ static int mk_baseline_parse_memory(const void *fdt, int resources_node,
 		}
 
 		reg = fdt_getprop(fdt, node, "reg", &len);
-		reqs[n].claim = reg;
 		if (reg) {
 			if (len != 16) {
 				pr_err("Baseline %s: 'reg' must be one <base size> pair of u64\n",
@@ -99,6 +99,7 @@ static int mk_baseline_parse_memory(const void *fdt, int resources_node,
 				pr_err("Baseline %s: needs 'size' or 'reg'\n", name);
 				return -EINVAL;
 			}
+			reqs[n].base = MK_ANYWHERE;
 			reqs[n].size = fdt64_to_cpu(*size);
 		}
 		if (!reqs[n].size || !PAGE_ALIGNED(reqs[n].size)) {
@@ -256,14 +257,9 @@ static int mk_baseline_grow_pool(const struct mk_mem_request *reqs, int n)
 	int i, ret;
 
 	for (i = 0; i < n; i++) {
-		if (reqs[i].claim)
-			ret = mk_pool_mem_claim(reqs[i].base, reqs[i].size,
-						reqs[i].node);
-		else
-			ret = mk_pool_mem_grow(reqs[i].size, reqs[i].node, NULL);
+		ret = mk_pool_mem_grow(reqs[i].base, reqs[i].size, reqs[i].node);
 		if (ret) {
-			pr_err("Baseline: failed to %s %llu MB on node %d: %d\n",
-			       reqs[i].claim ? "claim" : "allocate",
+			pr_err("Baseline: failed to take %llu MB on node %d: %d\n",
 			       reqs[i].size >> 20, reqs[i].node, ret);
 			return ret;
 		}

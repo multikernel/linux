@@ -160,7 +160,7 @@ static int mk_park_table_create(void)
 	if (WARN_ON_ONCE(mk_cell_park_end - mk_cell_park_start > PAGE_SIZE))
 		return -E2BIG;
 
-	chunk = mk_chunk_take(mk_park_table_size(nr), NUMA_NO_NODE,
+	chunk = mk_chunk_take(MK_ANYWHERE, mk_park_table_size(nr), NUMA_NO_NODE,
 			      "Multikernel Park Table");
 	if (IS_ERR(chunk))
 		return PTR_ERR(chunk);

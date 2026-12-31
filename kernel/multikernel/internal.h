@@ -146,16 +146,14 @@ struct mk_virtio_dev {
 
 /**
  * struct mk_mem_request - memory asked for, where a holder has ranges
- * @base: the range to claim when @claim, else unused
+ * @base: where the memory is, or MK_ANYWHERE
  * @size: bytes
  * @node: NUMA node to take it from, NUMA_NO_NODE for any
- * @claim: the memory is at @base and no kernel runs on it
  */
 struct mk_mem_request {
 	u64 base;
 	u64 size;
 	int node;
-	bool claim;
 };
 
 /* The resources node of a device tree, parsed */
@@ -358,13 +356,10 @@ int mk_pci_move_one(struct mk_resources *from, struct mk_resources *to,
 }
 
 /* chunk.c */
-struct mk_chunk *mk_chunk_claim(phys_addr_t start, size_t size, int node,
-				const char *name);
 void mk_chunk_drop(struct mk_chunk *chunk);
 
 /* pool.c */
-int mk_pool_mem_grow(size_t size, int node, phys_addr_t *out_base);
-int mk_pool_mem_claim(phys_addr_t start, size_t size, int node);
+int mk_pool_mem_grow(phys_addr_t start, size_t size, int node);
 int mk_pool_mem_shrink(phys_addr_t start, size_t size);
 int mk_pool_mem_undo(void);
 phys_addr_t mk_pool_mem_alloc(size_t size, int node);

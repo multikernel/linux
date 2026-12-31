@@ -533,7 +533,7 @@ static int mk_overlay_pool_memory_add(struct mk_overlay_tx *tx, const void *fdt,
 		return 0;
 	}
 
-	ret = mk_pool_mem_grow(size, node, NULL);
+	ret = mk_pool_mem_grow(MK_ANYWHERE, size, node);
 	if (ret)
 		pr_err("Overlay tx%d: cannot grow the pool by %llu MB: %d\n",
 		       tx->id, size >> 20, ret);
@@ -563,7 +563,7 @@ static int mk_overlay_pool_memory_remove(struct mk_overlay_tx *tx,
 	 * Only the capacity can be restored: the kernel has since handed
 	 * the old range back to the buddy allocator.
 	 */
-	ret = mk_pool_mem_grow(size, node, NULL);
+	ret = mk_pool_mem_grow(MK_ANYWHERE, size, node);
 	if (ret)
 		pr_err("Rollback tx%d: cannot grow the pool back by %llu MB: %d\n",
 		       tx->id, size >> 20, ret);

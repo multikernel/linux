@@ -229,7 +229,11 @@ struct mk_chunk {
 	bool claimed;
 };
 
-struct mk_chunk *mk_chunk_take(size_t size, int node, const char *name);
+/* A start address for memory wanted at none in particular */
+#define MK_ANYWHERE	PHYS_ADDR_MAX
+
+struct mk_chunk *mk_chunk_take(phys_addr_t start, size_t size, int node,
+			       const char *name);
 void mk_chunk_return(struct mk_chunk *chunk);
 int mk_chunk_map(phys_addr_t start, size_t size);
 void mk_chunk_unmap(phys_addr_t start, size_t size);
