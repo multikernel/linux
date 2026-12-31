@@ -35,7 +35,8 @@
  * Once the host is fenced, nobody is left to hand this kernel a
  * function, so it takes the host's functions itself, as the host
  * described them when it booted this kernel: their IDs in the host tree
- * user space wrote, their buses in multikernel,pci-buses.
+ * user space wrote, their buses in multikernel,pci-buses. On x86 it gives
+ * up its buses instead, and ACPI finds everything where it really is.
  */
 
 #define pr_fmt(fmt) "mk_pcifront: " fmt
@@ -291,7 +292,12 @@ static int mk_pcifront_add_windows(struct device_node *np,
  */
 static void mk_pcifront_release_bridge(struct pci_host_bridge *bridge)
 {
-	bridge->domain_nr = PCI_DOMAIN_NR_NOT_SET;
+	struct mk_pcifront_bus *fb = pci_host_bridge_priv(bridge);
+
+	if (IS_ENABLED(CONFIG_PCI_DOMAINS_GENERIC))
+		bridge->domain_nr = PCI_DOMAIN_NR_NOT_SET;
+	if (fb->ecam)
+		iounmap(fb->ecam);
 }
 
 /*
@@ -327,6 +333,7 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 		goto err;
 	}
 
+	bridge->release_fn = mk_pcifront_release_bridge;
 	fb = pci_host_bridge_priv(bridge);
 	fb->domain = domain;
 	fb->busnr = range[0];
@@ -352,10 +359,8 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 	bridge->dev.of_node = of_node_get(np);
 	bridge->busnr = range[0];
 	bridge->ops = &mk_pcifront_ops;
-	if (IS_ENABLED(CONFIG_PCI_DOMAINS_GENERIC)) {
+	if (IS_ENABLED(CONFIG_PCI_DOMAINS_GENERIC))
 		bridge->domain_nr = domain;
-		bridge->release_fn = mk_pcifront_release_bridge;
-	}
 
 	ret = mk_arch_pcifront_prepare(bridge, domain);
 	if (ret)
@@ -390,8 +395,6 @@ static int mk_pcifront_probe(struct platform_device *pdev)
 err_node:
 	of_node_put(np);
 err_free_windows:
-	if (fb->ecam)
-		iounmap(fb->ecam);
 	resource_list_for_each_entry(entry, &bridge->windows)
 		kfree(entry->res);
 	pci_free_host_bridge(bridge);
@@ -711,6 +714,8 @@ static int mk_pcifront_host_bus(u16 domain, u8 bus, struct mk_pci_bus_desc *desc
  * Before the fence the function is the host's, and its config space is
  * out of reach: only the host may lend it.
  *
+ * On x86 the fence has found all functions there are, see mk_acpi_start().
+ *
  * Return: 0 once the function is on a bus of this kernel, -EPERM while
  * the host is not fenced, -ENOENT when the host did not describe it, or
  * another -errno
@@ -730,6 +735,8 @@ int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn)
 	}
 	if (!mk_host_fenced())
 		return -EPERM;
+	if (IS_ENABLED(CONFIG_X86))
+		return -ENODEV;
 
 	ret = mk_pcifront_host_ids(domain, bus, devfn, &vendor, &device, label,
 				   sizeof(label));
@@ -753,14 +760,32 @@ int mk_pcifront_adopt_function(u16 domain, u8 bus, u8 devfn)
 	return ret;
 }
 
+void mk_pcifront_release(void)
+{
+	struct mk_pcifront_bus *fb, *next;
+
+	mutex_lock(&mk_pcifront_mutex);
+	pci_lock_rescan_remove();
+	list_for_each_entry_safe(fb, next, &mk_pcifront_buses, list) {
+		struct pci_bus *bus = pci_host_bridge_from_priv(fb)->bus;
+
+		pci_stop_root_bus(bus);
+		list_del_rcu(&fb->list);
+		synchronize_rcu();
+		pci_remove_root_bus(bus);
+	}
+	pci_unlock_rescan_remove();
+	mutex_unlock(&mk_pcifront_mutex);
+}
+
 static const struct of_device_id mk_pcifront_of_match[] = {
 	{ .compatible = MK_PCI_HOST_BRIDGE },
 	{ }
 };
 
 /*
- * A bus is never given back, and a hot add relies on its bus being there
- * once the bus node is added.
+ * No bus is given back while the host runs, and a hot add relies on its bus
+ * being there once the bus node is added.
  */
 static struct platform_driver mk_pcifront_driver = {
 	.probe = mk_pcifront_probe,

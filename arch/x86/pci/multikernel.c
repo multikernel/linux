@@ -100,3 +100,22 @@ int __init pci_multikernel_init(void)
 	pcibios_disable_irq = NULL;
 	return 0;
 }
+
+/*
+ * The host is gone: set config space up as pci_arch_init() does at boot,
+ * except that ECAM comes up while there is no other access. With one, windows
+ * of a machine that DMI does not date have to be in the E820 map, and a spawn
+ * has neither DMI nor the machine's map.
+ */
+void __init pci_multikernel_take_over(void)
+{
+	int type;
+
+	pci_probe |= PCI_PROBE_CONF1 | PCI_PROBE_MMCONF;
+	type = pci_direct_probe();
+
+	raw_pci_ops = NULL;
+	raw_pci_ext_ops = NULL;
+	pci_mmcfg_early_init();
+	pci_direct_init(type);
+}

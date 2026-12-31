@@ -167,9 +167,14 @@ int mk_e820_fill(struct mk_instance *instance, struct boot_params *params);
 int mk_e820_emit_firmware_ram(void *fdt);
 void mk_e820_promote(void);
 
-/* The host's IO-APICs, for a spawn that may fence it */
-int mk_ioapic_emit(void *fdt);
-void mk_ioapic_promote(void);
+/* ACPI, for a spawn that may fence its host to start once it did */
+#if defined(CONFIG_ACPI) && defined(CONFIG_PCI)
+void mk_acpi_start(void);
+#else
+static inline void mk_acpi_start(void)
+{
+}
+#endif
 
 /* Turns off the IOMMUs this kernel took over, if any */
 void mk_iommu_shutdown(void);

@@ -15,6 +15,7 @@
 #define pr_fmt(fmt) "mk_spawn: " fmt
 
 #include <linux/delay.h>
+#include <linux/efi.h>
 #include <linux/err.h>
 #include <linux/gfp.h>
 #include <linux/init.h>
@@ -201,6 +202,26 @@ static void mk_spawn_calibration(struct mk_spawn_context *ctx, int cpu)
 	local_irq_restore(flags);
 }
 
+/* The boot loader leaves it to EFI where there is one, as for a kexec */
+static u64 mk_acpi_root_pointer(void)
+{
+	if (boot_params.acpi_rsdp_addr || !IS_ENABLED(CONFIG_EFI))
+		return boot_params.acpi_rsdp_addr;
+	if (efi.acpi20 != EFI_INVALID_TABLE_ADDR)
+		return efi.acpi20;
+	return efi.acpi != EFI_INVALID_TABLE_ADDR ? efi.acpi : 0;
+}
+
+/*
+ * A spawn that may take the machine over starts ACPI when it does. The
+ * tables are no business of others.
+ */
+static void mk_spawn_firmware(struct mk_spawn_context *ctx,
+			      const struct mk_instance *instance)
+{
+	ctx->bp.acpi_rsdp_addr = instance->may_fence ? mk_acpi_root_pointer() : 0;
+}
+
 /**
  * mk_arch_spawn_instance - Build boot state and start an instance's boot CPU
  * @image: Loaded kimage for the instance
@@ -253,6 +274,7 @@ int mk_arch_spawn_instance(struct kimage *image, struct mk_instance *instance)
 	ctx->kernel_entry = image->arch.mk_kernel_entry;
 	ctx->park_table = mk_park_table_phys();
 	mk_spawn_calibration(ctx, cpu);
+	mk_spawn_firmware(ctx, instance);
 
 	args[0] = ctx->identity_cr3;
 	args[1] = virt_to_phys(&ctx->bp);
@@ -404,19 +426,25 @@ static void __noreturn mk_machine_reset(void)
 	}
 }
 
+int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
+{
+	return instance->may_fence ? mk_e820_emit_firmware_ram(fdt) : 0;
+}
+
 /*
  * A spawn that fenced its host is the machine: nothing is left to hand
  * parked CPUs out again, so from here on it goes down as a machine does.
  */
 void mk_arch_promote(void)
 {
-	mk_ioapic_promote();
 	mk_e820_promote();
 
 	machine_ops = mk_native_ops;
 	machine_ops.emergency_restart = mk_machine_reset;
 	/* A parked CPU spins where it has no MWAIT, a halted one does not */
 	smp_ops.stop_this_cpu = NULL;
+
+	mk_acpi_start();
 }
 
 /*

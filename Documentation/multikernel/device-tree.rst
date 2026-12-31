@@ -262,10 +262,23 @@ takes them into its own firmware map when it has fenced the host and not
 before, so that memory it then maps without owning it, such as a file
 system kept through the takeover, counts as RAM and not as a device's.
 
-It gets ``multikernel,ioapics`` there too: pairs of APIC ID and address,
-one cell each, of the host's IO-APICs. A fenced host leaves their pins
-unmasked, and the spawn masks them as part of the fence, before it takes
-over an IOMMU.
+A spawn boots without ACPI. On x86 one that may fence starts it as part of
+the fence, and needs these on its command line from user space:
+
+``retain_initmem``
+  The code that finds the hardware is init code. Without this the spawn
+  leaves the hardware alone.
+
+``acpi_no_memhotplug``
+  ACPI must not add the machine's memory, which user space moves.
+
+The spawn gives up the root buses made from its tree, and finds the PCI devices,
+the IOMMUs, the IO-APICs and the rest of the machine as a kernel does at
+boot. Every function is then on the bus the firmware has it on, also one
+that the spawn was lent, whose driver starts anew. User space must clear
+``drivers_autoprobe`` of the PCI bus before the fence and set it after
+resetting the devices. A failure is in the kernel log, does not fail the
+fence, and leaves the devices missing or without drivers.
 
 ``multikernel,channel`` is the memory the host and the instance share, and
 is there for every instance. It starts with the flag that tells the

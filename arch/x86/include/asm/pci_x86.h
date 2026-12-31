@@ -162,6 +162,7 @@ extern int pci_legacy_init(void);
 #if defined(CONFIG_PCI) && defined(CONFIG_MULTIKERNEL)
 extern int __init pci_multikernel_init(void);
 extern int __init pci_multikernel_arch_init(void);
+extern void __init pci_multikernel_take_over(void);
 #endif
 extern void pcibios_fixup_irqs(void);
 

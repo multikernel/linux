@@ -13,16 +13,6 @@
 #include <asm/irq_vectors.h>
 #include <asm/multikernel.h>
 
-int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
-{
-	int ret;
-
-	if (!instance->may_fence)
-		return 0;
-	ret = mk_e820_emit_firmware_ram(fdt);
-	return ret ? ret : mk_ioapic_emit(fdt);
-}
-
 /* Those this kernel took over, if any */
 void mk_iommu_shutdown(void)
 {

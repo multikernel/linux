@@ -948,7 +948,6 @@ static void mk_promote(struct mk_instance *host)
 	mk_instance_set_state(host, MK_STATE_FENCED);
 	mk_stop_ignore(host);
 	mk_remove_host_virtio();
-	mk_arch_promote();
 	/* With an armed successor of its own, a panic here is its cue, not a reset */
 	if (mk_panic_parks && panic_timeout == -1)
 		panic_timeout = 0;
@@ -969,6 +968,7 @@ static void mk_promote(struct mk_instance *host)
 
 	pr_info("Host fenced: this kernel (was instance %d) is now instance 0\n",
 		old_id);
+	mk_arch_promote();
 }
 
 /**

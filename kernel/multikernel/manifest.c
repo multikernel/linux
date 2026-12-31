@@ -390,8 +390,11 @@ static int mk_manifest_chosen(void *fdt, void *data)
 	ret = mk_dt_emit_framebuffer(fdt, instance);
 	if (!ret)
 		ret = mk_manifest_add_host_tree(fdt, instance);
-	/* A backup, which user space arms with a host tree, takes over buses */
-	if (!ret && instance->host_tree)
+	/*
+	 * A backup, which user space arms with a host tree, takes over buses.
+	 * On x86 it finds them through ACPI.
+	 */
+	if (!ret && instance->host_tree && !IS_ENABLED(CONFIG_X86))
 		ret = mk_dt_emit_pci_buses(fdt);
 	return ret;
 }

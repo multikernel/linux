@@ -554,6 +554,8 @@ void mk_pci_unhold(struct mk_pci_held *held);
 int mk_pcifront_config(unsigned int domain, unsigned int bus,
 		       unsigned int devfn, int where, int size, u32 *val,
 		       bool write);
+/* Give up every bus, for this kernel to find the bridges above them itself */
+void mk_pcifront_release(void);
 #else
 static inline int mk_pcifront_config(unsigned int domain, unsigned int bus,
 				     unsigned int devfn, int where, int size,
@@ -816,7 +818,11 @@ static inline bool mk_cpus_same_kind(mk_phys_cpu_t a, mk_phys_cpu_t b)
 /* Whether a kernel that died of a hardware error named this CPU as broken */
 bool mk_arch_cpu_faulty(mk_phys_cpu_t phys_cpu);
 
-/* The arch's part in becoming the root of the machine, its host fenced */
+/*
+ * The arch's part in becoming the root of the machine, its host fenced. It
+ * may find the machine's devices here, or leave it to user space to have
+ * them adopted one by one.
+ */
 void mk_arch_promote(void);
 
 /* mk_stop_in was changed; nothing may write to the old one on return */
