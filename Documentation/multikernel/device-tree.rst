@@ -274,12 +274,6 @@ On an AMD machine the firmware's own table has it all::
         };
     };
 
-On x86 the host tree may say how to power the machine off, which a spawn
-cannot ask ACPI: ``poweroff`` is six cells, the I/O port of the PM1a control
-register, the sleep type of S5 for it and the I/O port of the PM1a status
-register, and the same for PM1b, with port 0 for a register there is none of.
-The spawn uses them once it has fenced the host.
-
 ``multikernel,flags`` in that ``chosen`` is what the host allows the run,
 and it is there only when a bit is set. The host makes it, and
 ``instance-create`` does not take it. Bit 0 lets the spawn fence its host:

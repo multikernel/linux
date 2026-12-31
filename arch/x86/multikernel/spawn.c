@@ -14,7 +14,6 @@
 
 #define pr_fmt(fmt) "mk_spawn: " fmt
 
-#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/gfp.h>
@@ -27,10 +26,8 @@
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/multikernel.h>
-#include <linux/of.h>
 #include <linux/percpu.h>
 #include <linux/pgtable.h>
-#include <linux/pm.h>
 #include <linux/printk.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>
@@ -408,56 +405,6 @@ static void __noreturn mk_machine_reset(void)
 	}
 }
 
-/* PM1 control register bits */
-#define PM1_SLEEP_TYPE		GENMASK(12, 10)
-#define PM1_SLEEP_ENABLE	BIT(13)
-
-/* PM1 status register: every fixed event and the wake status, write 1 to clear */
-#define PM1_STATUS_ALL		0xC731
-
-/* A register block as the host tree has it, with port 0 for no register */
-struct mk_pm1_block {
-	u32 control;
-	u32 type;
-	u32 status;
-};
-
-static struct mk_pm1_block mk_pm1[2] __ro_after_init;
-
-static void mk_pm1_clear_status(void)
-{
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(mk_pm1); i++)
-		if (mk_pm1[i].status)
-			outw(PM1_STATUS_ALL, mk_pm1[i].status);
-}
-
-static void mk_pm1_sleep(u16 enable)
-{
-	u16 val;
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(mk_pm1); i++) {
-		if (!mk_pm1[i].control)
-			continue;
-		val = inw(mk_pm1[i].control) & ~(PM1_SLEEP_TYPE | PM1_SLEEP_ENABLE);
-		val |= FIELD_PREP(PM1_SLEEP_TYPE, mk_pm1[i].type);
-		outw(val | enable, mk_pm1[i].control);
-	}
-}
-
-static void mk_power_off(void)
-{
-	/* An event left pending may turn the machine back on */
-	mk_pm1_clear_status();
-	/* Both blocks need the type before either is enabled */
-	mk_pm1_sleep(0);
-	mk_pm1_sleep(PM1_SLEEP_ENABLE);
-	/* The power may take a while to go */
-	stop_this_cpu(NULL);
-}
-
 /*
  * A spawn that fenced its host is the machine: nothing is left to hand
  * parked CPUs out again, so from here on it goes down as a machine does.
@@ -505,9 +452,6 @@ static void __noreturn mk_spawn_stop_this_cpu(void)
 
 static int __init mk_spawn_reboot_init(void)
 {
-	struct device_node *host_tree __free(device_node) =
-		of_get_child_by_name(of_chosen, "multikernel,host-tree");
-
 	/* This early, only a spawn has a park table: it inherited one */
 	if (!mk_park_table_phys())
 		return 0;
@@ -521,11 +465,6 @@ static int __init mk_spawn_reboot_init(void)
 
 	/* The drivers set it only for IOMMUs they find at boot */
 	x86_platform.iommu_shutdown = mk_iommu_shutdown;
-
-	/* Out of reach until the host is fenced: until then power_off parks the CPUs */
-	if (!of_property_read_u32_array(host_tree, "poweroff", (u32 *)mk_pm1,
-					sizeof(mk_pm1) / (sizeof(u32))))
-		pm_power_off = mk_power_off;
 
 	return 0;
 }
