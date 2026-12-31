@@ -3,6 +3,7 @@
 #include <linux/init.h>
 #include <linux/pnp.h>
 #include <linux/acpi.h>
+#include <linux/efi.h>
 #include <linux/math64.h>
 #include <linux/multikernel.h>
 #include <linux/time64.h>
@@ -57,13 +58,43 @@ static void multikernel_get_wallclock(struct timespec64 *now)
 	*now = ns_to_timespec64(ns);
 }
 
-static void __init multikernel_setup_calibration(void)
+static struct mk_spawn_context * __init multikernel_spawn_context(void)
 {
 	phys_addr_t ctx_phys = orig_boot_params -
 		offsetof(struct mk_spawn_context, bp);
 	struct mk_spawn_context *ctx = __va(ctx_phys);
 
-	if (ctx->self_phys != ctx_phys || !ctx->boot_tsc_khz)
+	return ctx->self_phys == ctx_phys ? ctx : NULL;
+}
+
+/*
+ * The firmware tables are the host's and outside this instance's memory.
+ * Without EFI the scan would fall back to the legacy BIOS area and find
+ * them only on some hosts. So look at them only when the host says so.
+ */
+static void __init multikernel_setup_dmi(void)
+{
+	struct mk_spawn_context *ctx = multikernel_spawn_context();
+
+	if (!ctx || !ctx->boot_dmi) {
+		x86_init.resources.dmi_setup = x86_init_noop;
+		return;
+	}
+#ifdef CONFIG_EFI
+	if (ctx->boot_smbios != EFI_INVALID_TABLE_ADDR ||
+	    ctx->boot_smbios3 != EFI_INVALID_TABLE_ADDR) {
+		efi.smbios = ctx->boot_smbios;
+		efi.smbios3 = ctx->boot_smbios3;
+		set_bit(EFI_CONFIG_TABLES, &efi.flags);
+	}
+#endif
+}
+
+static void __init multikernel_setup_calibration(void)
+{
+	struct mk_spawn_context *ctx = multikernel_spawn_context();
+
+	if (!ctx || !ctx->boot_tsc_khz)
 		return;
 
 	multikernel_tsc_khz = ctx->boot_tsc_khz;
@@ -152,6 +183,11 @@ static void __init multikernel_find_mptable(void)
 	disable_acpi();
 }
 #else
+static inline void multikernel_setup_dmi(void)
+{
+	x86_init.resources.dmi_setup = x86_init_noop;
+}
+
 static inline void multikernel_setup_calibration(void)
 {
 }
@@ -267,15 +303,10 @@ void __init x86_early_init_platform_quirks(void)
 		 */
 		x86_init.timers.timer_init = x86_init_noop;
 		x86_init.timers.wallclock_init = x86_init_noop;
+		multikernel_setup_dmi();
 		/*
-		 * The firmware tables are the host's and outside this
-		 * instance's memory. Without EFI the scan would fall back
-		 * to the legacy BIOS area and find them only on some hosts.
-		 */
-		x86_init.resources.dmi_setup = x86_init_noop;
-		/*
-		 * So are the option ROMs: the scan reads the legacy area
-		 * of the host and names what it finds in /proc/iomem.
+		 * The option ROMs are the host's: the scan reads its legacy
+		 * area and names what it finds in /proc/iomem.
 		 */
 		x86_init.resources.probe_roms = x86_init_noop;
 		x86_platform.realmode_reserve = x86_init_noop;

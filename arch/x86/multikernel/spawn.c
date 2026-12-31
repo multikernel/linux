@@ -213,13 +213,17 @@ static u64 mk_acpi_root_pointer(void)
 }
 
 /*
- * A spawn that may take the machine over starts ACPI when it does. The
- * tables are no business of others.
+ * A spawn that may take the machine over starts ACPI when it does, and wants
+ * the quirks of the firmware, for which it can only read the DMI tables at
+ * boot. The tables are no business of others.
  */
 static void mk_spawn_firmware(struct mk_spawn_context *ctx,
 			      const struct mk_instance *instance)
 {
 	ctx->bp.acpi_rsdp_addr = instance->may_fence ? mk_acpi_root_pointer() : 0;
+	ctx->boot_dmi = instance->may_fence;
+	ctx->boot_smbios = IS_ENABLED(CONFIG_EFI) ? efi.smbios : EFI_INVALID_TABLE_ADDR;
+	ctx->boot_smbios3 = IS_ENABLED(CONFIG_EFI) ? efi.smbios3 : EFI_INVALID_TABLE_ADDR;
 }
 
 /**

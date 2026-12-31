@@ -49,6 +49,9 @@ static int __init mk_acpi_read_tables(void)
 	 */
 	clear_IO_APIC();
 
+	/* For its quirks: the host ran ACPI on this firmware, listed or not */
+	acpi_blacklisted();
+
 	acpi_early_init();
 	acpi_subsystem_init();
 	return acpi_disabled ? -ENODEV : 0;
