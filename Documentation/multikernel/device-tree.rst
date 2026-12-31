@@ -218,9 +218,9 @@ only the boot handoff knows::
         multikernel,host-ipi-pages = <...>;
     };
 
-For a spawn that is to take over from its host, user space describes the
-IOMMUs in the host tree of ``instance-create``, and on arm64 the ITSes with
-them::
+For a spawn that is to take over from its host on arm64, user space
+describes the IOMMUs and the ITSes in the host tree of
+``instance-create``::
 
     multikernel,host-tree {
         iommu@9050000 {
@@ -248,31 +248,7 @@ them::
 The maps, with ``iommu-map-mask`` and ``msi-map-mask`` where needed, mean
 what they do on a host bridge, for every bus of the PCI domain.
 
-So it is on an Intel machine, where a function's ID at its unit is its
-requester ID. The map also has the virtual functions not enabled yet::
-
-    multikernel,host-tree {
-        iommu@fed90000 {
-            compatible = "multikernel,vtd";
-            reg = <0x0 0xfed90000  0x0 0x1000>;
-            #iommu-cells = <1>;
-            phandle = <0x6d6b0200>;
-        };
-        pci@0 {
-            linux,pci-domain = <0>;
-            iommu-map = <0x8 0x6d6b0200 0x8 0x1>;   /* rid, unit, rid, count */
-        };
-    };
-
-On an AMD machine the firmware's own table has it all::
-
-    multikernel,host-tree {
-        iommu@fedc0000 {                            /* the first, for all of them */
-            compatible = "multikernel,amd-vi";
-            reg = <0x0 0xfedc0000  0x0 0x4000>;
-            multikernel,ivrs = [49 56 52 53 ...];   /* the firmware's IVRS table */
-        };
-    };
+On x86 the spawn finds the IOMMUs in the firmware's own tables.
 
 ``multikernel,flags`` in that ``chosen`` is what the host allows the run,
 and it is there only when a bit is set. The host makes it, and

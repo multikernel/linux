@@ -10,7 +10,6 @@
 
 #include <linux/types.h>
 
-struct acpi_table_header;
 struct amd_iommu;
 
 #ifdef CONFIG_AMD_IOMMU
@@ -19,7 +18,6 @@ struct task_struct;
 struct pci_dev;
 
 extern void amd_iommu_detect(void);
-int amd_iommu_take_over(struct acpi_table_header *ivrs);
 void amd_iommu_shutdown(void);
 
 #else /* CONFIG_AMD_IOMMU */

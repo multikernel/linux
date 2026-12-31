@@ -106,7 +106,6 @@ static inline bool dmar_rcu_check(void)
 extern int dmar_table_init(void);
 extern int dmar_dev_scope_init(void);
 extern void dmar_register_bus_notifier(void);
-extern int dmar_hotplug_add_units(void *start, size_t len);
 extern void *dmar_alloc_dev_scope(void *start, void *end, int *cnt);
 extern void dmar_free_dev_scope(struct dmar_dev_scope **devices, int *cnt);
 extern int dmar_insert_dev_scope(struct dmar_pci_notify_info *info,
@@ -146,7 +145,6 @@ extern int dmar_parse_one_satc(struct acpi_dmar_header *hdr, void *arg);
 extern int dmar_release_one_atsr(struct acpi_dmar_header *hdr, void *arg);
 extern int dmar_iommu_hotplug(struct dmar_drhd_unit *dmaru, bool insert);
 extern int dmar_iommu_notify_scope_dev(struct dmar_pci_notify_info *info);
-extern void intel_iommu_hotplug_start(void);
 #else /* !CONFIG_INTEL_IOMMU: */
 static inline int intel_iommu_init(void) { return -ENODEV; }
 static inline void intel_iommu_shutdown(void) { }
@@ -166,8 +164,6 @@ static inline int dmar_iommu_hotplug(struct dmar_drhd_unit *dmaru, bool insert)
 {
 	return 0;
 }
-
-static inline void intel_iommu_hotplug_start(void) { }
 #endif /* CONFIG_INTEL_IOMMU */
 
 #ifdef CONFIG_IRQ_REMAP
@@ -194,11 +190,6 @@ static inline int dmar_device_remove(void *handle)
 static inline bool dmar_platform_optin(void)
 {
 	return false;
-}
-
-static inline int dmar_hotplug_add_units(void *start, size_t len)
-{
-	return -ENODEV;
 }
 
 static inline void detect_intel_iommu(void)

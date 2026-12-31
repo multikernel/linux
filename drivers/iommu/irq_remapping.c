@@ -129,7 +129,8 @@ int __init irq_remapping_enable(void)
 
 	ret = remap_ops->enable();
 
-	if (irq_remapping_enabled)
+	/* x86_apic_ops is read-only after boot */
+	if (irq_remapping_enabled && system_state < SYSTEM_RUNNING)
 		irq_remapping_modify_x86_ops();
 
 	return ret;

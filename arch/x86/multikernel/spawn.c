@@ -46,7 +46,6 @@
 #include <asm/tsc.h>
 
 #include "internal.h"
-#include "iommu.h"
 
 /*
  * What an instance boots through: the context, the trampoline page and

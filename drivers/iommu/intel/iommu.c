@@ -202,6 +202,8 @@ int intel_iommu_sm = IS_ENABLED(CONFIG_INTEL_IOMMU_SCALABLE_MODE_DEFAULT_ON);
 int intel_iommu_enabled = 0;
 EXPORT_SYMBOL_GPL(intel_iommu_enabled);
 
+static bool intel_iommu_init_done;
+
 static int intel_iommu_superpage = 1;
 static int iommu_identity_mapping;
 static int iommu_skip_te_disable;
@@ -1889,7 +1891,7 @@ static struct syscore iommu_syscore = {
 	.ops = &iommu_syscore_ops,
 };
 
-static void init_iommu_pm_ops(void)
+static void __init init_iommu_pm_ops(void)
 {
 	register_syscore(&iommu_syscore);
 }
@@ -1974,7 +1976,7 @@ int dmar_parse_one_atsr(struct acpi_dmar_header *hdr, void *arg)
 	struct acpi_dmar_atsr *atsr;
 	struct dmar_atsr_unit *atsru;
 
-	if (system_state >= SYSTEM_RUNNING && !intel_iommu_enabled)
+	if (intel_iommu_init_done && !intel_iommu_enabled)
 		return 0;
 
 	atsr = container_of(hdr, struct acpi_dmar_atsr, header);
@@ -2076,7 +2078,7 @@ int dmar_parse_one_satc(struct acpi_dmar_header *hdr, void *arg)
 	struct acpi_dmar_satc *satc;
 	struct dmar_satc_unit *satcu;
 
-	if (system_state >= SYSTEM_RUNNING && !intel_iommu_enabled)
+	if (intel_iommu_init_done && !intel_iommu_enabled)
 		return 0;
 
 	satc = container_of(hdr, struct acpi_dmar_satc, header);
@@ -2107,6 +2109,12 @@ static int intel_iommu_add(struct dmar_drhd_unit *dmaru)
 {
 	struct intel_iommu *iommu = dmaru->iommu;
 	int ret;
+
+	/*
+	 * Disable translation if already enabled prior to OS handover.
+	 */
+	if (iommu->gcmd & DMA_GCMD_TE)
+		iommu_disable_translation(iommu);
 
 	ret = iommu_alloc_root_entry(iommu);
 	if (ret)
@@ -2154,17 +2162,10 @@ int dmar_iommu_hotplug(struct dmar_drhd_unit *dmaru, bool insert)
 	int ret = 0;
 	struct intel_iommu *iommu = dmaru->iommu;
 
-	if (iommu == NULL)
-		return -EINVAL;
-
-	/*
-	 * Disable translation if already enabled prior to OS handover.
-	 */
-	if (insert && (iommu->gcmd & DMA_GCMD_TE))
-		iommu_disable_translation(iommu);
-
 	if (!intel_iommu_enabled)
 		return 0;
+	if (iommu == NULL)
+		return -EINVAL;
 
 	if (insert) {
 		ret = intel_iommu_add(dmaru);
@@ -2289,7 +2290,7 @@ int dmar_iommu_notify_scope_dev(struct dmar_pci_notify_info *info)
 	struct acpi_dmar_reserved_memory *rmrr;
 	struct acpi_dmar_satc *satc;
 
-	if (!intel_iommu_enabled && system_state >= SYSTEM_RUNNING)
+	if (intel_iommu_init_done && !intel_iommu_enabled)
 		return 0;
 
 	list_for_each_entry(rmrru, &dmar_rmrr_units, list) {
@@ -2678,37 +2679,15 @@ int __init intel_iommu_init(void)
 	pr_info("Intel(R) Virtualization Technology for Directed I/O\n");
 
 	intel_iommu_enabled = 1;
+	intel_iommu_init_done = true;
 
 	return 0;
 
 out_free_dmar:
+	intel_iommu_init_done = true;
 	intel_iommu_free_dmars();
 	up_write(&dmar_global_lock);
 	return ret;
-}
-
-/**
- * intel_iommu_hotplug_start - Start the driver for units added after boot
- *
- * In a kernel that found none at boot, what intel_iommu_init() sets up
- * for all units, before the first is added. With DMA remapping turned off
- * the units may still remap interrupts, so that is no error.
- */
-void intel_iommu_hotplug_start(void)
-{
-	static DEFINE_MUTEX(start_lock);
-	static bool started;
-
-	guard(mutex)(&start_lock);
-	if (started || intel_iommu_enabled)
-		return;
-	started = true;
-
-	dmar_register_bus_notifier();
-	if (no_iommu || dmar_disabled)
-		return;
-	init_iommu_pm_ops();
-	intel_iommu_enabled = 1;
 }
 
 static int domain_context_clear_one_cb(struct pci_dev *pdev, u16 alias, void *opaque)
