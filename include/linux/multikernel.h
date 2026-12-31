@@ -944,4 +944,7 @@ static inline void mk_stop_this_cpu(void)
 }
 #endif
 
+/* Not in linux/acpi.h, as drivers have functions of that name */
+int acpi_init(void);
+
 #endif /* _LINUX_MULTIKERNEL_H */

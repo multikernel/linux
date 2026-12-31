@@ -27,6 +27,7 @@
 #include <linux/dmi.h>
 #endif
 #include <linux/acpi_viot.h>
+#include <linux/multikernel.h>
 #include <linux/pci.h>
 #include <acpi/apei.h>
 #include <linux/suspend.h>
@@ -1490,7 +1491,8 @@ EXPORT_SYMBOL_GPL(acpi_kobj);
 
 void __weak __init acpi_arch_init(void) { }
 
-static int __init acpi_init(void)
+/* Called again by a multikernel spawn that took the machine over from its host */
+int __init acpi_init(void)
 {
 	int result;
 

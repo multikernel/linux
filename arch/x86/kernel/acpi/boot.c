@@ -784,8 +784,13 @@ static int acpi_map_cpu2node(acpi_handle handle, int cpu, int physid)
 
 int acpi_map_cpu(acpi_handle handle, phys_cpuid_t physid, u32 acpi_id, int *pcpu)
 {
-	int cpu = topology_hotplug_apic(physid, acpi_id);
+	int cpu;
 
+	/* It may be another kernel's, and is not ACPI's to add */
+	if (x86_platform.legacy.shared_apic_bus)
+		return -ENODEV;
+
+	cpu = topology_hotplug_apic(physid, acpi_id);
 	if (cpu < 0) {
 		pr_info("Unable to map lapic to logical cpu number\n");
 		return cpu;
@@ -1246,6 +1251,21 @@ static int __init acpi_parse_madt_ioapic_entries(void)
 
 	return 0;
 }
+
+#ifdef CONFIG_MULTIKERNEL
+/* The interrupt controllers alone, for a kernel whose CPUs the MADT is not to tell */
+int __init acpi_parse_madt_irqs(void)
+{
+	int ret;
+
+	mutex_lock(&acpi_ioapic_lock);
+	ret = acpi_parse_madt_ioapic_entries();
+	mutex_unlock(&acpi_ioapic_lock);
+	if (!ret)
+		acpi_set_irq_model_ioapic();
+	return ret;
+}
+#endif
 #else
 static inline int acpi_parse_madt_ioapic_entries(void)
 {

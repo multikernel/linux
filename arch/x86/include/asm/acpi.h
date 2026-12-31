@@ -55,6 +55,7 @@ static inline void disable_acpi(void)
 }
 
 extern int acpi_gsi_to_irq(u32 gsi, unsigned int *irq);
+int acpi_parse_madt_irqs(void);
 
 extern int acpi_blacklisted(void);
 
