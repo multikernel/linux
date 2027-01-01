@@ -36,6 +36,7 @@
 
 #include <linux/cleanup.h>
 #include <linux/irqchip/arm-gic-v3.h>
+#include <linux/iommu.h>
 #include <linux/irqdomain.h>
 #include <linux/msi.h>
 #include <linux/multikernel.h>
@@ -207,6 +208,70 @@ static int mk_iommu_claim_units(void)
 }
 
 /*
+ * Only the promoted host can have its PCI functions registered ahead of
+ * their SMMUs. Order the consumers of each actual firmware supplier
+ * before releasing the held drivers. Keep stateless links for the device
+ * lifetime; device removal purges them. Undo only references added here.
+ */
+static int mk_order_dma_consumers(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct device_link **links;
+	unsigned int n = 0, used = 0;
+	int ret = 0;
+
+	pci_lock_rescan_remove();
+	for_each_pci_dev(pdev)
+		n++;
+	links = kcalloc(n, sizeof(*links), GFP_KERNEL);
+	if (!links) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for_each_pci_dev(pdev) {
+		struct device *dev = &pdev->dev;
+		struct iommu_fwspec *spec;
+		struct device *supplier;
+		struct device_node *bus;
+
+		if (!mk_iommu_behind(pdev, NULL) || pci_is_bridge(pdev))
+			continue;
+		bus = pci_find_host_bridge(pdev->bus)->dev.of_node;
+		if (!of_property_present(bus, "iommu-map"))
+			continue;
+		spec = dev_iommu_fwspec_get(dev);
+		if (!spec || !spec->num_ids || !spec->iommu_fwnode) {
+			ret = -ENODEV;
+			break;
+		}
+		supplier = bus_find_device_by_fwnode(&platform_bus_type,
+						     spec->iommu_fwnode);
+		if (!supplier || !device_is_bound(supplier) ||
+		    !of_device_is_compatible(supplier->of_node, MK_SMMU_COMPATIBLE)) {
+			put_device(supplier);
+			ret = -ENODEV;
+			break;
+		}
+		links[used] = device_link_add(dev, supplier, DL_FLAG_STATELESS);
+		put_device(supplier);
+		if (!links[used]) {
+			ret = -EINVAL;
+			break;
+		}
+		used++;
+	}
+	if (ret) {
+		pci_dev_put(pdev);
+		while (used)
+			device_link_del(links[--used]);
+	}
+	kfree(links);
+out:
+	pci_unlock_rescan_remove();
+	return ret;
+}
+
+/*
  * All units at once: a function's MSIs pass its SMMU on the way to its
  * ITS, so its driver works only when both have changed hands. The
  * functions behind them lose their drivers meanwhile, with whatever the
@@ -224,6 +289,8 @@ static int mk_iommu_take_over(void)
 	ret = mk_iommu_map_buses();
 	if (!ret)
 		ret = mk_iommu_claim_units();
+	if (!ret)
+		ret = mk_order_dma_consumers();
 	if (!ret) {
 		for_each_pci_dev(pdev)
 			if (mk_iommu_behind(pdev, NULL))
