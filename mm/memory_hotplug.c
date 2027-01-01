@@ -2450,18 +2450,21 @@ static int subsection_block_cb(struct memory_block *mem, void *arg)
 {
 	struct subsection_walk *walk = arg;
 
-	if (mem->state != MEM_ONLINE || mem->altmap || mem->group ||
-	    !mem->zone)
+	if (mem->state != MEM_ONLINE || mem->altmap || mem->group)
 		return -EBUSY;
-	if (walk->nr_blocks++ && mem->zone != walk->zone)
+	walk->nr_blocks++;
+	/* Boot memory of several zones in one block, as DMA and DMA32 */
+	if (!mem->zone)
+		return 0;
+	if (walk->zone && mem->zone != walk->zone)
 		return -EBUSY;
 	walk->zone = mem->zone;
 	return 0;
 }
 
 /*
- * The memory blocks a range of subsections touches must be online in a
- * single zone, so that the range joins or leaves the zone of its block.
+ * The memory blocks a range of subsections touches must be online, and those
+ * in a single zone all in the same one.
  */
 static int subsections_walk(u64 start, u64 size, struct subsection_walk *walk)
 {
@@ -2476,6 +2479,21 @@ static unsigned long subsections_nr_blocks(u64 start, u64 size)
 
 	return (ALIGN(start + size, block_size) - ALIGN_DOWN(start, block_size)) /
 	       block_size;
+}
+
+/* The zone all of an online range is in, or NULL if there is no such zone */
+static struct zone *subsections_zone(unsigned long start_pfn,
+				     unsigned long nr_pages)
+{
+	struct zone *zone = page_zone(pfn_to_page(start_pfn));
+	unsigned long pfn;
+
+	for (pfn = start_pfn; pfn < start_pfn + nr_pages;
+	     pfn += PAGES_PER_SUBSECTION)
+		if (page_zone(pfn_to_page(pfn)) != zone ||
+		    page_zone(pfn_to_page(pfn + PAGES_PER_SUBSECTION - 1)) != zone)
+			return NULL;
+	return zone;
 }
 
 static unsigned long system_ram_pages(unsigned long start_pfn,
@@ -2552,10 +2570,12 @@ int offline_and_remove_subsections(u64 start, u64 size)
 	if (walk.nr_blocks != subsections_nr_blocks(start, size) ||
 	    system_ram_pages(start_pfn, nr_pages) != nr_pages)
 		goto out;
-	zone = walk.zone;
+	ret = -EBUSY;
+	zone = subsections_zone(start_pfn, nr_pages);
+	if (!zone)
+		goto out;
 	pgdat = zone->zone_pgdat;
 	/* Emptying a node would take tearing the node down as well */
-	ret = -EBUSY;
 	if (nr_pages >= pgdat->node_present_pages)
 		goto out;
 
@@ -2645,31 +2665,29 @@ static void online_subsections_range(unsigned long pfn, unsigned long end_pfn)
 
 /**
  * add_and_online_subsections - add memory without whole memory blocks
- * @nid: node of the memory
+ * @zone: zone for a range whose blocks are in none or in several
  * @start: physical address of the range, MHP_SUBSECTIONS_ALIGN aligned
  * @size: size of the range, MHP_SUBSECTIONS_ALIGN aligned
- * @online_type: MMOP_ONLINE_KERNEL or MMOP_ONLINE_MOVABLE, for a range
- *		 whose blocks have no memory yet
  * @resource_name: "System RAM", or the name of driver managed memory
  *
  * Adds and onlines a range that may cover memory blocks only in part,
  * such as one offline_and_remove_subsections() removed. A range in a
  * block that has memory joins the zone of that block; a block without
- * memory gets a device, online in the zone @online_type picks, so the
- * memory hotplug core knows the block and its zone as for boot memory.
+ * memory gets a device, online in @zone, so the memory hotplug core knows
+ * the block and its zone as for boot memory.
  *
  * Return: 0 on success, or a negative errno.
  */
-int add_and_online_subsections(int nid, u64 start, u64 size, int online_type,
+int add_and_online_subsections(struct zone *zone, u64 start, u64 size,
 			       const char *resource_name)
 {
 	struct mhp_params params = { .pgprot = pgprot_mhp(PAGE_KERNEL) };
 	enum memblock_flags memblock_flags = MEMBLOCK_NONE;
 	const unsigned long start_pfn = PFN_DOWN(start);
 	const unsigned long nr_pages = PFN_DOWN(size);
+	const int nid = zone_to_nid(zone);
 	struct subsection_walk walk = {};
 	struct resource *res;
-	struct zone *zone;
 	unsigned long flags;
 	bool rebuild;
 	int ret;
@@ -2681,8 +2699,7 @@ int add_and_online_subsections(int nid, u64 start, u64 size, int online_type,
 	ret = -EINVAL;
 	if (!node_online(nid))
 		goto out;
-	zone = walk.zone ?: zone_for_pfn_range(online_type, nid, NULL,
-					       start_pfn, nr_pages);
+	zone = walk.zone ?: zone;
 	if (zone_to_nid(zone) != nid)
 		goto out;
 

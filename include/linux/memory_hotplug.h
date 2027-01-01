@@ -276,8 +276,8 @@ extern void __remove_memory(u64 start, u64 size);
 extern int offline_and_remove_memory(u64 start, u64 size);
 extern int offline_and_remove_subsections(u64 start, u64 size);
 int arch_prepare_remove_subsections(u64 start, u64 size);
-extern int add_and_online_subsections(int nid, u64 start, u64 size,
-				      int online_type, const char *resource_name);
+extern int add_and_online_subsections(struct zone *zone, u64 start, u64 size,
+				      const char *resource_name);
 
 #else
 static inline void try_offline_node(int nid) {}

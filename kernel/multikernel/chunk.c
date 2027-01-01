@@ -30,7 +30,7 @@ static int mk_take_range(struct mk_chunk *chunk, phys_addr_t start, size_t size)
 		return -EINVAL;
 	chunk->range.res.start = start;
 	chunk->node = page_to_nid(page);
-	chunk->movable = page_zonenum(page) == ZONE_MOVABLE;
+	chunk->zone = page_zone(page);
 	return offline_and_remove_subsections(start, size);
 }
 
@@ -169,15 +169,18 @@ err_free:
  */
 void mk_chunk_return(struct mk_chunk *chunk)
 {
-	int online_type = chunk->movable ? MMOP_ONLINE_MOVABLE : MMOP_ONLINE_KERNEL;
 	struct resource *res = &chunk->range.res;
+	struct zone *zone = chunk->zone;
 	int ret;
 
 	if (res->parent)
 		remove_resource(res);
 
-	ret = add_and_online_subsections(chunk->node, res->start,
-					 resource_size(res), online_type,
+	if (!zone)
+		zone = zone_for_pfn_range(MMOP_ONLINE_KERNEL, chunk->node, NULL,
+					  PHYS_PFN(res->start),
+					  PHYS_PFN(resource_size(res)));
+	ret = add_and_online_subsections(zone, res->start, resource_size(res),
 					 "System RAM");
 	if (ret)
 		pr_err("%pa-%pa could not be given back to the kernel: %d\n",

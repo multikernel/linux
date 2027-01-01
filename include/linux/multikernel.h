@@ -219,13 +219,13 @@ struct mk_range {
  * @range: the memory; listed and allocated from only while in the pool,
  *	   where its resource is the parent of every region carved out of it
  * @node: NUMA node the chunk was taken from
- * @movable: taken from ZONE_MOVABLE, and onlined there when it is returned
+ * @zone: the zone it was taken from and is returned to, NULL if @claimed
  * @claimed: was never this kernel's RAM
  */
 struct mk_chunk {
 	struct mk_range range;
 	int node;
-	bool movable;
+	struct zone *zone;
 	bool claimed;
 };
 

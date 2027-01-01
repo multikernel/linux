@@ -237,11 +237,16 @@ static int mk_mem_pieces(u64 start, u64 size, struct mk_mem_piece *piece)
 
 static int mk_mem_piece_add(int nid, const struct mk_mem_piece *piece, int online_type)
 {
+	struct zone *zone;
 	int ret;
 
-	if (!piece->blocks)
-		return add_and_online_subsections(nid, piece->start, piece->size,
-						  online_type, mk_mem_resource_name);
+	if (!piece->blocks) {
+		zone = zone_for_pfn_range(online_type, nid, NULL,
+					  PHYS_PFN(piece->start),
+					  PHYS_PFN(piece->size));
+		return add_and_online_subsections(zone, piece->start, piece->size,
+						  mk_mem_resource_name);
+	}
 
 	ret = add_memory_driver_managed(nid, piece->start, piece->size,
 					mk_mem_resource_name,
