@@ -7,10 +7,14 @@
  * their entries as it lent the functions. This domain sits above the
  * vector domain where a unit's would, and has the host point each entry at
  * the CPU and vector picked here.
+ *
+ * The host's side of that is mk_arch_msi_retarget().
  */
 
 #define pr_fmt(fmt) "mk_irq: " fmt
 
+#include <linux/amd-iommu.h>
+#include <linux/dmar.h>
 #include <linux/irq.h>
 #include <linux/irqchip/irq-msi-lib.h>
 #include <linux/msi.h>
@@ -23,6 +27,7 @@
 #include <asm/hw_irq.h>
 #include <asm/io_apic.h>
 #include <asm/irq_remapping.h>
+#include <asm/irq_vectors.h>
 
 #include "irq_remapping.h"
 
@@ -176,3 +181,17 @@ struct irq_remap_ops mk_irq_remap_ops = {
 	.prepare	= mk_irq_prepare,
 	.enable		= mk_irq_enable,
 };
+
+int mk_arch_msi_retarget(unsigned int irq, mk_phys_cpu_t cpu, u32 vector, u32 *hwirq)
+{
+	int ret;
+
+	/* Or parked, as an interrupt is between activation and startup */
+	if ((vector < FIRST_EXTERNAL_VECTOR || vector >= FIRST_SYSTEM_VECTOR) &&
+	    vector != MANAGED_IRQ_SHUTDOWN_VECTOR)
+		return -EINVAL;
+	ret = intel_irq_remap_retarget(irq, cpu, vector);
+	if (ret == -ENODEV)
+		ret = amd_iommu_irq_retarget(irq, cpu, vector);
+	return ret;
+}

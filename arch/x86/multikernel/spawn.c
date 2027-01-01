@@ -14,7 +14,9 @@
 
 #define pr_fmt(fmt) "mk_spawn: " fmt
 
+#include <linux/amd-iommu.h>
 #include <linux/delay.h>
+#include <linux/dmar.h>
 #include <linux/efi.h>
 #include <linux/err.h>
 #include <linux/gfp.h>
@@ -462,6 +464,13 @@ static void __noreturn mk_machine_restart(char *cmd)
 static void __noreturn mk_spawn_stop_this_cpu(void)
 {
 	mk_arch_enter_pool_state(NULL);
+}
+
+/* Turns off the IOMMUs this kernel took over, if any */
+static void mk_iommu_shutdown(void)
+{
+	intel_iommu_shutdown();
+	amd_iommu_shutdown();
 }
 
 static int __init mk_spawn_reboot_init(void)

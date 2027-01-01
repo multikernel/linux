@@ -179,9 +179,6 @@ static inline void mk_acpi_start(void)
 }
 #endif
 
-/* Turns off the IOMMUs this kernel took over, if any */
-void mk_iommu_shutdown(void);
-
 /* Initialize boot context tracking in spawn kernel */
 void mk_init_boot_context(phys_addr_t ctx_phys);
 
