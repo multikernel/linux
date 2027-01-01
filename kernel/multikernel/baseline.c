@@ -258,11 +258,12 @@ static int mk_baseline_grow_pool(const struct mk_mem_request *reqs, int n)
 
 	for (i = 0; i < n; i++) {
 		ret = mk_pool_mem_grow(reqs[i].base, reqs[i].size, reqs[i].node);
-		if (ret) {
+		/* A range that is in use is for the caller to replace */
+		if (ret && ret != -EBUSY)
 			pr_err("Baseline: failed to take %llu MB on node %d: %d\n",
 			       reqs[i].size >> 20, reqs[i].node, ret);
+		if (ret)
 			return ret;
-		}
 	}
 
 	return 0;
