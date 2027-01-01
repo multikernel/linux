@@ -1157,7 +1157,8 @@ static void mk_overlay_tx_free(struct mk_overlay_tx *tx)
 	kfree(tx);
 }
 
-static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
+static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size,
+			    char *receipt)
 {
 	struct mk_overlay_tx *tx;
 	char tx_name[32];
@@ -1214,6 +1215,9 @@ static int mk_overlay_apply(const void *dtbo_data, size_t dtbo_size)
 	kernfs_activate(tx->dir_kn);
 
 	list_add_tail(&tx->list, &mk_overlay_tx_list);
+	if (receipt)
+		scnprintf(receipt, 64, "v1 %d %s\n", tx->id,
+			  tx->status == MK_OVERLAY_TX_APPLIED ? "applied" : "failed");
 
 	return 0;
 }
@@ -1231,7 +1235,10 @@ static ssize_t mk_overlay_new_write(struct kernfs_open_file *of, char *buf,
 	if (off != 0)
 		return -EINVAL;
 
-	if (nbytes == 0)
+	if (of->priv && *(char *)of->priv)
+		return -EALREADY;
+
+	if (nbytes < sizeof(struct fdt_header))
 		return -EINVAL;
 
 	ret = fdt_check_header(buf);
@@ -1245,7 +1252,7 @@ static ssize_t mk_overlay_new_write(struct kernfs_open_file *of, char *buf,
 		return -EINVAL;
 	}
 
-	ret = mk_overlay_apply(buf, nbytes);
+	ret = mk_overlay_apply(buf, nbytes, of->priv);
 	if (ret < 0)
 		return ret;
 
@@ -1259,6 +1266,36 @@ static ssize_t mk_overlay_new_write(struct kernfs_open_file *of, char *buf,
  */
 static const struct kernfs_ops mk_overlay_new_ops = {
 	.write = mk_overlay_new_write,
+	.atomic_write_len = MK_OVERLAY_MAX_SIZE,
+};
+
+/* kernfs serializes read/write on a single open file. */
+static int mk_receipt_open(struct kernfs_open_file *of)
+{
+	of->priv = kzalloc(64, GFP_KERNEL);
+	return of->priv ? 0 : -ENOMEM;
+}
+
+static void mk_receipt_release(struct kernfs_open_file *of)
+{
+	kfree(of->priv);
+}
+
+static ssize_t mk_receipt_read(struct kernfs_open_file *of, char *buf,
+			       size_t len, loff_t off)
+{
+	const char *r = of->priv;
+
+	if (!r[0])
+		return -ENODATA;
+	return memory_read_from_buffer(buf, len, &off, r, strlen(r));
+}
+
+static const struct kernfs_ops mk_receipt_ops = {
+	.open = mk_receipt_open,
+	.release = mk_receipt_release,
+	.write = mk_overlay_new_write,
+	.read = mk_receipt_read,
 	.atomic_write_len = MK_OVERLAY_MAX_SIZE,
 };
 
@@ -1334,6 +1371,14 @@ int mk_overlay_init(void)
 				  &mk_overlay_new_ops, NULL, NULL, NULL);
 	if (IS_ERR(kn)) {
 		pr_err("Failed to create overlays/new file: %ld\n", PTR_ERR(kn));
+		kernfs_remove(mk_overlay_root_kn);
+		return PTR_ERR(kn);
+	}
+
+	kn = __kernfs_create_file(mk_overlay_root_kn, "submit", 0600,
+				  GLOBAL_ROOT_UID, GLOBAL_ROOT_GID, 0,
+				  &mk_receipt_ops, NULL, NULL, NULL);
+	if (IS_ERR(kn)) {
 		kernfs_remove(mk_overlay_root_kn);
 		return PTR_ERR(kn);
 	}
