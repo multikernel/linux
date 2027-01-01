@@ -24,6 +24,9 @@ if RTC_CLASS
 
 config RTC_HCTOSYS
 	bool "Set system time from RTC on startup and resume"
+	# The RTC may show up in a kernel whose clock has been right for long,
+	# and x86 reads the time without this
+	depends on !(X86 && MULTIKERNEL)
 	default y
 	help
 	  If you say yes here, the system time (wall clock) will be set using
