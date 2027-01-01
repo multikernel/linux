@@ -909,18 +909,11 @@ static inline void cmos_check_acpi_rtc_status(struct device *dev,
 }
 #endif /* CONFIG_ACPI */
 
-#ifdef	CONFIG_PNP
-#define	INITSECTION
-
-#else
-#define	INITSECTION	__init
-#endif
-
 #define SECS_PER_DAY	(24 * 60 * 60)
 #define SECS_PER_MONTH	(28 * SECS_PER_DAY)
 #define SECS_PER_YEAR	(365 * SECS_PER_DAY)
 
-static int INITSECTION
+static int
 cmos_do_probe(struct device *dev, struct resource *ports, int rtc_irq)
 {
 	struct cmos_rtc_board_info	*info = dev_get_platdata(dev);
@@ -1379,7 +1372,7 @@ static const struct of_device_id of_cmos_match[] = {
 };
 MODULE_DEVICE_TABLE(of, of_cmos_match);
 
-static __init void cmos_of_init(struct platform_device *pdev)
+static void cmos_of_init(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
 	const __be32 *val;
@@ -1412,7 +1405,7 @@ MODULE_DEVICE_TABLE(acpi, acpi_cmos_rtc_ids);
  * unavailable ... this could happen even on (older) PCs.
  */
 
-static int __init cmos_platform_probe(struct platform_device *pdev)
+static int cmos_platform_probe(struct platform_device *pdev)
 {
 	struct resource *resource;
 	int irq;
@@ -1463,6 +1456,7 @@ static void cmos_platform_shutdown(struct platform_device *pdev)
 MODULE_ALIAS("platform:rtc_cmos");
 
 static struct platform_driver cmos_platform_driver = {
+	.probe		= cmos_platform_probe,
 	.remove		= cmos_platform_remove,
 	.shutdown	= cmos_platform_shutdown,
 	.driver = {
@@ -1473,31 +1467,7 @@ static struct platform_driver cmos_platform_driver = {
 	}
 };
 
-static bool platform_driver_registered;
-
-static int __init cmos_init(void)
-{
-	int retval;
-
-	if (cmos_rtc.dev)
-		return 0;
-
-	retval = platform_driver_probe(&cmos_platform_driver, cmos_platform_probe);
-	if (retval)
-		return retval;
-
-	platform_driver_registered = true;
-
-	return 0;
-}
-module_init(cmos_init);
-
-static void __exit cmos_exit(void)
-{
-	if (platform_driver_registered)
-		platform_driver_unregister(&cmos_platform_driver);
-}
-module_exit(cmos_exit);
+module_platform_driver(cmos_platform_driver);
 
 
 MODULE_AUTHOR("David Brownell");
