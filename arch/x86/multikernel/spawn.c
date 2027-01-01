@@ -30,7 +30,6 @@
 #include <linux/percpu.h>
 #include <linux/pgtable.h>
 #include <linux/printk.h>
-#include <linux/reboot.h>
 #include <linux/sched.h>
 #include <linux/set_memory.h>
 #include <linux/slab.h>
@@ -38,6 +37,7 @@
 
 #include <asm/apic.h>
 #include <asm/bootparam.h>
+#include <asm/e820/types.h>
 #include <asm/multikernel.h>
 #include <asm/processor.h>
 #include <asm/realmode.h>
@@ -412,24 +412,6 @@ void mk_arch_chunk_unmap(phys_addr_t start, size_t size)
 
 static struct machine_ops mk_native_ops __ro_after_init;
 
-/*
- * The native restart asks ACPI, the keyboard controller and the BIOS in
- * turn, and leaves a flag for the BIOS in low memory: a spawn has none of
- * them. The reset control register needs no firmware.
- */
-static void __noreturn mk_machine_reset(void)
-{
-	u8 code = reboot_mode == REBOOT_WARM ? 0x06 : 0x0E;
-	u8 cf9 = inb(0xcf9) & ~code;
-
-	for (;;) {
-		outb(cf9 | 2, 0xcf9);
-		udelay(50);
-		outb(cf9 | code, 0xcf9);
-		udelay(50);
-	}
-}
-
 int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 {
 	return instance->may_fence ? mk_e820_emit_firmware_ram(fdt) : 0;
@@ -442,9 +424,10 @@ int mk_arch_manifest_chosen(void *fdt, struct mk_instance *instance)
 void mk_arch_promote(void)
 {
 	mk_e820_promote();
+	/* The native restart leaves a flag for the BIOS there */
+	init_memory_mapping(0, ISA_END_ADDRESS, PAGE_KERNEL);
 
 	machine_ops = mk_native_ops;
-	machine_ops.emergency_restart = mk_machine_reset;
 	/* A parked CPU spins where it has no MWAIT, a halted one does not */
 	smp_ops.stop_this_cpu = NULL;
 
